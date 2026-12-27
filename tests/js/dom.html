@@ -1,0 +1,77 @@
+<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><title>Проверка DOM</title>
+<style>body{margin:0;font:16px sans-serif}#box{width:200px;height:50px;padding:10px;border:1px solid red}.hid{display:none}#far{margin-top:3000px;height:20px}.red{color:rgb(255,0,0)}</style>
+<script>
+var N = 0, bad = [], log = [];
+function eq(a, b, m) { N++; a = typeof a === 'string' ? a : JSON.stringify(a); b = typeof b === 'string' ? b : JSON.stringify(b); if (a !== b) bad.push(m + ': ' + a + ' вместо ' + b); }
+function ok(a, m) { N++; if (!a) bad.push(m); }
+function part(name, f) { try { f(); } catch (e) { bad.push(name + ' упал: ' + e + ' ' + (e && e.stack || '')); } }
+document.addEventListener('readystatechange', function () { log.push(document.readyState); });
+document.addEventListener('DOMContentLoaded', function () { log.push('dcl'); });
+window.onload = function () { log.push('load'); };
+eq(document.readyState, 'loading', 'состояние в начале');
+</script>
+<script defer src="data:text/javascript,log.push('defer')"></script>
+<script async src="data:text/javascript,window.asyncRan=1"></script>
+<script type="module">log.push('module:' + (typeof this)); window.modOk = import.meta.url.length > 0;</script>
+</head><body onclick="window.bodyClicks=(window.bodyClicks||0)+1">
+<div id="box" class="a b" data-user-id="7" title="подсказка">текст <b>жирный</b></div>
+<ul id="list"><li>1</li><li class="sel">2</li><li>3</li></ul>
+<form id="f" action="/go"><input name="q" value="привет" required><input type="checkbox" name="c" checked><select name="s"><option value="a">A<option value="b" selected>B</select><textarea name="t">много
+строк</textarea><button id="go">Ок</button></form>
+<a id="link" href="/path?x=1#h">ссылка</a><p id="w"></p>
+<script>document.write('<i id="written">записано</i>'); eq(document.getElementById('written').textContent, 'записано', 'document.write');</script>
+<script>
+var $id = function (i) { return document.getElementById(i); };
+part('узлы', function () {
+  var b = $id('box'); eq(b.tagName, 'DIV', 'tagName'); eq(b.className, 'a b', 'className'); eq(b.dataset.userId, '7', 'dataset'); eq(b.title, 'подсказка', 'title');
+  eq(b.textContent, 'текст жирный', 'textContent'); eq(b.innerHTML, 'текст <b>жирный</b>', 'innerHTML'); eq(b.children.length, 1, 'children'); eq(b.childNodes.length, 2, 'childNodes');
+  ok(b instanceof HTMLDivElement && b instanceof HTMLElement && b instanceof Element && b instanceof Node && b instanceof EventTarget, 'instanceof'); ok(b === document.querySelector('#box'), 'один объект на узел');
+  b.classList.add('c'); b.classList.remove('a'); b.classList.toggle('d'); eq(b.className, 'b c d', 'classList'); ok(b.classList.contains('c') && !b.classList.contains('a'), 'contains');
+  var p = document.createElement('p'); p.append('раз', document.createElement('br'), 'два'); b.appendChild(p); eq(b.lastElementChild.outerHTML, '<p>раз<br>два</p>', 'outerHTML');
+  b.insertBefore(document.createTextNode('начало'), b.firstChild); eq(b.firstChild.data, 'начало', 'insertBefore'); b.firstChild.remove(); p.replaceWith('замена'); eq(b.textContent, 'текст жирныйзамена', 'replaceWith');
+  b.insertAdjacentHTML('beforeend', '<em>к<sub>1</sub></em>'); eq(b.querySelector('em sub').textContent, '1', 'insertAdjacentHTML');
+  var c = b.cloneNode(true); ok(c !== b && c.isEqualNode(b), 'cloneNode'); ok(!document.contains(c), 'клон вне документа');
+  var f = document.createDocumentFragment(); f.append(document.createElement('u'), document.createElement('s')); c.append(f); eq(f.childNodes.length, 0, 'фрагмент опустел'); eq(c.lastChild.nodeName, 'S', 'фрагмент вставлен');
+  var err; try { b.appendChild(document.body); } catch (e) { err = e.name; } eq(err, 'HierarchyRequestError', 'предок в потомка');
+});
+part('поиск', function () {
+  eq([].map.call(document.querySelectorAll('#list > li:not(.sel)'), function (x) { return x.textContent; }), ['1', '3'], 'querySelectorAll'); eq(document.querySelector('.sel').closest('ul').id, 'list', 'closest'); ok($id('box').matches('div.b[data-user-id="7"]'), 'matches');
+  var live = $id('list').getElementsByTagName('li'); eq(live.length, 3, 'живая коллекция'); $id('list').append(document.createElement('li')); eq(live.length, 4, 'живая коллекция после'); $id('list').lastChild.remove();
+  var err; try { document.querySelector('a[['); } catch (e) { err = e.name; } eq(err, 'SyntaxError', 'плохой селектор'); eq(Array.from($id('list').children).indexOf(document.querySelector('.sel')), 1, 'indexOf');
+});
+part('стили', function () {
+  var b = $id('box'); b.style.backgroundColor = 'red'; b.style.setProperty('--x', '5px'); eq(b.style.cssText.replace(/\s/g, ''), 'background-color:red;--x:5px;', 'cssText'); eq(getComputedStyle(b).width, '200px', 'getComputedStyle'); eq(getComputedStyle(b).getPropertyValue('--x').trim(), '5px', 'переменная');
+  b.style.cssText = ''; var r = b.getBoundingClientRect(); eq([r.width, r.height], [222, 72], 'getBoundingClientRect'); eq([b.offsetWidth, b.clientWidth], [222, 220], 'offsetWidth'); b.classList.add('hid'); eq(b.offsetWidth, 0, 'скрытый'); eq(getComputedStyle(b).display, 'none', 'display'); b.classList.remove('hid');
+  var s = document.createElement('style'); s.textContent = '#w{width:123px}'; document.head.append(s); eq($id('w').offsetWidth, 123, 'новый style'); s.sheet.insertRule('#w{width:77px !important}', s.sheet.cssRules.length); eq($id('w').offsetWidth, 77, 'insertRule'); s.remove(); ok($id('w').offsetWidth > 123, 'style удалён');
+  ok(matchMedia('(min-width: 1px)').matches && !matchMedia('(max-width: 1px)').matches, 'matchMedia'); ok(CSS.supports('display', 'flex'), 'CSS.supports');
+});
+part('события', function () {
+  var l = [], b = $id('box'), i = b.querySelector('b'); var h = function (e) { l.push(e.eventPhase + ':' + (e.currentTarget.id || 'b')); }; b.addEventListener('ping', h, true); b.addEventListener('ping', h); i.addEventListener('ping', h, { once: true }); i.dispatchEvent(new CustomEvent('ping', { bubbles: true, detail: 5 })); eq(l, ['1:box', '2:b', '3:box'], 'фазы'); l.length = 0; i.dispatchEvent(new Event('ping')); eq(l, ['1:box'], 'once и без всплытия'); b.removeEventListener('ping', h, true); b.removeEventListener('ping', h);
+  i.click(); eq(window.bodyClicks, 1, 'onclick в разметке'); var c = document.querySelector('[name=c]'); c.click(); eq(c.checked, false, 'щелчок по флажку'); c.addEventListener('click', function (e) { e.preventDefault(); }); c.click(); eq(c.checked, false, 'preventDefault флажка');
+  var a = new AbortController(), n = 0; b.addEventListener('x', function () { n++; }, { signal: a.signal }); b.dispatchEvent(new Event('x')); a.abort(); b.dispatchEvent(new Event('x')); eq(n, 1, 'signal');
+});
+part('формы', function () {
+  var f = $id('f'); eq(f.elements.length, 5, 'elements'); eq(f.q.value, 'привет', 'поле по имени'); eq(f.s.value, 'b', 'select'); f.s.value = 'a'; eq(f.s.selectedIndex, 0, 'selectedIndex'); eq(f.t.value, 'много\nстрок', 'textarea'); eq(new URLSearchParams(new FormData(f)).toString(), 'q=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82&s=a&t=' + encodeURIComponent('много\nстрок'), 'FormData');
+  f.q.value = ''; ok(!f.checkValidity() && f.q.validity.valueMissing, 'проверка формы'); f.reset(); eq(f.q.value, 'привет', 'reset'); var s = 0; f.addEventListener('submit', function (e) { s++; e.preventDefault(); }); $id('go').click(); eq(s, 1, 'submit'); f.requestSubmit(); eq(s, 2, 'requestSubmit');
+});
+part('адрес', function () { var a = $id('link'); eq(a.href, 'https://test.local/path?x=1#h', 'a.href'); eq([a.pathname, a.search, a.hash], ['/path', '?x=1', '#h'], 'части'); eq(location.origin, 'https://test.local', 'origin'); history.pushState({ a: 1 }, '', '/new'); eq(location.pathname, '/new', 'pushState'); eq(history.state, { a: 1 }, 'state'); history.replaceState(null, '', '/'); });
+part('хранилище', function () { localStorage.setItem('k', 1); eq(localStorage.k, '1', 'localStorage'); localStorage.clear(); eq(localStorage.length, 0, 'clear'); document.cookie = 'z=9'; ok(document.cookie.indexOf('z=9') >= 0, 'cookie'); });
+part('прочее', function () { eq(new DOMParser().parseFromString('<p>x</p>', 'text/html').body.innerHTML, '<p>x</p>', 'DOMParser'); eq(typeof crypto.randomUUID(), 'string', 'randomUUID'); ok(performance.now() >= 0 && navigator.userAgent.length > 10, 'navigator'); var r = document.createRange(); r.selectNodeContents($id('list')); eq(r.toString().replace(/\s/g, ''), '123', 'Range'); var w = document.createTreeWalker($id('list'), NodeFilter.SHOW_ELEMENT), n = 0; while (w.nextNode()) n++; eq(n, 3, 'TreeWalker'); });
+class XBox extends HTMLElement { static get observedAttributes() { return ['v']; } constructor() { super(); log2.push('ctor'); } connectedCallback() { log2.push('in'); } disconnectedCallback() { log2.push('out'); } attributeChangedCallback(n, o, v) { log2.push(n + v); } }
+var log2 = []; part('свои элементы', function () { customElements.define('x-box', XBox); var x = document.createElement('x-box'); x.setAttribute('v', 1); document.body.append(x); x.remove(); document.body.insertAdjacentHTML('beforeend', '<x-box v="2"></x-box>'); eq(log2, ['ctor', 'v1', 'in', 'out', 'ctor', 'v2', 'in'], 'жизнь элемента'); });
+var wait = [];
+wait.push(new Promise(function (r) { var o = new MutationObserver(function (m) { eq(m.map(function (x) { return x.type; }), ['attributes', 'childList'], 'MutationObserver'); o.disconnect(); r(); }); o.observe($id('w'), { attributes: true, childList: true }); $id('w').id = 'w2'; $id('w2').append('x'); }));
+wait.push(new Promise(function (r) { var t = performance.now(); setTimeout(function (a) { eq(a, 'арг', 'аргумент таймера'); ok(performance.now() - t >= 19, 'таймер не раньше срока'); r(); }, 20, 'арг'); }));
+wait.push(new Promise(function (r) { var n = 0, i = setInterval(function () { if (++n === 3) { clearInterval(i); r(); } }, 5); }));
+wait.push(new Promise(function (r) { requestAnimationFrame(function (a) { requestAnimationFrame(function (b) { ok(b > a, 'время кадров'); r(); }); }); }));
+wait.push(new Promise(function (r) { var o = new IntersectionObserver(function (e) { ok(!e[0].isIntersecting, 'IntersectionObserver далеко'); o.disconnect(); r(); }); o.observe($id('far')); }));
+wait.push(new Promise(function (r) { var k = 0, o = new ResizeObserver(function (e) { if (k++) { eq(e[0].contentRect.width, 300, 'ResizeObserver'); o.disconnect(); r(); } else $id('box').style.width = '300px'; }); o.observe($id('box')); }));
+wait.push(new Promise(function (r) { var i = new Image(); i.onload = function () { eq([i.naturalWidth, i.naturalHeight], [1, 1], 'Image'); r(); }; i.onerror = function () { ok(false, 'картинка не загрузилась'); r(); }; i.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'; }));
+wait.push(new Promise(function (r) { var s = document.createElement('script'); s.src = "data:text/javascript,window.dyn=42"; s.onload = function () { eq(window.dyn, 42, 'динамический скрипт'); r(); }; document.head.append(s); }));
+wait.push(fetch('data:text/plain,abc').then(function (r) { return r.text(); }).then(function (t) { eq(t, 'abc', 'fetch data:'); }, function (e) { ok(false, 'fetch data: ' + e); }));
+wait.push(new Promise(function (r) { var c = new MessageChannel(); c.port1.onmessage = function (e) { eq(e.data, { q: [1, 2] }, 'MessageChannel'); r(); }; c.port2.postMessage({ q: [1, 2] }); }));
+wait.push(new Promise(function (r) { window.addEventListener('message', function (e) { eq(e.data, 'сам', 'postMessage'); r(); }, { once: true }); postMessage('сам', '*'); }));
+wait.push(new Promise(function (r) { window.addEventListener('load', function () { setTimeout(function () { eq(log, ['interactive', 'defer', 'module:undefined', 'dcl', 'complete', 'load'], 'порядок загрузки'); ok(window.asyncRan && window.modOk, 'async и module'); r(); }, 0); }); }));
+var names = 'наблюдатель таймер интервал кадры видимость размер картинка скрипт fetch канал сообщение загрузка'.split(' '), left = new Set(names); wait.forEach(function (p, i) { p.then(function () { left.delete(names[i]); }); });
+Promise.race([Promise.all(wait), new Promise(function (r) { setTimeout(function () { bad.push('не дождались: ' + Array.from(left)); r(); }, 4000); })]).then(function () { document.title = bad.length ? 'ОШИБКИ ' + bad.length + ' из ' + N + ' | ' + bad.join(' | ') : 'ГОТОВО ' + N; });
+</script><div id="far"></div></body></html>

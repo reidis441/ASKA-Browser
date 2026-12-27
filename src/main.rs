@@ -106,7 +106,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_XBUTTONUP => { let b = (w.0 >> 16) as u16; with(|a| a.hist_step(if b == 1 { -1 } else { 1 })); return LRESULT(1); }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => { let d = (w.0 >> 16) as i16 as f32 / 120.0; if m == WM_MOUSEWHEEL { with(|a| a.wheel(d, down(VK_CONTROL))); } return LRESULT(0); }
         WM_SETCURSOR if (l.0 & 0xffff) as u32 == HTCLIENT => { let c = with(|a| a.cursor()).unwrap_or(IDC_ARROW); SetCursor(LoadCursorW(None, c).unwrap_or_default()); return LRESULT(1); }
-        WM_KEYDOWN | WM_SYSKEYDOWN => { let k = VIRTUAL_KEY(w.0 as u16); if with(|a| a.key(k, mods())).unwrap_or(false) { return LRESULT(0); } }
+        WM_KEYDOWN | WM_SYSKEYDOWN => { let k = VIRTUAL_KEY(w.0 as u16); if with(|a| { a.rep = l.0 >> 30 & 1 == 1; a.key(k, mods()) }).unwrap_or(false) { return LRESULT(0); } }
+        WM_KEYUP => { with(|a| a.key_up(VIRTUAL_KEY(w.0 as u16), mods())); return LRESULT(0); }
         WM_CHAR => { with(|a| a.char(w.0 as u16)); return LRESULT(0); }
         WM_SYSCHAR => return LRESULT(0),
         WM_COPYDATA => {
@@ -143,6 +144,7 @@ fn main() -> Result<()> {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let flag = |s: &str| args.iter().any(|a| a == s);
         let link = args.iter().find(|a| !a.starts_with("--")).cloned().unwrap_or_default();
+        if flag("--uninstall") { return aska::install::run(true); }
         let own = std::env::var_os("ASKA_DATA").is_some();
         let class = if own { w!("AskaTestWindow") } else { w!("AskaWindow") };
         for _ in 0..if flag("--wait") { 60 } else { 0 } { if FindWindowW(class, None).is_err() { break; } Sleep(100); }
@@ -154,6 +156,7 @@ fn main() -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         aska::update::cleanup();
+        if (!own || cfg!(feature = "mock")) && aska::install::migrate(&args) { return Ok(()); }
         let inst = GetModuleHandleW(None)?;
         let ic = LoadIconW(inst, PCWSTR(1 as _)).unwrap_or_default();
         RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, style: CS_DBLCLKS, lpfnWndProc: Some(wndproc), hInstance: inst.into(), hIcon: ic, hIconSm: ic, hCursor: LoadCursorW(None, IDC_ARROW)?, hbrBackground: CreateSolidBrush(COLORREF(0x0f0b0a)), lpszClassName: class, ..Default::default() });

@@ -74,7 +74,7 @@ pub struct Style {
     // Наследуемые
     pub color: Color, pub family: Arc<str>, pub fs: f32, pub weight: u16, pub italic: bool, pub lh: Option<f32>, pub lh_mul: Option<f32>,
     pub ls: f32, pub align: TextAlign, pub transform: u8, pub indent: L, pub ws: Ws, pub break_word: bool, pub break_all: bool,
-    pub list: ListType, pub list_inside: bool, pub visible: bool, pub collapse: bool, pub bspacing: f32, pub pointer: Option<bool>,
+    pub list: ListType, pub list_inside: bool, pub visible: bool, pub collapse: bool, pub bspacing: f32, pub pointer: Option<bool>, pub noev: bool,
     pub fill: Option<Color>, pub stroke: Option<Color>, pub stroke_w: f32, pub vars: Rc<HashMap<Rc<str>, Rc<[Tok]>>>,
     /// Подчёркивание переносим на потомков (1 — underline, 2 — line-through, 4 — overline)
     pub deco: u8, pub deco_color: Option<Color>,
@@ -94,7 +94,7 @@ impl Style {
     pub fn initial() -> Style {
         Style {
             color: BLACK, family: "Segoe UI".into(), fs: 16.0, weight: 400, italic: false, lh: None, lh_mul: None, ls: 0.0, align: TextAlign::Start, transform: 0, indent: L::Px(0.0), ws: Ws::Normal,
-            break_word: false, break_all: false, list: ListType::Disc, list_inside: false, visible: true, collapse: false, bspacing: 0.0, pointer: None, fill: Some(BLACK), stroke: None, stroke_w: 1.0,
+            break_word: false, break_all: false, list: ListType::Disc, list_inside: false, visible: true, collapse: false, bspacing: 0.0, pointer: None, noev: false, fill: Some(BLACK), stroke: None, stroke_w: 1.0,
             vars: Rc::new(HashMap::new()), deco: 0, deco_color: None,
             display: Display::Inline, pos: Position::Static, float: Side::None, clear: Side::None, w: L::Auto, h: L::Auto, minw: L::Auto, minh: L::Auto, maxw: L::Auto, maxh: L::Auto,
             m: [L::Px(0.0), L::Px(0.0), L::Px(0.0), L::Px(0.0)], p: [L::Px(0.0), L::Px(0.0), L::Px(0.0), L::Px(0.0)], bw: [3.0; 4], bs: [BStyle::None; 4], bc: [None; 4],
@@ -109,7 +109,7 @@ impl Style {
     pub fn inherit(p: &Style) -> Style {
         let i = Style::initial();
         Style { color: p.color, family: p.family.clone(), fs: p.fs, weight: p.weight, italic: p.italic, lh: p.lh, lh_mul: p.lh_mul, ls: p.ls, align: p.align, transform: p.transform, indent: p.indent.clone(), ws: p.ws,
-            break_word: p.break_word, break_all: p.break_all, list: p.list, list_inside: p.list_inside, visible: p.visible, collapse: p.collapse, bspacing: p.bspacing, pointer: p.pointer, fill: p.fill, stroke: p.stroke, stroke_w: p.stroke_w,
+            break_word: p.break_word, break_all: p.break_all, list: p.list, list_inside: p.list_inside, visible: p.visible, collapse: p.collapse, bspacing: p.bspacing, pointer: p.pointer, noev: p.noev, fill: p.fill, stroke: p.stroke, stroke_w: p.stroke_w,
             vars: p.vars.clone(), deco: p.deco, deco_color: p.deco_color, ..i }
     }
     pub fn line_height(&self) -> Option<f32> { self.lh.or(self.lh_mul.map(|m| m * self.fs)) }
@@ -396,7 +396,7 @@ fn copy(s: &mut Style, src: &Style, n: &str) {
         "text-decoration" | "text-decoration-line" => c!(deco), "display" => c!(display), "position" => c!(pos), "float" => c!(float), "width" => c!(w), "height" => c!(h), "min-width" => c!(minw), "min-height" => c!(minh), "max-width" => c!(maxw), "max-height" => c!(maxh),
         "margin" => c!(m), "padding" => c!(p), "border" => c!(bw, bs, bc), "border-width" => c!(bw), "border-style" => c!(bs), "border-color" => c!(bc), "border-radius" => c!(radius), "box-sizing" => c!(border_box),
         "background" => c!(bg, bgi, bg_size, bg_pos, bg_rep), "background-color" => c!(bg), "background-image" => c!(bgi), "vertical-align" => c!(valign), "overflow" => c!(ofx, ofy), "opacity" => c!(opacity), "z-index" => c!(z), "inset" => c!(inset),
-        "flex" => c!(grow, shrink, basis), "align-self" => c!(aself), "align-items" => c!(ai), "justify-content" => c!(jc), "gap" => c!(gap), "transform" => c!(tr), "box-shadow" => c!(shadow), "content" => c!(content), "fill" => c!(fill), "stroke" => c!(stroke), "cursor" => c!(pointer), "text-overflow" => c!(ellipsis),
+        "flex" => c!(grow, shrink, basis), "align-self" => c!(aself), "align-items" => c!(ai), "justify-content" => c!(jc), "gap" => c!(gap), "transform" => c!(tr), "box-shadow" => c!(shadow), "content" => c!(content), "fill" => c!(fill), "stroke" => c!(stroke), "cursor" => c!(pointer), "pointer-events" => c!(noev), "text-overflow" => c!(ellipsis),
         _ => {
             if let Some(i) = n.strip_prefix("margin-").and_then(side) { s.m[i] = src.m[i].clone(); }
             else if let Some(i) = n.strip_prefix("padding-").and_then(side) { s.p[i] = src.p[i].clone(); }
@@ -471,6 +471,7 @@ fn apply(s: &mut Style, parent: &Style, name: &str, t: &[Tok], cx: &Cx, fam: Fam
         "visibility" => set!(visible, idr? == "visible"),
         "border-collapse" => set!(collapse, idr? == "collapse"),
         "border-spacing" => set!(bspacing, pxlen(f0, cx)?),
+        "pointer-events" => set!(noev, idr == Some("none")),
         "cursor" => set!(pointer, match idr { Some("auto") => None, x => Some(x == Some("pointer")) }),
         "fill" => set!(fill, if idr == Some("none") { None } else { Some(color(f0, cur, cx)?) }),
         "stroke" => set!(stroke, if idr == Some("none") { None } else { Some(color(f0, cur, cx)?) }),
@@ -790,7 +791,7 @@ mod tests {
     use super::*;
     fn st(css: &str, html: &str, tag: &str) -> Rc<Style> {
         let d = crate::html::parse(html);
-        let mut s = Styler::new(Env { vw: 1000.0, vh: 500.0, dark: false });
+        let mut s = Styler::new(Env { vw: 1000.0, vh: 500.0, dark: false, js: false });
         s.add(&Sheet::parse(css), 1);
         let r = s.compute(&d, &|f| f[0].as_str().into());
         r.node[d.find_tag(0, tag).unwrap() as usize].clone().unwrap()

@@ -8,7 +8,7 @@ fn main() {
     let (tx, rx) = channel::<Ev>();
     let tx = std::sync::Mutex::new(tx);
     let t0 = Instant::now();
-    let e = Engine::start(Opts { dark: !a.iter().any(|x| x == "light"), block: true, images: true }, w, h, move |v| { let _ = tx.lock().unwrap().send(v); });
+    let e = Engine::start(Opts { dark: !a.iter().any(|x| x == "light"), block: true, images: true, js: !a.iter().any(|x| x == "nojs") }, w, h, move |v| { let _ = tx.lock().unwrap().send(v); });
     if std::path::Path::new(&a[1]).exists() { e.send(Cmd::Html { url: Url::parse("https://test.local/").unwrap(), html: std::fs::read_to_string(&a[1]).unwrap() }); }
     else { e.send(Cmd::Load { url: Url::parse(&a[1]).unwrap(), post: None, referrer: None, allow_http: false }); }
     let mut last: Option<Arc<List>> = None;
@@ -21,6 +21,7 @@ fn main() {
             Ok(Ev::Failed { err, .. }) => { println!("FAILED {err}"); return; }
             Ok(Ev::Navigate { url, .. }) => { println!("redirect {url}"); e.send(Cmd::Load { url, post: None, referrer: None, allow_http: false }); }
             Ok(Ev::Crashed) => { println!("CRASHED"); std::process::exit(2); }
+            Ok(Ev::Title(t)) => println!("title «{t}» {:?}", t0.elapsed()), Ok(Ev::Say(t)) => println!("say {t}"), Ok(Ev::Hist { url, .. }) => println!("hist {url}"),
             Ok(Ev::Download { url, .. }) => { println!("download {url}"); return; }
             _ => {}
         }

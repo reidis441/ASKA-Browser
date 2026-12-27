@@ -43,3 +43,4 @@ summary{cursor:pointer}
 slot{display:contents}
 ruby{display:inline}rt{font-size:.5em}
 q::before{content:"«"}q::after{content:"»"}
+@media (scripting:enabled){noscript{display:none!important}}

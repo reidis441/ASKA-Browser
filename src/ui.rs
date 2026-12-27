@@ -123,17 +123,11 @@ pub fn logo(g: &mut Gfx, cx: f32, cy: f32, h: f32, c: Color, a: f32) {
     let Some(p) = g.geom(L.get_or_init(|| crate::art::LOGO.into()), false) else { return };
     let (b, k) = (g.base, h / 814.0); g.set(mul(b, [k, 0.0, 0.0, k, cx - 450.0 * k, cy - 439.0 * k])); g.fill_path(&p, c, a); g.set(b);
 }
-/// Название крупными буквами; возвращает ширину
+/// Название обычным текстом, h — высота прописных букв; возвращает ширину
 pub fn wordmark(g: &mut Gfx, x: f32, y: f32, h: f32, c: Color, a: f32) -> f32 {
-    static L: OnceLock<[Arc<str>; 2]> = OnceLock::new();
-    let l = L.get_or_init(|| ["M172 0H26L0 24V46L18 62H140V76H0L14 100H150L172 80V56L154 40H32V24H158Z".into(), "M0 0H32V36H62L126 0H176L92 48L180 100H130L62 60H32V100H0Z".into()]);
-    let k = h / 100.0; let (aw, gap) = (h * 900.0 / 814.0, h * 0.20);
-    let b = g.base;
-    logo(g, x + aw / 2.0, y + h / 2.0, h, c, a);
-    let mut px = x + aw + gap * 0.7;
-    for (i, w) in [(0, 172.0), (1, 180.0)] { if let Some(p) = g.geom(&l[i], false) { g.set(mul(b, [k, 0.0, 0.0, k, px, y])); g.fill_path(&p, c, a); g.set(b); } px += w * k + if i == 0 { gap } else { gap * 0.75 }; }
-    logo(g, px + aw / 2.0, y + h / 2.0, h, c, a);
-    px + aw - x
+    let f = FontKey::new("Segoe UI", h / 0.7, 600); let mut px = x;
+    for l in ["A", "S", "K", "A"] { let w = g.measure(l, &f).0; g.label(l, R::new(px, y - h, w + 1.0, h * 3.0), &f, c, a, Al::L); px += w + h * 0.16; }
+    px - h * 0.16 - x
 }
 /// Мягкая тень под всплывающими элементами
 pub fn shadow(g: &Gfx, r: R, rad: f32, a: f32) { for i in 1..15 { let d = i as f32 * 1.9; let k = 1.0 - i as f32 / 15.0; g.fill(R::new(r.x - d, r.y - d + 6.0, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, 0x000000ff, 0.052 * k * a); } }

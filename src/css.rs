@@ -143,13 +143,15 @@ pub fn tokenize(s: &str) -> Vec<Tok> { Lexer { s: s.as_bytes(), src: s, i: 0, de
 
 // ---------- Селекторы ----------
 
+thread_local!(/// Элемент, от которого ищет querySelector (:scope)
+    pub static SCOPE: std::cell::Cell<Id> = const { std::cell::Cell::new(NONE) });
 #[derive(Clone, Debug)]
 pub enum Pseudo {
     /// a, b, с конца, по типу
     Nth(i32, i32, bool, bool),
     OnlyChild(bool),
     Root, Empty, Link, Checked, Disabled, Enabled, PlaceholderShown,
-    Never,
+    Never, Scope,
     Not(Vec<Selector>), Is(Vec<Selector>), Has(Vec<(Comb, Selector)>),
     Lang(String),
 }
@@ -264,7 +266,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
                         let (p, q) = parse_anb(x)?;
                         Pseudo::Nth(p, q, n.contains("last"), n.contains("type"))
                     }
-                    "root" | "scope" => Pseudo::Root, "empty" => Pseudo::Empty, "link" | "any-link" => Pseudo::Link,
+                    "root" => Pseudo::Root, "scope" => Pseudo::Scope, "empty" => Pseudo::Empty, "link" | "any-link" => Pseudo::Link,
                     "checked" => Pseudo::Checked, "disabled" => Pseudo::Disabled, "enabled" => Pseudo::Enabled, "placeholder-shown" => Pseudo::PlaceholderShown,
                     "lang" => Pseudo::Lang(arg.trim_matches(|c| c == '"' || c == '\'' || c == ' ').to_ascii_lowercase()),
                     "not" => { let v = parse_selector_list(arg)?; let m = maxspec(&v); a += m >> 16; b += (m >> 8) & 255; c += m & 255; cur.pseudo.push(Pseudo::Not(v)); continue; }
@@ -351,7 +353,7 @@ impl Compound {
             Pseudo::Disabled => d.attr(n, "disabled").is_some(),
             Pseudo::Enabled => matches!(&**tag, "input" | "button" | "select" | "textarea") && d.attr(n, "disabled").is_none(),
             Pseudo::PlaceholderShown => d.attr(n, "placeholder").is_some() && d.attr(n, "value").unwrap_or("").is_empty(),
-            Pseudo::Never => false,
+            Pseudo::Never => false, Pseudo::Scope => { let s = SCOPE.with(|s| s.get()); if s == NONE || s == 0 { d.parent(n) == Some(0) } else { s == n } }
             Pseudo::Not(v) => !v.iter().any(|s| s.matches(d, n)),
             Pseudo::Is(v) => v.iter().any(|s| s.matches(d, n)),
             Pseudo::Has(v) => v.iter().any(|(c, s)| match c {
@@ -390,7 +392,7 @@ pub struct Decl { pub name: Rc<str>, pub val: Rc<[Tok]>, pub important: bool, pu
 #[derive(Clone, Debug)]
 pub struct Rule { pub sels: Vec<Selector>, pub decls: Rc<[Decl]>, pub media: Option<usize>, pub layer: u32 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Env { pub vw: f32, pub vh: f32, pub dark: bool }
+pub struct Env { pub vw: f32, pub vh: f32, pub dark: bool, pub js: bool }
 
 #[derive(Default)]
 pub struct Sheet {
@@ -539,7 +541,7 @@ impl Sheet {
     }
 }
 
-fn supports(q: &str) -> bool {
+pub fn supports(q: &str) -> bool {
     let l = q.to_ascii_lowercase();
     if let Some(r) = l.strip_prefix("not ") { return !supports(r.trim()); }
     if l.contains(" and ") { return l.split(" and ").all(supports); }
@@ -596,7 +598,7 @@ fn feature(x: &str, env: &Env) -> bool {
         "prefers-color-scheme" => v == if env.dark { "dark" } else { "light" },
         "prefers-reduced-motion" => v != "no-preference", "prefers-contrast" => v == "no-preference", "prefers-reduced-transparency" => v == "no-preference",
         "hover" | "any-hover" => v != "none", "pointer" | "any-pointer" => v != "coarse" && v != "none",
-        "color" | "grid" => n == "color", "scripting" => v == "none", "update" => v == "fast", "forced-colors" => v == "none", "display-mode" => v == "browser",
+        "color" | "grid" => n == "color", "scripting" => v == if env.js { "enabled" } else { "none" }, "update" => v == "fast", "forced-colors" => v == "none", "display-mode" => v == "browser",
         "min-resolution" | "-webkit-min-device-pixel-ratio" | "min--moz-device-pixel-ratio" => mlen(v).map(|l| l <= 1.0).unwrap_or(false),
         "max-resolution" | "-webkit-max-device-pixel-ratio" => mlen(v).map(|l| l >= 1.0).unwrap_or(false),
         _ => false,
@@ -606,7 +608,7 @@ fn feature(x: &str, env: &Env) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const E: Env = Env { vw: 1000.0, vh: 700.0, dark: true };
+    const E: Env = Env { vw: 1000.0, vh: 700.0, dark: true, js: false };
     #[test] fn media() {
         assert!(media_matches("screen and (min-width: 900px)", &E));
         assert!(!media_matches("print", &E));

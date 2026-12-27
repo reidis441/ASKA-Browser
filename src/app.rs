@@ -28,7 +28,8 @@ pub fn mi(t: &str, k: &'static str, a: Do) -> Mi { Mi { t: t.into(), k, a, on: N
 pub struct Menu { pub items: Vec<Mi>, pub x: f32, pub y: f32, pub w: f32, pub right: bool, pub up: bool, pub skip: usize, pub t: Instant, pub owner: Hot, pub key: usize }
 
 #[derive(Clone)]
-pub struct Entry { pub url: Url, pub title: String, pub sy: f32 }
+/// doc — номер документа: записи с одним номером созданы самой страницей, переход между ними не требует загрузки
+pub struct Entry { pub url: Url, pub title: String, pub sy: f32, pub doc: u32, pub idx: u32 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Nav { New, Pos(usize), Refresh }
 pub type Spot = (usize, usize);
@@ -36,6 +37,8 @@ pub struct Tab {
     pub id: u64, pub gen: u32, pub url: Url, pub title: String, pub target: Option<Url>, pub eng: Option<Engine>, pub list: Option<Arc<List>>, pub stale: bool, pub fresh: bool,
     pub hist: Vec<Entry>, pub at: usize, pub nav: Nav, pub sy: f32, pub to: f32, pub loading: bool, pub t0: Instant, pub blocked: u32, pub focus: bool, pub typed: bool, pub zoom: f32,
     pub sel: Option<(Spot, Spot)>, pub used: Instant, pub size: (f32, f32), pub err: Option<(Url, NetErr)>, pub asleep: bool,
+    /// Нумерация документов вкладки, номер открытого, прокрутка, о которой знает страница, и выполняет ли она скрипты
+    pub docs: u32, pub live: u32, pub sent: f32, pub scripted: bool, pub seen: bool,
 }
 impl Tab {
     pub fn start(&self) -> bool { self.url.scheme == "aska" && self.url.host == "start" }
@@ -49,7 +52,8 @@ pub enum UpSt { Idle(String), Checking, Found(Release), Loading(u64, u64), Ready
 pub struct App {
     pub h: HWND, pub g: Gfx, pub ui: Ui, pub w: f32, pub hh: f32, pub cfg: Cfg, pub st: Store, pub tabs: Vec<Tab>, pub cur: usize, pub ids: u64, pub closed: Vec<Entry>,
     pub acts: Vec<WinAct>, pub dirty: bool, pub iconic: bool, pub zoomed: bool, pub active: bool, pub last: Instant, pub anim: bool,
-    pub hots: Vec<(Hot, R)>, pub hover: Hot, pub press: Hot, pub mouse: (f32, f32), pub phit: Option<usize>, pub drag: Drag,
+    pub hots: Vec<(Hot, R)>, pub hover: Hot, pub press: Hot, pub mouse: (f32, f32), pub phit: Option<usize>, pub drag: Drag, /// кнопка нажата над страницей; курсор над ней; автоповтор клавиши
+    pub held: bool, pub inside: bool, pub rep: bool,
     pub focus: Option<Field>, pub ed: [Edit; 4], pub blink: Instant, pub sugg: Vec<(String, String, bool)>, pub spick: Option<usize>, pub typed: String,
     pub menu: Option<Menu>, pub find: bool, pub fhits: Vec<(Spot, Spot)>, pub fcur: usize, pub ffrom: f32, pub toast: Option<(String, Instant)>, pub dlg: Option<Instant>,
     pub art: Art, pub dl: Arc<Manager>, pub up: UpSt, pub next_up: Instant, pub key: String, pub favs: HashMap<String, Option<Arc<Img>>>, pub tick: Instant, pub saved_note: bool, pub hz: f32, pub flush: Instant, pub born: Instant, pub title: String,
@@ -66,8 +70,8 @@ impl App {
         let dl = Manager::new(|| post(Msg::Dl));
         dl.restore(&cfg.dir, true);
         let now = Instant::now();
-        let mut a = App { h, g, ui: Ui::new(), w: w as f32 / scale, hh: hh as f32 / scale, st: Store::load(), tabs: vec![], cur: 0, ids: 0, closed: vec![], acts: vec![], dirty: true, iconic: false, zoomed: false, active: true, last: now, anim: false, hots: vec![], hover: Hot::None, press: Hot::None, mouse: (-9e3, -9e3), phit: None, drag: Drag::None, focus: None, ed: Default::default(), blink: now, sugg: vec![], spick: None, typed: String::new(), menu: None, find: false, fhits: vec![], fcur: 0, ffrom: 0.0, toast: None, dlg: None, art: Art::new(), dl, up: UpSt::Idle("Последняя проверка ещё не проводилась".into()), next_up: now + Duration::from_secs(6), key: random(), favs: HashMap::new(), tick: now, saved_note: false, hz, flush: now, born: now, title: String::new(), cfg };
-        if a.cfg.session || restore { for x in session() { let i = a.add(u("aska://start"), true); a.tabs[i].hist = vec![Entry { url: x.clone(), title: String::new(), sy: 0.0 }]; a.tabs[i].url = x; a.tabs[i].asleep = true; } }
+        let mut a = App { h, g, ui: Ui::new(), w: w as f32 / scale, hh: hh as f32 / scale, st: Store::load(), tabs: vec![], cur: 0, ids: 0, closed: vec![], acts: vec![], dirty: true, iconic: false, zoomed: false, active: true, last: now, anim: false, hots: vec![], hover: Hot::None, press: Hot::None, mouse: (-9e3, -9e3), phit: None, drag: Drag::None, held: false, inside: false, rep: false, focus: None, ed: Default::default(), blink: now, sugg: vec![], spick: None, typed: String::new(), menu: None, find: false, fhits: vec![], fcur: 0, ffrom: 0.0, toast: None, dlg: None, art: Art::new(), dl, up: UpSt::Idle("Последняя проверка ещё не проводилась".into()), next_up: now + Duration::from_secs(6), key: random(), favs: HashMap::new(), tick: now, saved_note: false, hz, flush: now, born: now, title: String::new(), cfg };
+        if a.cfg.session || restore { for x in session() { let i = a.add(u("aska://start"), true); a.tabs[i].hist = vec![Entry { url: x.clone(), title: String::new(), sy: 0.0, doc: 0, idx: 0 }]; a.tabs[i].url = x; a.tabs[i].asleep = true; } }
         if let Some(l) = Self::external(link) { let i = a.add(u("aska://start"), false); a.go(i, l, None, None, false, Nav::New); }
         else if a.tabs.is_empty() { a.add(u("aska://start"), false); }
         a.cur = a.tabs.len() - 1; a.wake();
@@ -82,7 +86,7 @@ impl App {
     pub fn tabm(&mut self) -> &mut Tab { &mut self.tabs[self.cur] }
     pub fn add(&mut self, url: Url, bg: bool) -> usize {
         self.ids += 1;
-        let t = Tab { id: self.ids, gen: 0, hist: vec![Entry { url: url.clone(), title: String::new(), sy: 0.0 }], url, title: String::new(), target: None, eng: None, list: None, stale: false, fresh: false, at: 0, nav: Nav::New, sy: 0.0, to: 0.0, loading: false, t0: Instant::now(), blocked: 0, focus: false, typed: false, zoom: 1.0, sel: None, used: Instant::now(), size: (0.0, 0.0), err: None, asleep: false };
+        let t = Tab { id: self.ids, gen: 0, hist: vec![Entry { url: url.clone(), title: String::new(), sy: 0.0, doc: 0, idx: 0 }], url, title: String::new(), target: None, eng: None, list: None, stale: false, fresh: false, at: 0, nav: Nav::New, sy: 0.0, to: 0.0, loading: false, t0: Instant::now(), blocked: 0, focus: false, typed: false, zoom: 1.0, sel: None, used: Instant::now(), size: (0.0, 0.0), err: None, asleep: false, docs: 1, live: 0, sent: 0.0, scripted: false, seen: true };
         self.ui.set(("tw", t.id), 0.0);
         let i = if self.tabs.is_empty() { 0 } else if bg { (self.cur + 1..self.tabs.len()).find(|&i| self.tabs[i].hist.len() > 1 || self.tabs[i].start()).unwrap_or(self.tabs.len()) } else { self.tabs.len() };
         self.tabs.insert(i, t);
@@ -101,7 +105,7 @@ impl App {
     pub fn close(&mut self, id: u64) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         let t = self.tabs.remove(i);
-        if t.url.is_web() { self.closed.push(Entry { url: t.url.clone(), title: t.title.clone(), sy: t.sy }); if self.closed.len() > 30 { self.closed.remove(0); } }
+        if t.url.is_web() { self.closed.push(Entry { url: t.url.clone(), title: t.title.clone(), sy: t.sy, doc: 0, idx: 0 }); if self.closed.len() > 30 { self.closed.remove(0); } }
         drop(t);
         if self.tabs.is_empty() { self.cur = 0; self.add(u("aska://start"), false); return; }
         if i < self.cur || self.cur >= self.tabs.len() { self.cur = self.cur.saturating_sub(1); }
@@ -109,11 +113,11 @@ impl App {
     }
     pub fn reopen(&mut self) { if let Some(e) = self.closed.pop() { let i = self.add(u("aska://start"), false); self.go(i, e.url, None, None, false, Nav::New); } }
     pub fn view(&self) -> R { R::new(0.0, crate::draw::TOP, self.w, (self.hh - crate::draw::TOP).max(1.0)) }
-    fn opts(&self) -> Opts { Opts { dark: self.cfg.dark, block: self.cfg.block, images: self.cfg.images } }
+    fn opts(&self) -> Opts { Opts { dark: self.cfg.dark, block: self.cfg.block, images: self.cfg.images, js: self.cfg.js } }
     fn engine(&mut self, i: usize) {
         let v = self.view(); let o = self.opts(); let t = &mut self.tabs[i];
         let size = (v.w / t.zoom, v.h / t.zoom);
-        if t.eng.is_none() { t.gen += 1; let (id, gen) = (t.id, t.gen); t.eng = Some(Engine::start(o, size.0, size.1, move |e| post(Msg::Ev(id, gen, e)))); t.size = size; }
+        if t.eng.is_none() { t.gen += 1; let (id, gen) = (t.id, t.gen); t.eng = Some(Engine::start(o, size.0, size.1, move |e| post(Msg::Ev(id, gen, e)))); t.size = size; t.seen = true; }
     }
     /// Сообщает движкам новый размер: сразу видимой вкладке, остальным при переключении
     pub fn fit(&mut self) { let v = self.view(); let t = self.tabm(); let s = (v.w / t.zoom, v.h / t.zoom); if t.size != s { t.size = s; if let Some(e) = &t.eng { e.send(Cmd::Resize(s.0, s.1)); } } }
@@ -125,7 +129,8 @@ impl App {
         let t = &mut self.tabs[i];
         // Переход внутри страницы
         if post.is_none() && nav == Nav::New && url.fragment.is_some() && !t.internal() && t.list.is_some() && url.without_fragment() == t.url.without_fragment() {
-            let y = Self::anchor(t, &url); t.hist[t.at].sy = t.sy; t.hist.truncate(t.at + 1); t.hist.push(Entry { url: url.clone(), title: t.title.clone(), sy: y }); t.at += 1; t.url = url; t.to = y; self.dirty = true; return;
+            if t.scripted { if let Some(e) = &t.eng { e.send(Cmd::Hash(url)); } return; }
+            let y = Self::anchor(t, &url); t.hist[t.at].sy = t.sy; t.hist.truncate(t.at + 1); let doc = t.hist[t.at].doc; t.hist.push(Entry { url: url.clone(), title: t.title.clone(), sy: y, doc, idx: 0 }); t.at += 1; t.url = url; t.to = y; self.dirty = true; return;
         }
         t.hist[t.at].sy = t.sy; t.nav = nav; t.target = Some(url.clone()); t.loading = true; t.t0 = Instant::now(); t.asleep = false;
         self.engine(i);
@@ -180,15 +185,19 @@ impl App {
         if url.fragment.is_none() { url.fragment = t.target.as_ref().and_then(|x| x.fragment.clone()); }
         let real = if error { t.err.as_ref().map(|e| e.0.clone()).unwrap_or(url.clone()) } else { url.clone() };
         let same = t.hist[t.at].url == real || (t.hist.len() == 1 && t.start() && t.hist[0].url.host == "start" && !real.is_web() && false);
-        match t.nav { Nav::Pos(p) if p < t.hist.len() => { t.at = p; t.hist[p].url = real; t.hist[p].title = title.clone(); } _ if same => { t.hist[t.at].title = title.clone(); } _ => { t.hist.truncate(t.at + 1); t.hist.push(Entry { url: real, title: title.clone(), sy: 0.0 }); t.at += 1; if t.hist.len() > 200 { t.hist.remove(0); t.at -= 1; } } }
+        match t.nav { Nav::Pos(p) if p < t.hist.len() => { t.at = p; t.hist[p].url = real; t.hist[p].title = title.clone(); } _ if same => { t.hist[t.at].title = title.clone(); } _ => { t.hist.truncate(t.at + 1); t.hist.push(Entry { url: real, title: title.clone(), sy: 0.0, doc: 0, idx: 0 }); t.at += 1; if t.hist.len() > 200 { t.hist.remove(0); t.at -= 1; } } }
         if !error { t.err = None; }
+        t.docs += 1; t.live = t.docs; t.hist[t.at].doc = t.docs; t.hist[t.at].idx = 0; t.sent = 0.0; t.scripted = false;
         t.nav = Nav::New; t.title = title.clone(); t.target = None; t.stale = true; t.fresh = true; t.sel = None; t.blocked = 0; t.focus = false; t.typed = false;
         let web = url.is_web(); t.url = url.clone();
         if web && self.cfg.history { self.st.visit(&url, &title); }
         if i == self.cur { self.phit = None; self.fhits.clear(); if self.focus == Some(Field::Home) || (self.focus == Some(Field::Addr) && !self.tab().start()) { self.unfocus(); } if !self.tab().start() { self.art.free(); } }
         self.dirty = true;
     }
-    pub fn hist_step(&mut self, d: i32) { let t = self.tab(); let p = t.at as i32 + d; if p < 0 || p as usize >= t.hist.len() { return; } let (i, x) = (self.cur, t.hist[p as usize].url.clone()); self.go(i, x, None, None, false, Nav::Pos(p as usize)); }
+    pub fn hist_step(&mut self, d: i32) { let t = self.tab(); let p = t.at as i32 + d; if p < 0 || p as usize >= t.hist.len() { return; } let (i, x) = (self.cur, t.hist[p as usize].url.clone());
+        // Страница сама создала эту запись: ей и переключаться
+        if t.live > 0 && t.hist[p as usize].doc == t.live && t.hist[t.at].doc == t.live && !t.loading { let idx = t.hist[p as usize].idx; let t = self.tabm(); t.hist[t.at].sy = t.sy; t.at = p as usize; t.url = x.clone(); t.to = t.hist[t.at].sy; if t.scripted { if let Some(e) = &t.eng { e.send(Cmd::Pop(x, idx)); } } self.dirty = true; return; }
+        self.go(i, x, None, None, false, Nav::Pos(p as usize)); }
     pub fn reload(&mut self) { let i = self.cur; let t = self.tab(); if t.loading { if let Some(e) = &t.eng { e.send(Cmd::Stop); } let t = self.tabm(); t.loading = false; t.target = None; self.dirty = true; return; } let (p, x) = (t.at, t.hist[t.at].url.clone()); if x.host == "start" && !x.is_web() { return; } self.go(i, x, None, None, false, Nav::Pos(p)); }
     /// Ввод из адресной строки или поиска
     pub fn enter(&mut self, s: &str, new: bool) {
@@ -217,7 +226,7 @@ impl App {
             Ev::Commit { url, title } => self.commit(i, url, title),
             Ev::List(l) => {
                 let v = self.view(); let t = &mut self.tabs[i];
-                t.list = Some(l); t.stale = false;
+                t.scripted = l.js; t.list = Some(l); t.stale = false;
                 let max = (t.list.as_ref().unwrap().h - v.h / t.zoom).max(0.0);
                 if t.fresh { t.fresh = false; let mut y = t.hist[t.at].sy; if y == 0.0 { y = Self::anchor(t, &t.url); } t.hist[t.at].sy = y; t.sy = y.min(max); t.to = t.sy; }
                 else if t.loading && t.sy == t.to && t.hist[t.at].sy > t.sy && t.sy < max && t.t0.elapsed() < Duration::from_secs(4) && t.sy > 0.0 { t.sy = t.hist[t.at].sy.min(max); t.to = t.sy; }
@@ -227,7 +236,14 @@ impl App {
             Ev::Done => { let t = &mut self.tabs[i]; t.loading = false; if t.target.is_some() { t.target = None; } self.dirty = true; let x = t.url.clone(); if x.is_web() { self.favicon(&x); } }
             Ev::Failed { err, .. } => { let t = &mut self.tabs[i]; let x = t.target.clone().unwrap_or(t.url.clone()); let nav = t.nav; t.loading = false; if err == NetErr::Cancelled { t.target = None; return; } t.err = Some((x, err)); if let Some(html) = self.html(&u("aska://error"), i) { let t = &mut self.tabs[i]; t.nav = nav; t.eng.as_ref().unwrap().send(Cmd::Html { url: u("aska://error"), html }); } self.dirty = true; }
             Ev::Download { url, name, referrer, .. } => { let own = self.tabs[i].hist.len() == 1 && self.tabs[i].start() && self.tabs.len() > 1 && i != self.cur; let id = self.tabs[i].id; { let t = &mut self.tabs[i]; t.loading = false; t.target = None; } self.save(url, name, referrer); if own { self.close(id); } }
-            Ev::Navigate { url, post } => self.follow(i, url, post),
+            Ev::Navigate { url, post, replace } => { if replace && self.tabs[i].hist.len() > 1 && url.is_web() && !self.tabs[i].internal() { let r = Some(self.tabs[i].url.clone()); let p = self.tabs[i].at; self.go(i, url, post, r, false, Nav::Pos(p)); } else { self.follow(i, url, post); } }
+            Ev::Title(s) => { let t = &mut self.tabs[i]; t.title = s.clone(); let at = t.at; t.hist[at].title = s; self.dirty = true; }
+            Ev::Hist { url, replace, idx } => { let t = &mut self.tabs[i]; let doc = t.live; let e = Entry { url: url.clone(), title: t.title.clone(), sy: t.sy, doc, idx }; if replace { let at = t.at; t.hist[at] = e; } else { let at = t.at; t.hist[at].sy = t.sy; t.hist.truncate(at + 1); t.hist.push(e); t.at += 1; if t.hist.len() > 200 { t.hist.remove(0); t.at -= 1; } } t.url = url.clone(); let s = t.title.clone(); if self.cfg.history && !replace && url.is_web() { self.st.visit(&url, &s); } self.dirty = true; }
+            Ev::Go(n) => if n == 0 { let t = &self.tabs[i]; let (p, x) = (t.at, t.url.clone()); self.go(i, x, None, None, false, Nav::Pos(p)); } else if i == self.cur { self.hist_step(n); },
+            Ev::Scroll(y, smooth) => { let v = self.view(); let t = &mut self.tabs[i]; let max = t.list.as_ref().map(|l| (l.h - v.h / t.zoom).max(0.0)).unwrap_or(f32::MAX); t.to = y.clamp(0.0, max.max(y.min(1e7))); if !smooth { t.sy = t.to; t.sent = t.sy; } self.dirty = true; }
+            Ev::Open(x, bg) => if x.is_web() && i == self.cur { let r = Some(self.tabs[i].url.clone()); let c = self.cur; let n = self.add(u("aska://start"), bg); self.go(n, x, None, r, false, Nav::New); if bg { self.cur = c + (n <= c) as usize; } },
+            Ev::Say(s) => if i == self.cur { let s: String = s.chars().take(160).collect(); self.say(s); },
+            Ev::Unkey(k, m) => if i == self.cur && self.focus.is_none() { self.plain(windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(k), m); },
             Ev::Menu { node, items, sel } => if i == self.cur { let (x, y) = self.mouse; let v = items.into_iter().enumerate().map(|(k, t)| Mi { on: Some(k == sel), ..mi(&t, "", Do::Choose(node, k)) }).collect(); self.open_menu(v, x - 20.0, y + 10.0, false, Hot::Page); if let Some(m) = &mut self.menu { m.skip = sel.saturating_sub(5); } },
             Ev::Focus(on) => { self.tabs[i].focus = on; self.blink = Instant::now(); if on && i == self.cur { self.focus = None; self.sugg.clear(); } self.dirty = true; }
             Ev::Blocked(n) => { self.tabs[i].blocked = n; self.dirty = true; }
@@ -263,7 +279,7 @@ impl App {
             "notes" => { self.st.save_notes(&param(q, "t").replace("\r\n", "\n")); self.saved_note = true; if let Some(e) = &self.tabs[i].eng { e.send(Cmd::Blur); } self.refresh("notes"); self.saved_note = false; }
             "engine" => { self.cfg.engine = param(q, "v").parse().ok().filter(|&n: &usize| n < ENGINES.len()).unwrap_or(0); self.cfg.save(); self.refresh("settings"); }
             "set" => { let on = !param(q, "v").is_empty(); let k = param(q, "k"); if let Some(b) = self.cfg.flag(&k) { *b = on; } self.applied(&k); }
-            "clear-data" => { net::clear_cookies(); net::clear_cache(); self.say("Данные сайтов очищены"); }
+            "clear-data" => { net::clear_cookies(); net::clear_cache(); aska::js::bind::clear_storage(); self.say("Данные сайтов очищены"); }
             "pick-dir" => self.acts.push(WinAct::PickDir),
             "update" => { self.check(); self.refresh("settings"); }
             _ => {}
@@ -309,6 +325,8 @@ impl App {
 
     /// Один шаг: нужен ли кадр и сколько можно спать (мс). 0 — сразу следующий.
     pub fn pump(&mut self) -> u32 {
+        // Страницы невидимых вкладок не рисуются, их таймеры идут реже
+        for (i, t) in self.tabs.iter_mut().enumerate() { let on = i == self.cur && !self.iconic; if t.seen != on { if let Some(e) = &t.eng { t.seen = on; e.send(Cmd::Show(on)); } } }
         let now = Instant::now();
         let mut wait = 60_000u128;
         if now >= self.next_up && self.cfg.updates { self.check(); }

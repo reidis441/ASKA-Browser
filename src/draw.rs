@@ -50,7 +50,7 @@ impl App {
         let now = Instant::now(); let dt = (now - self.last).as_secs_f32().min(0.05); self.last = now; self.dirty = false;
         self.ui.start(dt, self.mouse);
         // Плавная прокрутка
-        { let t = &mut self.tabs[self.cur]; if t.sy != t.to { t.sy += (t.to - t.sy) * (1.0 - (-dt * 17.0).exp()); if (t.sy - t.to).abs() < 0.4 { t.sy = t.to; } else { self.ui.moving = true; } } }
+        { let t = &mut self.tabs[self.cur]; if t.sy != t.to { t.sy += (t.to - t.sy) * (1.0 - (-dt * 17.0).exp()); if (t.sy - t.to).abs() < 0.4 { t.sy = t.to; } else { self.ui.moving = true; } } if (t.sent - t.sy).abs() >= 1.0 || t.sy == t.to && t.sent != t.sy { t.sent = t.sy; if let Some(e) = &t.eng { e.send(aska::engine::Cmd::Scroll(t.sy)); } } }
         let v = self.view(); let start = self.tab().start();
         if start {
             if self.cfg.art && self.active { let (mx, my) = self.mouse; let look = if mx < -100.0 { (0.0, 0.0) } else { ((mx / self.w - 0.27) * 1.7, (my / self.hh - 0.45) * 1.8) }; self.art.step(dt, look); }
@@ -234,7 +234,7 @@ impl App {
         let mut inn = |k: u32| self.ui.from(("in", id, k), 0.0, 1.0, 7.0 - k as f32 * 0.9);
         let (a0, a1, a2, a3) = (inn(0), inn(1), inn(2), inn(3));
         if self.cfg.clock { let l = local_time(now()); let r = R::new(v.w - 340.0, v.y + 18.0, 304.0, 56.0); self.g.label(&format!("{:02}:{:02}", l.4, l.5), r, &f().clock, FG, a3, Al::R); self.g.label(&date(now()), R::new(r.x, r.y + 56.0, r.w, 22.0), &f().date, DIM, a3, Al::R); }
-        let mw = h.mark * (900.0 / 814.0 * 2.0 + 1.72 + 1.80 + 0.2 * 2.45); wordmark(&mut self.g, h.cx - mw / 2.0, h.y + 14.0 * (1.0 - a0), h.mark, WHITE, a0);
+        let mw = wordmark(&mut self.g, 0.0, 0.0, h.mark, WHITE, 0.0); wordmark(&mut self.g, h.cx - mw / 2.0, h.y + 14.0 * (1.0 - a0), h.mark, WHITE, a0);
         // Поиск
         let mut s = h.search; s.y += 14.0 * (1.0 - a1); let foc = self.focus == Some(Field::Home);
         self.hot(Hot::Search, s);

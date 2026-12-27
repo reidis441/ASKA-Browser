@@ -12,7 +12,8 @@ fn closes_p(t: &str) -> bool { matches!(t, "address" | "article" | "aside" | "bl
 fn head_tag(t: &str) -> bool { matches!(t, "base" | "link" | "meta" | "title" | "style" | "script" | "template" | "noscript") }
 fn scope_boundary(t: &str) -> bool { matches!(t, "html" | "table" | "td" | "th" | "caption" | "template" | "button" | "object" | "marquee" | "applet" | "foreignobject") }
 
-struct Builder { dom: Dom, stack: Vec<Id>, fmt: Vec<Id>, html: Id, head: Id, body: Id }
+struct Builder { /// скрипты включены: их текст, комментарии нужны, а noscript — нет
+    js: bool, dom: Dom, stack: Vec<Id>, fmt: Vec<Id>, html: Id, head: Id, body: Id }
 
 impl Builder {
     fn cur(&self) -> Id { *self.stack.last().unwrap() }
@@ -178,13 +179,36 @@ impl Builder {
     }
 }
 
-pub fn parse(src: &str) -> Dom {
-    let mut dom = Dom::new();
+pub fn parse(src: &str) -> Dom { parse_js(src, false) }
+pub fn parse_js(src: &str, js: bool) -> Dom { let mut d = Dom::new(); document(&mut d, 0, src, js); d }
+/// Строит документ внутри корня root
+pub fn document(d: &mut Dom, root: Id, src: &str, js: bool) {
+    let mut dom = std::mem::take(d);
     let html = dom.element("html", vec![]);
-    dom.append(0, html);
+    dom.append(root, html);
     let head = dom.element("head", vec![]);
     dom.append(html, head);
-    let mut b = Builder { dom, stack: vec![html, head], fmt: vec![], html, head, body: NONE };
+    let mut b = Builder { js, dom, stack: vec![html, head], fmt: vec![], html, head, body: NONE };
+    let doctype = build(&mut b, src);
+    b.ensure_body();
+    if root == 0 { b.dom.quirks = !doctype; }
+    *d = b.dom;
+}
+/// innerHTML: разбирает кусок разметки в контексте элемента ctx и возвращает фрагмент
+pub fn fragment(d: &mut Dom, src: &str, ctx: &str) -> Id {
+    let mut dom = std::mem::take(d);
+    let html = dom.create(Data::Fragment);
+    let root = dom.element(ctx, vec![]);
+    let mut b = Builder { js: true, dom, stack: vec![html, root], fmt: vec![], html, head: NONE, body: root };
+    build(&mut b, src);
+    *d = b.dom;
+    let ch = std::mem::take(&mut d.nodes[root as usize].children);
+    for &c in &ch { d.nodes[c as usize].parent = html; }
+    d.nodes[html as usize].children = ch;
+    d.release(root);
+    html
+}
+fn build(b: &mut Builder, src: &str) -> bool {
     let s = src.as_bytes();
     let mut i = 0;
     let mut text = 0;
@@ -196,6 +220,7 @@ pub fn parse(src: &str) -> Dom {
         if text < i { b.text(&decode_entities(&src[text..i], false)); }
         if src[i..].starts_with("<!--") {
             let r = &src[i + 4..];
+            if b.js { let e = r.find("-->").unwrap_or(r.len()); let n = b.dom.create(Data::Comment(if r.starts_with('>') || r.starts_with("->") { String::new() } else { r[..e].to_string() })); let p = b.cur(); b.dom.append(p, n); }
             i = if r.starts_with('>') { i + 5 } else if r.starts_with("->") { i + 6 } else { r.find("-->").map(|k| i + 4 + k + 3).unwrap_or(s.len()) };
             text = i;
             continue;
@@ -255,11 +280,11 @@ pub fn parse(src: &str) -> Dom {
         let in_svg = b.in_stack("svg");
         b.start(&tag, attrs, self_close);
         let rcdata = matches!(tag.as_str(), "title" | "textarea") && !in_svg;
-        if (is_raw(&tag) || rcdata) && !(self_close && in_svg) {
+        if (is_raw(&tag) || rcdata || b.js && tag == "noscript") && !(self_close && in_svg) {
             let e = find_close(s, i, tag.as_bytes()).unwrap_or(s.len());
             let body = &src[i..e];
             let body = if tag == "textarea" { body.strip_prefix("\r\n").or(body.strip_prefix('\n')).unwrap_or(body) } else { body };
-            if tag != "script" && !body.is_empty() {
+            if (b.js || tag != "script") && !body.is_empty() {
                 let t = if rcdata { decode_entities(body, false) } else { body.to_string() };
                 let n = b.dom.create(Data::Text(t));
                 let p = b.cur();
@@ -271,9 +296,7 @@ pub fn parse(src: &str) -> Dom {
         }
     }
     if text < s.len() { b.text(&decode_entities(&src[text..], false)); }
-    b.ensure_body();
-    b.dom.quirks = !doctype;
-    b.dom
+    doctype
 }
 
 pub fn memchr(c: u8, s: &[u8]) -> Option<usize> { s.iter().position(|&b| b == c) }

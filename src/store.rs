@@ -33,8 +33,8 @@ pub const ENGINES: [(&str, &str, &str); 4] = [
 ];
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Cfg { pub engine: usize, pub dark: bool, pub block: bool, pub images: bool, pub history: bool, pub session: bool, pub art: bool, pub clock: bool, pub tiles: bool, pub updates: bool, pub dir: PathBuf, pub win: Option<(i32, i32, i32, i32, bool)> }
-impl Default for Cfg { fn default() -> Self { Cfg { engine: 0, dark: true, block: true, images: true, history: true, session: false, art: true, clock: true, tiles: true, updates: true, dir: known(&FOLDERID_Downloads), win: None } } }
+pub struct Cfg { pub engine: usize, pub dark: bool, pub block: bool, pub images: bool, pub js: bool, pub history: bool, pub session: bool, pub art: bool, pub clock: bool, pub tiles: bool, pub updates: bool, pub dir: PathBuf, pub win: Option<(i32, i32, i32, i32, bool)> }
+impl Default for Cfg { fn default() -> Self { Cfg { engine: 0, dark: true, block: true, images: true, js: true, history: true, session: false, art: true, clock: true, tiles: true, updates: true, dir: known(&FOLDERID_Downloads), win: None } } }
 impl Cfg {
     pub fn load() -> Cfg {
         let mut c = Cfg::default();
@@ -47,11 +47,11 @@ impl Cfg {
         }
         c
     }
-    pub fn flag(&mut self, k: &str) -> Option<&mut bool> { Some(match k { "dark" => &mut self.dark, "block" => &mut self.block, "images" => &mut self.images, "history" => &mut self.history, "session" => &mut self.session, "art" => &mut self.art, "clock" => &mut self.clock, "tiles" => &mut self.tiles, "updates" => &mut self.updates, _ => return None }) }
+    pub fn flag(&mut self, k: &str) -> Option<&mut bool> { Some(match k { "dark" => &mut self.dark, "block" => &mut self.block, "images" => &mut self.images, "js" => &mut self.js, "history" => &mut self.history, "session" => &mut self.session, "art" => &mut self.art, "clock" => &mut self.clock, "tiles" => &mut self.tiles, "updates" => &mut self.updates, _ => return None }) }
     pub fn save(&self) {
         let mut c = self.clone();
         let mut o = format!("engine={}\ndir={}\n", self.engine, self.dir.display());
-        for k in ["dark", "block", "images", "history", "session", "art", "clock", "tiles", "updates"] { o += &format!("{k}={}\n", *c.flag(k).unwrap() as u8); }
+        for k in ["dark", "block", "images", "js", "history", "session", "art", "clock", "tiles", "updates"] { o += &format!("{k}={}\n", *c.flag(k).unwrap() as u8); }
         if let Some(w) = self.win { o += &format!("win={},{},{},{},{}\n", w.0, w.1, w.2, w.3, w.4 as u8); }
         write("settings.txt", o.as_bytes());
     }

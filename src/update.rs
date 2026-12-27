@@ -3,7 +3,6 @@ use crate::net::{self, Req};
 use crate::url::Url;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use windows::core::*;
 use windows::Win32::Security::Cryptography::*;
 
 pub const REPO: &str = "reidis441/ASKA-Browser";

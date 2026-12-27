@@ -1,0 +1,56 @@
+//! Проверки JavaScript: язык и библиотека (tests/js/*.js), страница целиком (dom.html) и защита от зависаний.
+use aska::engine::Key;
+use aska::{engine::*, js::{bind::Host, lib::m, vm::*}, url::Url};
+use std::{sync::{mpsc::*, Mutex}, time::*};
+
+fn deep<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T { std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap() }
+#[test]
+fn language() {
+    deep(|| {
+        let mut vm = Vm::new(Host::default()); let g = vm.global; m(&mut vm, g, "print", 1, |_, _, _| Ok(Value::Undef)); m(&mut vm, g, "gc", 0, |vm, _, _| { vm.gc(); Ok(Value::Undef) });
+        for f in ["00-lang.js", "01-lib.js", "02-async.js"] { let s = std::fs::read_to_string(format!("{}/tests/js/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap(); vm.limit(60_000); if let Err(e) = vm.eval(&s, f) { panic!("{f}: {}", vm.describe(&e)); } let bad = vm.run_jobs(); if let Some(e) = bad.first() { panic!("{f}: {}", vm.describe(e)); } }
+    });
+}
+/// Открывает страницу и ждёт нужное событие
+fn page(html: &str, sec: u64, mut stop: impl FnMut(&Engine, &Ev) -> bool) -> Vec<String> {
+    let (tx, rx) = channel(); let tx = Mutex::new(tx); let e = Engine::start(Opts { dark: true, block: true, images: true, js: true }, 1000.0, 700.0, move |v| { let _ = tx.lock().unwrap().send(v); });
+    e.send(Cmd::Html { url: Url::parse("https://test.local/").unwrap(), html: html.into() }); let t0 = Instant::now(); let mut log = vec![];
+    while t0.elapsed() < Duration::from_secs(sec) { if let Ok(v) = rx.recv_timeout(Duration::from_millis(100)) { match &v { Ev::Title(t) => log.push(format!("title {t}")), Ev::Say(t) => log.push(format!("say {t}")), Ev::Crashed => panic!("поток движка упал"), Ev::Navigate { url, .. } => log.push(format!("nav {url}")), _ => {} } if stop(&e, &v) { return log; } } }
+    panic!("не дождались; было: {log:?}");
+}
+fn titled(html: &str, want: &str) { let mut last = String::new(); let l = page(html, 15, |_, v| if let Ev::Title(t) = v { last = t.clone(); true } else { false }); assert!(last.starts_with(want), "{l:?}"); }
+#[test]
+fn document() { titled(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/js/dom.html")).unwrap(), "ГОТОВО"); }
+#[test]
+fn endless_loop_is_stopped() { let l = page("<p>текст<script>while(true){}</script>", 25, |_, v| matches!(v, Ev::Say(_))); assert!(l[0].contains("слишком долго"), "{l:?}"); }
+#[test]
+fn leaving_does_not_wait_for_a_loop() {
+    let t0 = Instant::now(); let mut sent = false; let html = "<title>два</title><script>document.title='готово'</script>".to_string();
+    let (tx, rx) = channel(); let tx = Mutex::new(tx); let e = Engine::start(Opts { dark: true, block: true, images: true, js: true }, 800.0, 600.0, move |v| { let _ = tx.lock().unwrap().send(v); });
+    let u = Url::parse("https://test.local/").unwrap(); e.send(Cmd::Html { url: u.clone(), html: "<script>while(true){}</script>".into() }); let mut ok = false;
+    while t0.elapsed() < Duration::from_secs(8) { match rx.recv_timeout(Duration::from_millis(50)) { Ok(Ev::Title(t)) if t == "готово" => { ok = true; break; } _ => if !sent && t0.elapsed() > Duration::from_millis(300) { sent = true; e.send(Cmd::Html { url: u.clone(), html: html.clone() }); } } }
+    assert!(ok && t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+}
+#[test]
+fn bombs_do_not_crash() {
+    titled("<script>let r=[];const t=f=>{try{f();r.push('нет')}catch(e){r.push(e.name)}};t(()=>{(function f(){f()})()});t(()=>{let s='x';while(1)s+=s});t(()=>{new Array(1e9).fill(0)});t(()=>{JSON.parse('['.repeat(1e6))});t(()=>{let a=[];a[0]=a;JSON.stringify(a)});t(()=>{let e=document.body;for(let i=0;i<3000;i++)e=e.appendChild(document.createElement('div'))});document.title=r.join()</script>", "RangeError,RangeError,RangeError,");
+}
+#[test]
+fn policy_and_isolation() {
+    titled("<meta http-equiv=content-security-policy content=\"script-src 'nonce-a'\"><script>document.title='плохо'</script><script nonce=a>let r='';try{eval('1')}catch(e){r=e.name}document.body.innerHTML='<img src=x onerror=\"document.title=1\"><script>document.title=2<\\/script>';setTimeout(()=>{document.title='хорошо '+r+' '+typeof require+typeof process},200)</script>", "хорошо EvalError undefinedundefined");
+}
+#[test]
+fn input_reaches_the_page() {
+    let mut step = 0; let html = "<body style='margin:0'><input id=i style='display:block;width:200px;height:30px'><a id=a href='/next' style='display:block;height:40px'>ссылка</a><script>let l=[];i.addEventListener('input',e=>{l.push('i:'+i.value+':'+e.data);document.title=l.join(' ')});i.onchange=()=>l.push('c');addEventListener('keydown',e=>{if(e.key==='x'){e.preventDefault();l.push('x!')}});a.onclick=()=>l.push('click')</script>";
+    let l = page(html, 10, |e, v| { let press = |k: &str, vk: u16| { e.send(Cmd::Press { vk, key: k.into(), code: String::new(), m: 0, rep: false, act: None }); e.send(Cmd::Key(Key::Char(k.into()))); e.send(Cmd::Release { vk, key: k.into(), code: String::new(), m: 0 }); };
+        match v { Ev::List(_) if step == 0 => { step = 1; e.send(Cmd::Mouse(Mouse::Down, 20.0, 15.0, 0, 0, 1)); e.send(Cmd::Mouse(Mouse::Up, 20.0, 15.0, 0, 0, 1)); } Ev::Focus(true) if step == 1 => { step = 2; press("x", 0x58); press("й", 0x51); } Ev::Title(_) if step == 2 => { step = 3; e.send(Cmd::Mouse(Mouse::Down, 20.0, 50.0, 0, 0, 1)); e.send(Cmd::Mouse(Mouse::Up, 20.0, 50.0, 0, 0, 1)); } Ev::Navigate { .. } => return true, _ => {} } false });
+    assert_eq!(l, ["title x! i:й:й", "nav https://test.local/next"]);
+}
+
+/// Прокрутка колесом доходит до window: её слушают ленивые списки и липкие шапки
+#[test]
+fn wheel_scroll_reaches_window() {
+    let mut sent = false; let html = "<body><div style='height:5000px'></div><script>addEventListener('scroll',()=>{document.title='y'+scrollY})</script>";
+    let l = page(html, 10, |e, v| { match v { Ev::List(_) if !sent => { sent = true; e.send(Cmd::Scroll(700.0)); } Ev::Title(_) => return true, _ => {} } false });
+    assert_eq!(l.last().map(|s| s.as_str()), Some("title y700"));
+}

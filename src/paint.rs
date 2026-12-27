@@ -37,13 +37,15 @@ pub enum HitKind { Link(Arc<str>), Node(Id), Text }
 #[derive(Clone, Debug)]
 pub struct Hit { pub r: R, pub clip: u32, pub fixed: bool, pub kind: HitKind, pub edit: bool }
 #[derive(Default, Debug)]
-pub struct List { pub items: Vec<DItem>, pub clips: Vec<(R, f32)>, pub hits: Vec<Hit>, pub w: f32, pub h: f32, pub bg: Color, pub anchors: HashMap<String, f32> }
+pub struct List { /// скриптам нужны события мыши, движение мыши, клавиши
+    pub js: bool, pub moves: bool, pub keys: bool, /// рамки узлов для поиска элемента под курсором
+    pub boxes: Vec<(R, u32, bool, Id)>, pub items: Vec<DItem>, pub clips: Vec<(R, f32)>, pub hits: Vec<Hit>, pub w: f32, pub h: f32, pub bg: Color, pub anchors: HashMap<String, f32> }
 
 pub struct Focus { pub node: Id, pub caret: usize, pub all: bool }
 
 pub struct Painter<'a> {
     pub dom: &'a Dom, pub fonts: &'a mut Fonts, pub env: Env, pub images: &'a HashMap<String, Option<ImgInfo>>, pub data: &'a HashMap<String, Arc<Img>>,
-    pub resolve: &'a dyn Fn(&str) -> Option<String>, pub focus: Option<&'a Focus>, pub list: List,
+    pub resolve: &'a dyn Fn(&str) -> Option<String>, pub focus: Option<&'a Focus>, pub list: List, pub nodes: bool,
     links: HashMap<Id, Option<Arc<str>>>, keys: HashMap<*const Style, Arc<FontKey>>, skip_bg: Id,
 }
 #[derive(Clone, Copy)]
@@ -54,7 +56,7 @@ struct Def<'b> { z: i32, node: Id, b: &'b LBox, x: f32, y: f32, pc: Pc }
 impl<'a> Painter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(dom: &'a Dom, fonts: &'a mut Fonts, env: Env, images: &'a HashMap<String, Option<ImgInfo>>, data: &'a HashMap<String, Arc<Img>>, resolve: &'a dyn Fn(&str) -> Option<String>, focus: Option<&'a Focus>) -> Self {
-        Painter { dom, fonts, env, images, data, resolve, focus, list: List { clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() }, links: HashMap::new(), keys: HashMap::new(), skip_bg: NONE }
+        Painter { dom, fonts, env, images, data, resolve, focus, list: List { clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() }, nodes: false, links: HashMap::new(), keys: HashMap::new(), skip_bg: NONE }
     }
     pub fn run(mut self, root: &LBox, height: f32) -> List {
         // Фон холста: от <html>, иначе от <body>
@@ -134,6 +136,7 @@ impl<'a> Painter<'a> {
         if !st.visible || b.w <= 0.0 { return; }
         let r = R::new(x, y, b.w, b.h);
         let rad = self.radii(&st, b.w, b.h);
+        if self.nodes && b.node != NONE && !st.noev { self.list.boxes.push((r, pc.clip, pc.fixed, b.node)); }
         if b.node != self.skip_bg { self.bg(&st, r, rad, pc); }
         self.border(&st, r, [b.b[0], b.b[1], b.b[2], b.b[3]], rad, pc);
         // Кликабельность блока целиком (ссылка-карточка)
@@ -143,6 +146,7 @@ impl<'a> Painter<'a> {
             if matches!(t, "button" | "summary" | "label" | "input" | "select" | "textarea") { let edit = matches!(&b.kind, Kind::Ctl(Ctl::Text { .. })); self.hit(r, pc, HitKind::Node(b.node), edit); }
         }
     }
+    fn near(&mut self, n: Id, st: &Style, r: R, pc: Pc) { if self.nodes && n != NONE && !st.noev { let n = if self.dom.is_element(n) { n } else { self.dom.parent(n).unwrap_or(0) }; self.list.boxes.push((r, pc.clip, pc.fixed, n)); } }
     fn hit(&mut self, r: R, pc: Pc, kind: HitKind, edit: bool) { self.list.hits.push(Hit { r, clip: pc.clip, fixed: pc.fixed, kind, edit }); }
     fn link(&mut self, n: Id) -> Option<Arc<str>> {
         if n == NONE { return None; }
@@ -206,16 +210,16 @@ impl<'a> Painter<'a> {
         match f {
             Frag::Text { x: fx, y: fy, w, h, text, st, node } => {
                 if !st.visible || st.fs < 1.0 { return; }
-                let r = R::new(x + fx, y + fy, *w, *h);
+                let r = R::new(x + fx, y + fy, *w, *h); self.near(*node, st, r, pc);
                 let font = self.key(st);
                 self.push(r.y, r.y + r.h, pc, Item::Text { r, text: text.clone(), font, ls: st.ls, c: st.color, deco: st.deco, dc: st.deco_color.unwrap_or(st.color) });
                 match self.link(*node) { Some(l) => self.hit(r, pc, HitKind::Link(l), false), None => self.hit(r, pc, HitKind::Text, false) }
                 let mut n = *node;
                 for _ in 0..3 { if let Data::Element { id, .. } = &self.dom.node(n).data { if !id.is_empty() { self.list.anchors.entry(id.to_string()).or_insert(r.y); } } match self.dom.parent(n) { Some(p) => n = p, None => break } }
             }
-            Frag::Bg { x: fx, y: fy, w, h, st, first, last, .. } => {
+            Frag::Bg { x: fx, y: fy, w, h, st, first, last, node, .. } => {
                 if !st.visible { return; }
-                let r = R::new(x + fx, y + fy, *w, *h);
+                let r = R::new(x + fx, y + fy, *w, *h); self.near(*node, st, r, pc);
                 let mut rad = self.radii(st, *w, *h);
                 if !first { rad[0] = 0.0; rad[3] = 0.0; }
                 if !last { rad[1] = 0.0; rad[2] = 0.0; }

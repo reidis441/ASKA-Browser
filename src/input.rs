@@ -1,7 +1,7 @@
 //! Мышь, клавиатура, меню, выделение, поиск по странице.
 use crate::app::*;
 use crate::draw::{STRIP, TOP};
-use aska::{engine::{Cmd, Key}, paint::*, store::*, ui::*, url::*};
+use aska::{engine::{Cmd, Key, Mouse}, paint::*, store::*, ui::*, url::*};
 use std::time::Instant;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -34,7 +34,11 @@ impl App {
         let (x, y) = self.local(p); let t = self.tab();
         if self.hover == Hot::Page && !t.stale { if let Some(l) = &t.list { self.phit = l.hits.iter().rposition(|h| { let q = if h.fixed { y } else { y + t.sy }; h.r.has(x, q) && l.clips.get(h.clip as usize).is_none_or(|c| c.0.has(x, q)) }); } }
         if self.phit != old { self.dirty = true; }
+        let on = self.hover == Hot::Page && self.menu.is_none() || self.held; let k = if on { Mouse::Move } else { Mouse::Leave };
+        if (on || self.inside) && self.tab().list.as_ref().is_some_and(|l| l.js && (l.moves || self.held)) { self.inside = on; let m = if self.held { 16 } else { 0 }; self.tell(k, p, 0, m, 1); }
     }
+    /// Событие мыши для страницы со скриптами
+    fn tell(&self, k: Mouse, p: (f32, f32), b: u8, m: u8, n: u32) { let (x, y) = self.local(p); if let (Some(e), true) = (&self.tab().eng, self.tab().scripted) { e.send(Cmd::Mouse(k, x, y, b, m, n)); } }
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         let p = (x as f32 / self.g.scale, y as f32 / self.g.scale);
         if p == self.mouse { return; }
@@ -85,8 +89,9 @@ impl App {
             Hot::Tab(id) => { if let Some(i) = self.tabs.iter().position(|t| t.id == id) { if i != self.cur { self.switch(i); } self.press = h; let r = self.hots.iter().find(|q| q.0 == h).map(|q| q.1.x).unwrap_or(p.0); self.drag = Drag::Tab(id, p.0 - r, false); self.acts.push(WinAct::Capture(true)); } }
             Hot::Bar => { let v = self.view(); let t = self.tabm(); if let Some(l) = &t.list { let (track, thumb) = crate::draw::bar(v, l.h * t.zoom); let max = (l.h - v.h / t.zoom).max(1.0); let ty = track.y + t.sy / max * (track.h - thumb); let off = if p.1 >= ty && p.1 <= ty + thumb { p.1 - ty } else { thumb / 2.0 }; self.drag = Drag::Bar(off); self.acts.push(WinAct::Capture(true)); self.mouse = (-1.0, -1.0); self.mouse_move(x, y); } }
             Hot::Page => {
+                let live = self.tab().scripted; if live { self.held = true; self.tell(Mouse::Down, p, 0, bits(m), n); }
                 let on = self.phit.and_then(|i| self.tab().list.as_ref().and_then(|l| l.hits.get(i).cloned()));
-                let t = self.tabm(); if t.focus && !matches!(&on, Some(h) if matches!(h.kind, HitKind::Node(_))) { if let Some(e) = &t.eng { e.send(Cmd::Blur); } }
+                let t = self.tabm(); if t.focus && !live && !matches!(&on, Some(h) if matches!(h.kind, HitKind::Node(_))) { if let Some(e) = &t.eng { e.send(Cmd::Blur); } }
                 if matches!(&on, Some(h) if h.kind != HitKind::Text) { return; }
                 let s = self.spot(p); let t = self.tabm();
                 if m.shift && t.sel.is_some() { if let (Some(q), Some(s)) = (&mut t.sel, s) { q.1 = s; } }
@@ -103,6 +108,7 @@ impl App {
         let d = std::mem::replace(&mut self.drag, Drag::None);
         if !matches!(d, Drag::None) { self.acts.push(WinAct::Capture(false)); }
         let h = std::mem::replace(&mut self.press, Hot::None);
+        if std::mem::take(&mut self.held) { let p = self.mouse; self.tell(Mouse::Up, p, 0, bits(m), 1); if let Drag::None = d { self.dirty = true; return; } }
         self.dirty = true;
         if let Drag::Select = d { let t = self.tabm(); if t.sel.is_some_and(|s| s.0 == s.1) { t.sel = None; } return; }
         if h != self.hover || h == Hot::None { return; }
@@ -207,9 +213,11 @@ impl App {
         if self.tab().focus { let t = self.tabm(); t.typed = true; if let Some(e) = &t.eng { e.send(Cmd::Key(Key::Char(s))); } return; }
         // На стартовой странице можно сразу печатать запрос
         if self.tab().start() { if c == 32 { return; } self.set_focus(Field::Home); self.ed[1].edge(true, false); self.ed[1].insert(&s); self.edited(Field::Home); }
+        else if c == 32 && self.tab().list.as_ref().is_some_and(|l| l.js && l.keys) {}
         else if c == 32 { let h = self.view().h * 0.85; let k = if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 { -h } else { h }; self.scroll(k); }
     }
     /// true — клавиша обработана
+    pub fn key_up(&mut self, k: VIRTUAL_KEY, m: Mods) { if self.focus.is_some() || self.menu.is_some() || !self.tab().list.as_ref().is_some_and(|l| l.js && l.keys) { return; } let (key, code) = names(k); if let Some(e) = &self.tab().eng { e.send(Cmd::Release { vk: k.0, key, code, m: bits(m) }); } }
     pub fn key(&mut self, k: VIRTUAL_KEY, m: Mods) -> bool {
         self.dirty = true;
         if let Some(mn) = &mut self.menu {
@@ -248,14 +256,22 @@ impl App {
             }
             return true;
         }
-        if self.tab().focus {
+        let live = self.tab().list.as_ref().is_some_and(|l| l.js && l.keys);
+        if self.tab().focus || live {
             self.blink = Instant::now();
-            let q = match k { VK_LEFT => Key::Left, VK_RIGHT => Key::Right, VK_UP => Key::Up, VK_DOWN => Key::Down, VK_HOME => Key::Home, VK_END => Key::End, VK_BACK => Key::Back, VK_DELETE => Key::Delete, VK_RETURN => Key::Enter, VK_TAB => Key::Tab, VK_ESCAPE => Key::Escape, _ => return false };
+            let q = match k { VK_LEFT => Key::Left, VK_RIGHT => Key::Right, VK_UP => Key::Up, VK_DOWN => Key::Down, VK_HOME => Key::Home, VK_END => Key::End, VK_BACK => Key::Back, VK_DELETE => Key::Delete, VK_RETURN => Key::Enter, VK_TAB => Key::Tab, VK_ESCAPE => Key::Escape, _ if live => Key::Char(String::new()), _ => return false };
+            // Сначала клавишу получает страница; не нужна ей — действует обычное поведение (Ev::Unkey)
+            if live { let (key, code) = names(k); let act = if matches!(q, Key::Char(_)) { None } else { Some(q) }; let rep = self.rep; let t = self.tabm(); t.typed |= t.focus && k == VK_BACK; if let Some(e) = &t.eng { e.send(Cmd::Press { vk: k.0, key, code, m: bits(m), rep, act }); } return true; }
             let t = self.tabm(); if matches!(q, Key::Back | Key::Delete) { t.typed = true; } if let Some(e) = &t.eng { e.send(Cmd::Key(q)); }
             return true;
         }
-        let page = self.view().h * 0.85;
+        self.plain(k, bits(m))
+    }
+    /// Клавиши, действующие на саму страницу: прокрутка и отмена
+    pub fn plain(&mut self, k: VIRTUAL_KEY, m: u8) -> bool {
+        let page = self.view().h * 0.85; if m & 5 != 0 { return false; }
         match k {
+            VK_SPACE if self.tab().scripted => self.scroll(if m & 2 != 0 { -page } else { page }),
             VK_DOWN => self.scroll(70.0), VK_UP => self.scroll(-70.0), VK_NEXT => self.scroll(page), VK_PRIOR => self.scroll(-page), VK_HOME => self.scroll(-1e9), VK_END => self.scroll(1e9),
             VK_ESCAPE => { if self.find { self.find = false; self.fhits.clear(); } else if self.tab().loading { self.reload(); } else { self.tabm().sel = None; } }
             _ => return false,
@@ -301,6 +317,18 @@ impl App {
     }
     pub fn step_find(&mut self, d: i32) { let n = self.fhits.len() as i32; if n > 0 { self.fcur = (self.fcur as i32 + d).rem_euclid(n) as usize; if let Some(l) = &self.tab().list { self.ffrom = l.items.get(self.fhits[self.fcur].0 .0).map(|i| i.y0).unwrap_or(0.0); } self.show_find(); } }
     fn show_find(&mut self) { let v = self.view(); if let (Some(h), Some(l)) = (self.fhits.get(self.fcur).copied(), self.tab().list.clone()) { if let Some(it) = l.items.get(h.0 .0) { let t = self.tabm(); let vh = v.h / t.zoom; if !it.fixed && (it.y0 < t.to + 20.0 || it.y1 > t.to + vh - 40.0) { t.to = (it.y0 - vh * 0.35).clamp(0.0, (l.h - vh).max(0.0)); } } } self.dirty = true; }
+}
+/// Клавиши-модификаторы, как их ждёт движок
+fn bits(m: Mods) -> u8 { m.ctrl as u8 | (m.shift as u8) << 1 | (m.alt as u8) << 2 }
+/// KeyboardEvent.key и code для клавиши Windows
+fn names(k: VIRTUAL_KEY) -> (String, String) {
+    let n = match k { VK_RETURN => "Enter", VK_ESCAPE => "Escape", VK_TAB => "Tab", VK_BACK => "Backspace", VK_DELETE => "Delete", VK_INSERT => "Insert", VK_LEFT => "ArrowLeft", VK_RIGHT => "ArrowRight", VK_UP => "ArrowUp", VK_DOWN => "ArrowDown", VK_HOME => "Home", VK_END => "End", VK_PRIOR => "PageUp", VK_NEXT => "PageDown", VK_SHIFT => "Shift", VK_CONTROL => "Control", VK_MENU => "Alt", VK_LWIN | VK_RWIN => "Meta", VK_CAPITAL => "CapsLock", VK_NUMLOCK => "NumLock", VK_PAUSE => "Pause", VK_APPS => "ContextMenu", _ => "" };
+    let f = if (VK_F1.0..=VK_F24.0).contains(&k.0) { format!("F{}", k.0 - VK_F1.0 + 1) } else { String::new() };
+    let code = match k.0 { 0x41..=0x5a => format!("Key{}", k.0 as u8 as char), 0x30..=0x39 => format!("Digit{}", k.0 as u8 as char), 0x60..=0x69 => format!("Numpad{}", k.0 - 0x60), 0x20 => "Space".into(), 0xba => "Semicolon".into(), 0xbb => "Equal".into(), 0xbc => "Comma".into(), 0xbd => "Minus".into(), 0xbe => "Period".into(), 0xbf => "Slash".into(), 0xc0 => "Backquote".into(), 0xdb => "BracketLeft".into(), 0xdc => "Backslash".into(), 0xdd => "BracketRight".into(), 0xde => "Quote".into(), 0x6a => "NumpadMultiply".into(), 0x6b => "NumpadAdd".into(), 0x6d => "NumpadSubtract".into(), 0x6e => "NumpadDecimal".into(), 0x6f => "NumpadDivide".into(), 0x10 => "ShiftLeft".into(), 0x11 => "ControlLeft".into(), 0x12 => "AltLeft".into(), _ if !f.is_empty() => f.clone(), _ => n.to_string() };
+    if !n.is_empty() { return (n.into(), code); } if !f.is_empty() { return (f.clone(), code); }
+    // Символ текущей раскладки. Ctrl не учитывается: иначе вместо буквы получится управляющий код
+    let mut st = [0u8; 256]; let mut b = [0u16; 8]; let c = unsafe { let _ = GetKeyboardState(&mut st); if st[VK_MENU.0 as usize] & 128 == 0 { for i in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL] { st[i.0 as usize] = 0; } } ToUnicode(k.0 as u32, MapVirtualKeyW(k.0 as u32, MAPVK_VK_TO_VSC), Some(&st), &mut b, 4) };
+    (if c > 0 { String::from_utf16_lossy(&b[..c as usize]) } else { "Unidentified".into() }, code)
 }
 /// Кириллица в адресе показывается буквами, остальное остаётся закодированным
 fn percent_nice(s: &str) -> String { let d = percent_decode(s); if d.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\u{fffd}' || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) || Url::parse(&d).map(|u| u.to_string()) != Url::parse(s).map(|u| u.to_string()) { s.into() } else { d } }

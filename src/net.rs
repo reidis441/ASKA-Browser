@@ -8,7 +8,7 @@ use windows::core::*;
 use windows::Win32::Networking::WinHttp::*;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const UA: &str = concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) ASKA/", env!("CARGO_PKG_VERSION"));
+pub const UA: &str = concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) ASKA/", env!("CARGO_PKG_VERSION"));
 
 struct H(*mut c_void);
 unsafe impl Send for H {}
@@ -51,7 +51,10 @@ fn session(dl: bool) -> &'static H {
 
 #[derive(Clone, Default, Debug)]
 pub struct Req { pub url: Url, pub post: Option<(String, Vec<u8>)>, pub referrer: Option<Url>, /// адрес страницы верхнего уровня; None — это сама страница
-    pub top: Option<Url>, pub accept: &'static str, pub range: Option<u64>, pub if_range: Option<String>, pub dl: bool, pub allow_http: bool }
+    pub top: Option<Url>, pub accept: &'static str, pub range: Option<u64>, pub if_range: Option<String>, pub dl: bool, pub allow_http: bool, /// запрос скрипта: свой метод и заголовки
+    pub x: Option<Box<Own>> }
+#[derive(Clone, Default, Debug)]
+pub struct Own { pub method: String, pub headers: Vec<(String, String)>, pub body: Vec<u8>, pub origin: Option<String>, pub cookies: bool }
 
 pub struct Resp { pub url: Url, pub status: u32, pub headers: Vec<(String, String)>, req: H, _con: H }
 impl Resp {
@@ -93,10 +96,11 @@ pub fn open(rq: &Req) -> std::result::Result<Resp, NetErr> {
         if !url.is_web() { return Err(NetErr::Blocked); }
         // HTTPS по умолчанию. Обычный HTTP — только с явного разрешения.
         let was_http = url.scheme == "http" && !url.is_loopback();
-        if was_http && !rq.allow_http { url.scheme = "https".into(); if url.port == Some(80) { url.port = None; } }
+        let allow = rq.allow_http || same_http(rq, &url);
+        if was_http && !allow { url.scheme = "https".into(); if url.port == Some(80) { url.port = None; } }
         if let Some(t) = &rq.top { if is_private(&url.host) && !is_private(&t.host) { return Err(NetErr::Blocked); } }
         let r = match once(rq, &url, &post) {
-            Err(e) if was_http && !rq.allow_http && !matches!(e, NetErr::Offline | NetErr::Dns | NetErr::Cancelled) => { url.scheme = "http".into(); return Err(NetErr::Insecure(url.to_string())); }
+            Err(e) if was_http && !allow && !matches!(e, NetErr::Offline | NetErr::Dns | NetErr::Cancelled) => { url.scheme = "http".into(); return Err(NetErr::Insecure(url.to_string())); }
             r => r?,
         };
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
@@ -113,6 +117,9 @@ pub fn open(rq: &Req) -> std::result::Result<Resp, NetErr> {
     Err(NetErr::Redirects)
 }
 
+/// Страница, открытая по HTTP с согласия пользователя, берёт свои файлы так же
+fn same_http(rq: &Req, u: &Url) -> bool { rq.top.as_ref().is_some_and(|t| t.scheme == "http" && t.host == u.host) }
+
 fn once(rq: &Req, u: &Url, post: &Option<(String, Vec<u8>)>) -> std::result::Result<Resp, NetErr> {
     unsafe {
         let s = session(rq.dl);
@@ -120,7 +127,7 @@ fn once(rq: &Req, u: &Url, post: &Option<(String, Vec<u8>)>) -> std::result::Res
         let con = H(WinHttpConnect(s.0, &HSTRING::from(u.host.trim_matches(|c| c == '[' || c == ']')), u.port_or_default(), 0));
         if con.0.is_null() { return Err(last()); }
         let fl = if u.scheme == "https" { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
-        let r = H(WinHttpOpenRequest(con.0, if post.is_some() { w!("POST") } else { w!("GET") }, &HSTRING::from(u.path_query()), None, None, std::ptr::null(), WINHTTP_OPEN_REQUEST_FLAGS(fl.0 | WINHTTP_FLAG_ESCAPE_DISABLE.0)));
+        let r = H(WinHttpOpenRequest(con.0, &HSTRING::from(match &rq.x { Some(x) => x.method.as_str(), None if post.is_some() => "POST", None => "GET" }), &HSTRING::from(u.path_query()), None, None, std::ptr::null(), WINHTTP_OPEN_REQUEST_FLAGS(fl.0 | WINHTTP_FLAG_ESCAPE_DISABLE.0)));
         if r.0.is_null() { return Err(last()); }
         // Cookies и перенаправления ведём сами; автоматическая отправка учётных данных Windows запрещена.
         let _ = WinHttpSetOption(Some(r.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&(WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION).to_ne_bytes()));
@@ -130,12 +137,13 @@ fn once(rq: &Req, u: &Url, post: &Option<(String, Vec<u8>)>) -> std::result::Res
         let cross = rq.referrer.as_ref().map(|r| r.is_web() && r.site() != u.site()).unwrap_or(false);
         let third = rq.top.as_ref().map(|t| t.site() != u.site()).unwrap_or(false);
         // Сторонние cookies не отправляются; межсайтовый POST идёт без cookies (защита от CSRF).
-        let use_cookies = !third && !(post.is_some() && cross);
+        let use_cookies = !third && !(post.is_some() && cross) && rq.x.as_ref().map(|x| x.cookies).unwrap_or(true);
         if use_cookies { let c = cookies(u); if !c.is_empty() { h += &format!("Cookie: {c}\r\n"); } }
         if let Some(p) = rq.range { h += &format!("Range: bytes={p}-\r\n"); if let Some(e) = &rq.if_range { h += &format!("If-Range: {e}\r\n"); } }
         if let Some((t, _)) = post { h += &format!("Content-Type: {t}\r\n"); if let Some(rf) = &rq.referrer { if rf.is_web() { h += &format!("Origin: {}://{}\r\n", rf.scheme, rf.host); } } }
+        if let Some(x) = &rq.x { if let Some(o) = &x.origin { h += &format!("Origin: {o}\r\n"); } for (k, v) in &x.headers { if k == "accept" { let i = h.find("\r\n").unwrap(); h.replace_range(..i, &format!("Accept: {v}")); } else { h += &format!("{k}: {v}\r\n"); } } let _ = WinHttpSetTimeouts(r.0, 10_000, 10_000, 30_000, 60_000); }
         let hw: Vec<u16> = h.encode_utf16().collect();
-        let body = post.as_ref().map(|p| p.1.as_slice()).unwrap_or(&[]);
+        let body = rq.x.as_ref().map(|x| x.body.as_slice()).or(post.as_ref().map(|p| p.1.as_slice())).unwrap_or(&[]);
         WinHttpSendRequest(r.0, Some(&hw), if body.is_empty() { None } else { Some(body.as_ptr() as *const c_void) }, body.len() as u32, body.len() as u32, 0).map_err(neterr)?;
         WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(neterr)?;
         let mut n = 0u32;
@@ -155,21 +163,26 @@ fn once(rq: &Req, u: &Url, post: &Option<(String, Vec<u8>)>) -> std::result::Res
 
 // ---------- Cookies: только в памяти, исчезают при закрытии ----------
 
-struct Cookie { name: String, val: String, domain: String, host_only: bool, path: String, secure: bool, exp: Option<SystemTime> }
+struct Cookie { name: String, val: String, domain: String, host_only: bool, path: String, secure: bool, http: bool, exp: Option<SystemTime> }
 fn jar() -> &'static Mutex<Vec<Cookie>> { static J: Mutex<Vec<Cookie>> = Mutex::new(Vec::new()); &J }
 pub fn clear_cookies() { jar().lock().unwrap().clear(); }
-fn cookies(u: &Url) -> String {
+fn cookies(u: &Url) -> String { cookie_list(u, false) }
+/// document.cookie не видит cookies с пометкой HttpOnly
+pub fn doc_cookies(u: &Url) -> String { if u.is_web() { cookie_list(u, true) } else { String::new() } }
+pub fn set_doc_cookie(u: &Url, s: &str) { if u.is_web() && s.len() < 8192 && !s.contains(['\r', '\n', '\0']) { put_cookie(u, s, true); } }
+fn cookie_list(u: &Url, doc: bool) -> String {
     let now = SystemTime::now();
     let mut j = jar().lock().unwrap();
     j.retain(|c| c.exp.map(|e| e > now).unwrap_or(true));
-    let mut v: Vec<&Cookie> = j.iter().filter(|c| (c.domain == u.host || (!c.host_only && u.host.ends_with(&format!(".{}", c.domain)))) && (u.path == c.path || (u.path.starts_with(&c.path) && (c.path.ends_with('/') || u.path.as_bytes().get(c.path.len()) == Some(&b'/')))) && (!c.secure || u.scheme == "https")).collect();
+    let mut v: Vec<&Cookie> = j.iter().filter(|c| !(doc && c.http) && (c.domain == u.host || (!c.host_only && u.host.ends_with(&format!(".{}", c.domain)))) && (u.path == c.path || (u.path.starts_with(&c.path) && (c.path.ends_with('/') || u.path.as_bytes().get(c.path.len()) == Some(&b'/')))) && (!c.secure || u.scheme == "https")).collect();
     v.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
     v.iter().map(|c| format!("{}={}", c.name, c.val)).collect::<Vec<_>>().join("; ")
 }
-fn set_cookie(u: &Url, s: &str) {
+fn set_cookie(u: &Url, s: &str) { put_cookie(u, s, false) }
+fn put_cookie(u: &Url, s: &str, doc: bool) {
     let mut p = s.split(';');
     let Some((n, v)) = p.next().and_then(|x| x.split_once('=')) else { return };
-    let mut c = Cookie { name: n.trim().into(), val: v.trim().into(), domain: u.host.clone(), host_only: true, path: u.path[..u.path.rfind('/').unwrap_or(0).max(1).min(u.path.len())].into(), secure: false, exp: None };
+    let mut c = Cookie { name: n.trim().into(), val: v.trim().into(), domain: u.host.clone(), host_only: true, path: u.path[..u.path.rfind('/').unwrap_or(0).max(1).min(u.path.len())].into(), secure: false, http: false, exp: None };
     let mut maxage = false;
     for a in p {
         let (k, v) = a.split_once('=').unwrap_or((a, ""));
@@ -177,7 +190,7 @@ fn set_cookie(u: &Url, s: &str) {
         match k.trim().to_ascii_lowercase().as_str() {
             "domain" => { let d = v.trim_start_matches('.').to_ascii_lowercase(); if d.is_empty() { continue; } let ok = (u.host == d || u.host.ends_with(&format!(".{d}"))) && d.len() >= u.site().len() && d.contains('.'); if !ok { return; } c.domain = d; c.host_only = false; }
             "path" if v.starts_with('/') => c.path = v.into(),
-            "secure" => c.secure = true,
+            "secure" => c.secure = true, "httponly" => { if doc { return; } c.http = true; }
             "max-age" => { maxage = true; let s = v.parse::<i64>().unwrap_or(0); c.exp = Some(if s <= 0 { SystemTime::UNIX_EPOCH } else { SystemTime::now() + Duration::from_secs((s as u64).min(400 * 86400)) }); }
             "expires" if !maxage => if let Some(t) = http_date(v) { c.exp = Some(t) },
             _ => {}
@@ -187,6 +200,7 @@ fn set_cookie(u: &Url, s: &str) {
     if c.name.starts_with("__Secure-") && !c.secure { return; }
     if c.name.starts_with("__Host-") && (!c.secure || !c.host_only || c.path != "/") { return; }
     let mut j = jar().lock().unwrap();
+    let old = |x: &Cookie| x.name == c.name && x.domain == c.domain && x.path == c.path; if doc && j.iter().any(|x| x.http && old(x)) { return; }
     j.retain(|x| !(x.name == c.name && x.domain == c.domain && x.path == c.path));
     if c.val.len() < 8192 && c.exp.map(|e| e > SystemTime::now()).unwrap_or(true) { j.push(c); if j.len() > 3000 { j.remove(0); } }
 }
@@ -232,6 +246,59 @@ pub fn sub(rq: &Req, max: usize) -> std::result::Result<Body, NetErr> {
     Ok(v)
 }
 
+// ---------- Запросы скриптов ----------
+
+pub struct Fetch { pub url: Url, pub method: String, pub headers: Vec<(String, String)>, pub body: Option<Vec<u8>>, /// 0 — cors, 1 — no-cors, 2 — same-origin
+    pub mode: u8, /// 0 — только свой источник, 1 — всегда, 2 — никогда
+    pub creds: u8, /// 0 — следовать, 1 — ошибка, 2 — вернуть как есть
+    pub redirect: u8, pub page: Url }
+pub struct Fetched { pub status: u32, pub url: Url, pub headers: Vec<(String, String)>, pub body: Vec<u8>, pub opaque: bool }
+fn origin(u: &Url) -> String { format!("{}://{}{}", u.scheme, u.host, u.port.map(|p| format!(":{p}")).unwrap_or_default()) }
+fn token(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) }
+/// Заголовки, которые страница не вправе задавать сама
+fn forbidden(k: &str) -> bool { k.starts_with("sec-") || k.starts_with("proxy-") || k.starts_with("access-control-") || matches!(k, "accept-charset" | "accept-encoding" | "connection" | "content-length" | "cookie" | "cookie2" | "date" | "dnt" | "expect" | "host" | "keep-alive" | "origin" | "referer" | "set-cookie" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "user-agent" | "via" | "range") }
+fn simple(k: &str, v: &str) -> bool { v.len() <= 128 && match k { "accept" => !v.contains(['"', '(', ')', ':', '<', '>', '?', '@', '[', ']', '{', '}']), "accept-language" | "content-language" => true, "content-type" => matches!(v.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(), "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"), _ => false } }
+fn granted(h: &[(String, String)], o: &str, creds: bool) -> bool { let get = |n: &str| h.iter().find(|x| x.0 == n).map(|x| x.1.trim()); let a = get("access-control-allow-origin"); (a == Some(o) && (!creds || get("access-control-allow-credentials") == Some("true"))) || (!creds && a == Some("*")) }
+/// fetch() и XMLHttpRequest: правила CORS проверяются на каждом шаге, включая перенаправления.
+pub fn fetch(f: &Fetch, max: usize) -> std::result::Result<Fetched, NetErr> {
+    let mut method = f.method.clone(); if !token(&method) || matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") { return Err(NetErr::Blocked); }
+    let home = origin(&f.page); let mut from = home.clone(); let mut url = f.url.clone(); let mut body = f.body.clone().unwrap_or_default(); let mut far = false;
+    let mut head: Vec<(String, String)> = f.headers.iter().filter(|(k, v)| token(k) && !forbidden(k) && !v.contains(['\r', '\n', '\0'])).cloned().collect();
+    if f.mode == 1 { if !matches!(method.as_str(), "GET" | "HEAD" | "POST") { return Err(NetErr::Blocked); } head.retain(|(k, v)| simple(k, v)); }
+    for _ in 0..20 {
+        if !url.is_web() { return Err(NetErr::Blocked); }
+        if url.scheme == "http" && !url.is_loopback() && !(f.page.scheme == "http" && f.page.host == url.host) { url.scheme = "https".into(); if url.port == Some(80) { url.port = None; } }
+        if is_private(&url.host) && !is_private(&f.page.host) { return Err(NetErr::Blocked); }
+        let cross = far || origin(&url) != home; if cross && f.mode == 2 { return Err(NetErr::Blocked); }
+        far |= cross; let cors = cross && f.mode == 0; let creds = f.creds == 1 || f.creds == 0 && !cross;
+        let mut rq = Req { url: url.clone(), referrer: Some(f.page.clone()), top: Some(f.page.clone()), ..Default::default() };
+        if cors { preflight(&rq, &method, &head, &from, creds)?; }
+        rq.x = Some(Box::new(Own { method: method.clone(), headers: head.clone(), body: body.clone(), origin: (cors || !matches!(method.as_str(), "GET" | "HEAD")).then(|| from.clone()), cookies: creds }));
+        let mut r = once(&rq, &url, &None)?;
+        if cors && !granted(&r.headers, &from, creds) { return Err(NetErr::Blocked); }
+        if matches!(r.status, 301 | 302 | 303 | 307 | 308) { if let Some(n) = r.header("location").and_then(|l| url.join(l)) {
+            match f.redirect { 1 => return Err(NetErr::Blocked), 2 => return Ok(Fetched { status: 0, url: f.url.clone(), headers: vec![], body: vec![], opaque: true }), _ => {} }
+            if (r.status == 303 && !matches!(method.as_str(), "GET" | "HEAD")) || (matches!(r.status, 301 | 302) && method == "POST") { method = "GET".into(); body.clear(); head.retain(|h| !h.0.starts_with("content-")); }
+            if origin(&n) != origin(&url) { head.retain(|h| h.0 != "authorization"); if cross { from = "null".into(); } } url = n; continue;
+        } }
+        if cross && f.mode == 1 { return Ok(Fetched { status: 0, url, headers: vec![], body: vec![], opaque: true }); }
+        let b = r.read_all(max)?; let mut h = std::mem::take(&mut r.headers); let expose: Vec<String> = h.iter().filter(|x| x.0 == "access-control-expose-headers").flat_map(|x| x.1.split(',').map(|s| s.trim().to_ascii_lowercase()).collect::<Vec<_>>()).collect(); let star = !creds && expose.iter().any(|x| x == "*");
+        h.retain(|(k, _)| k != "set-cookie" && k != "set-cookie2" && (!cors || star || matches!(k.as_str(), "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma") || expose.contains(k)));
+        return Ok(Fetched { status: r.status, url, headers: h, body: b, opaque: false });
+    }
+    Err(NetErr::Redirects)
+}
+/// Предварительный запрос: разрешает ли чужой сервер такой метод и заголовки
+fn preflight(rq: &Req, method: &str, head: &[(String, String)], from: &str, creds: bool) -> std::result::Result<(), NetErr> {
+    let mut names: Vec<&str> = head.iter().filter(|(k, v)| !simple(k, v)).map(|x| x.0.as_str()).collect(); names.sort(); names.dedup(); if matches!(method, "GET" | "HEAD" | "POST") && names.is_empty() { return Ok(()); }
+    static OKS: Mutex<Vec<(String, Instant)>> = Mutex::new(vec![]); let key = format!("{} {} {method} {} {from} {creds}", rq.top.as_ref().map(|t| t.site()).unwrap_or_default(), rq.url.without_fragment(), names.join(",")); { let mut o = OKS.lock().unwrap(); o.retain(|x| x.1 > Instant::now()); if o.iter().any(|x| x.0 == key) { return Ok(()); } }
+    let mut q = rq.clone(); let mut h = vec![("access-control-request-method".to_string(), method.to_string())]; if !names.is_empty() { h.push(("access-control-request-headers".into(), names.join(","))); } q.x = Some(Box::new(Own { method: "OPTIONS".into(), headers: h, body: vec![], origin: Some(from.into()), cookies: false }));
+    let r = once(&q, &q.url, &None)?; if !(200..300).contains(&r.status) || !granted(&r.headers, from, creds) { return Err(NetErr::Blocked); }
+    let list = |n: &str| -> Vec<String> { r.headers.iter().filter(|x| x.0 == n).flat_map(|x| x.1.split(',').map(|s| s.trim().to_string()).collect::<Vec<_>>()).collect() }; let (ms, hs) = (list("access-control-allow-methods"), list("access-control-allow-headers"));
+    if !(matches!(method, "GET" | "HEAD" | "POST") || ms.iter().any(|m| m == method || m == "*" && !creds)) { return Err(NetErr::Blocked); } if !names.iter().all(|n| hs.iter().any(|h| h.eq_ignore_ascii_case(n) || h == "*" && !creds && *n != "authorization")) { return Err(NetErr::Blocked); }
+    let age = r.header("access-control-max-age").and_then(|a| a.parse::<u64>().ok()).unwrap_or(5).min(600); let mut o = OKS.lock().unwrap(); if o.len() > 500 { o.clear(); } o.push((key, Instant::now() + Duration::from_secs(age))); Ok(())
+}
+
 // ---------- Пул потоков ----------
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -241,7 +308,7 @@ pub fn spawn(f: impl FnOnce() + Send + 'static) {
     let tx = P.get_or_init(|| {
         let (tx, rx) = channel::<Job>();
         let rx = std::sync::Arc::new(Mutex::new(rx));
-        for _ in 0..10 { let rx = rx.clone(); let _ = std::thread::Builder::new().name("net".into()).stack_size(512 << 10).spawn(move || loop { let j = { rx.lock().unwrap().recv() }; match j { Ok(j) => { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)); } Err(_) => return } }); }
+        for _ in 0..14 { let rx = rx.clone(); let _ = std::thread::Builder::new().name("net".into()).stack_size(512 << 10).spawn(move || loop { let j = { rx.lock().unwrap().recv() }; match j { Ok(j) => { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)); } Err(_) => return } }); }
         Mutex::new(tx)
     });
     let _ = tx.lock().unwrap().send(Box::new(f));
@@ -258,6 +325,16 @@ mod tests {
         assert_eq!(cookies(&Url::parse("https://shop.com.evil.net/").unwrap()), "");
         set_cookie(&u, "t=; Domain=shop.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
         assert_eq!(cookies(&u), "s=1");
+    }
+    #[test] fn script_cookies() {
+        let u = Url::parse("https://js.cookies.org/").unwrap(); set_cookie(&u, "sid=1; HttpOnly; Path=/"); set_doc_cookie(&u, "a=2; path=/"); set_doc_cookie(&u, "sid=9; path=/"); set_doc_cookie(&u, "x=1; HttpOnly");
+        assert_eq!(doc_cookies(&u), "a=2"); assert!(cookies(&u).contains("sid=1"));
+    }
+    #[test] fn cors() {
+        let h = |v: &[(&str, &str)]| v.iter().map(|x| (x.0.to_string(), x.1.to_string())).collect::<Vec<_>>();
+        assert!(granted(&h(&[("access-control-allow-origin", "*")]), "https://a.b", false)); assert!(!granted(&h(&[("access-control-allow-origin", "*")]), "https://a.b", true)); assert!(!granted(&h(&[]), "https://a.b", false));
+        assert!(granted(&h(&[("access-control-allow-origin", "https://a.b"), ("access-control-allow-credentials", "true")]), "https://a.b", true)); assert!(!granted(&h(&[("access-control-allow-origin", "https://a.b")]), "https://a.b", true));
+        assert!(forbidden("cookie") && forbidden("sec-fetch-site") && !forbidden("x-requested-with")); assert!(simple("content-type", "text/plain") && !simple("content-type", "application/json"));
     }
     #[test] fn dates() { assert_eq!(http_date("Wed, 21 Oct 2015 07:28:00 GMT").unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), 1445412480); }
 }
