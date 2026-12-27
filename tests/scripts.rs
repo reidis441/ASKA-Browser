@@ -89,6 +89,7 @@ fn wheel_scroll_reaches_window() {
 /// Видео с пометкой muted и со сценарием muted = true не издаёт ни звука, а играет
 #[test]
 fn muted_video_is_silent() {
+    if !aska::mf::can(aska::mf::Codec::Vp9) || !aska::mf::can(aska::mf::Codec::Vp8) || !aska::mf::can(aska::mf::Codec::Opus) { println!("в этой Windows нет декодеров WebM, проверка пропущена"); return; }
     std::env::set_var("ASKA_TEST", "1"); let d = aska::js::bind::b64(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/media/c.webm")).unwrap());
     let s = format!("<video id=a muted autoplay></video><video id=b></video><script>const s='data:video/webm;base64,{d}';a.src=s;b.src=s;b.muted=true;b.play();b.volume=.5;let n=0;b.ontimeupdate=()=>{{if(b.currentTime>1&&a.currentTime>.5&&!n++)document.title='играет '+a.videoWidth+b.muted+b.volume+a.paused}}</script>");
     let h = || aska::sound::HEARD.load(std::sync::atomic::Ordering::Relaxed); let was = h(); titled(&s, "играет 320true0.5false"); assert_eq!(h(), was);

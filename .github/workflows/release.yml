@@ -15,7 +15,13 @@ jobs:
         shell: bash
         run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - name: Тесты
-        run: cargo test --profile fast --lib --test scripts --test sandbox
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --profile fast --no-fail-fast --lib --test scripts --test sandbox 2>&1 | tee tests.log; then
+            grep -aE "^test .*FAILED|panicked at|^error" -A2 tests.log | head -n 40 | sed 's/^/::error::/' || true
+            exit 1
+          fi
       - name: Сборка
         shell: pwsh
         run: ./tools/release.ps1

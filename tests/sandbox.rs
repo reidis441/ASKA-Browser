@@ -18,7 +18,9 @@ fn jail_is_closed() {
     let q = format!("{}\n{}\n{port}", file.display(), std::process::id()); assert!(tx.write(&(q.len() as u32).to_le_bytes()) && tx.write(q.as_bytes()));
     let mut n = [0u8; 4]; assert!(rx.read(&mut n), "процесс не ответил"); let mut b = vec![0u8; u32::from_le_bytes(n) as usize]; assert!(rx.read(&mut b));
     let s = String::from_utf8(b).unwrap(); let left = dir.join("aska-probe.txt").exists(); let _ = std::fs::remove_dir_all(&dir); println!("{s}");
-    let bad: Vec<&str> = s.lines().filter(|l| { let (n, v) = l.rsplit_once(' ').unwrap(); n.starts_with('+') != (v == "true") }).collect();
+    // Декодеры есть не в каждой Windows (в серверной нет VP8 и VP9): в клетке должно работать то же, что и снаружи
+    use aska::mf::{can, Codec::*}; let want = |n: &str| match n { "+видео" => can(H264), "+звук" => can(Aac) && can(Mp3), "+vp8" => can(Vp8), "+vp9" => can(Vp9), "+opus" => can(Opus), _ => n.starts_with('+') };
+    let bad: Vec<&str> = s.lines().filter(|l| { let (n, v) = l.rsplit_once(' ').unwrap(); want(n) != (v == "true") }).collect();
     assert!(bad.is_empty() && !left, "{bad:?}"); assert_eq!(s.lines().count(), 17);
 }
 
