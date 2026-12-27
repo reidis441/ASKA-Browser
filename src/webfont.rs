@@ -2,6 +2,7 @@
 //! Распаковку WOFF/WOFF2 и разбор контуров выполняет сама система.
 use crate::css::{parse_decls, Tok};
 use crate::text::{factory, FontKey};
+use crate::wire::Part;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::*;
@@ -48,7 +49,10 @@ pub fn shown(f: &str) -> &str { split(f).and_then(|x| x.0.split_once('\u{1}')).m
 pub fn find(key: &str) -> Option<Fam> { registry().lock().ok()?.get(key).cloned() }
 
 #[derive(Clone)]
-enum State { Idle, Loading, Ready(IDWriteFontFile, bool), Bad }
+enum State { Idle, Loading, Ready(Arc<Loaded>), Bad }
+/// Загруженный файл; у закрытого процесса — и его номер у главного
+struct Loaded { file: IDWriteFontFile, var: bool, id: u32 }
+impl Drop for Loaded { fn drop(&mut self) { if let Some(g) = crate::guest::get() { g.no_file(self.id); } } }
 struct Face { rule: Rule, at: usize, state: State }
 /// Веб-шрифты одного документа
 #[derive(Default)]
@@ -56,7 +60,7 @@ pub struct Web { faces: HashMap<String, Vec<Face>>, keys: HashMap<String, String
 impl Drop for Web { fn drop(&mut self) { self.old.extend(self.keys.drain().map(|k| k.1)); self.sweep(); } }
 
 impl Web {
-    fn sweep(&mut self) { if let Ok(mut m) = registry().lock() { for k in self.old.drain(..) { m.remove(&k); } } }
+    fn sweep(&mut self) { if let Ok(mut m) = registry().lock() { for k in self.old.drain(..) { if let Some(g) = crate::guest::get() { g.no_font(&k); } m.remove(&k); } } }
     pub fn has(&self, low: &str) -> bool { self.faces.contains_key(low) }
     pub fn key(&self, low: &str) -> Option<&String> { self.keys.get(low) }
     /// Правила, у которых есть только local(): другое имя системного шрифта
@@ -83,19 +87,26 @@ impl Web {
     pub fn idle(&self) -> bool { self.used.iter().any(|u| self.faces.get(&u.0).is_some_and(|l| l.iter().any(|f| matches!(f.state, State::Idle)))) }
     /// Файл загружен (или нет): true — семейство пересобрано
     pub fn got(&mut self, url: &str, data: Option<Vec<u8>>) -> bool {
-        let file = data.and_then(|d| { let var = tables(&d).any(|t| t == *b"fvar"); memory(&d).map(|f| State::Ready(f, var)) }).unwrap_or(State::Bad); let bad = matches!(file, State::Bad);
+        let file = data.and_then(|d| { let var = tables(&d).any(|t| t == *b"fvar"); memory(&d).map(|file| State::Ready(Arc::new(Loaded { file, var, id: crate::guest::get().map_or(0, |g| g.file(&d)) }))) }).unwrap_or(State::Bad); let bad = matches!(file, State::Bad);
         let mut hit = HashSet::new();
         for (n, l) in &mut self.faces { for f in l { if matches!(f.state, State::Loading) && f.rule.urls.get(f.at).is_some_and(|u| u == url) { if bad && f.at + 1 < f.rule.urls.len() { f.at += 1; f.state = State::Idle; } else { f.state = file.clone(); } hit.insert(n.clone()); } } }
         let any = !hit.is_empty(); if !bad { for n in hit { self.build(&n); } } any
     }
     fn build(&mut self, name: &str) {
         let Some(l) = self.faces.get(name) else { return };
-        if let Ok(Some(f)) = family(l) { let k = format!("{}\u{1}{name}", next()); if let Ok(mut m) = registry().lock() { m.insert(k.clone(), f); } if let Some(o) = self.keys.insert(name.to_string(), k) { self.old.push(o); } if self.old.len() > 60 { let n = self.old.len() - 30; let mut v = std::mem::take(&mut self.old); let rest = v.split_off(n); self.old = v; self.sweep(); self.old = rest; } }
+        let l: Vec<(Arc<Loaded>, Part)> = l.iter().filter_map(|f| if let State::Ready(x) = &f.state { Some((x.clone(), Part { file: x.id, var: x.var, weight: f.rule.weight, italic: f.rule.italic, range: f.rule.range.clone() })) } else { None }).collect(); let parts: Vec<_> = l.iter().map(|x| (&x.0.file, &x.1)).collect();
+        if let Ok(Some(f)) = family(&parts) { let k = format!("{}\u{1}{name}", next()); if let Some(g) = crate::guest::get() { g.font(&k, l.iter().map(|x| x.1.clone()).collect()); } if let Ok(mut m) = registry().lock() { m.insert(k.clone(), f); } if let Some(o) = self.keys.insert(name.to_string(), k) { self.old.push(o); } if self.old.len() > 60 { let n = self.old.len() - 30; let mut v = std::mem::take(&mut self.old); let rest = v.split_off(n); self.old = v; self.sweep(); self.old = rest; } }
     }
 }
 fn tables(d: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ { let n = if d.len() > 12 { u16::from_be_bytes([d[4], d[5]]) as usize } else { 0 }; (0..n).filter_map(move |i| d.get(12 + i * 16..16 + i * 16)?.try_into().ok()) }
 
-fn memory(d: &[u8]) -> Option<IDWriteFontFile> {
+/// Таблицы файла лежат внутри него и названы обычными буквами
+fn sound(d: &[u8]) -> bool {
+    let n = |i: usize| d.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize); let k = if d.len() > 12 { u16::from_be_bytes([d[4], d[5]]) as usize } else { return false };
+    matches!(&d[..4], b"OTTO" | b"true" | [0, 1, 0, 0]) && k > 0 && k < 100 && (0..k).all(|i| { let p = 12 + i * 16; d.get(p..p + 4).is_some_and(|t| t.iter().all(|c| (32..127).contains(c))) && matches!((n(p + 8), n(p + 12)), (Some(a), Some(l)) if a.checked_add(l).is_some_and(|e| e <= d.len())) })
+}
+pub fn memory(d: &[u8]) -> Option<IDWriteFontFile> {
+    if !d.starts_with(b"ttcf") && !sound(d) { return None; }
     static L: OnceLock<Option<IDWriteInMemoryFontFileLoader>> = OnceLock::new();
     unsafe {
         let dw = factory().ok()?;
@@ -116,19 +127,22 @@ pub fn unpack(b: &[u8]) -> Option<Vec<u8>> {
         let (mut p, mut x) = (std::ptr::null_mut(), std::ptr::null_mut()); s.ReadFileFragment(&mut p, 0, n, &mut x).ok()?; let v = std::slice::from_raw_parts(p as *const u8, n as usize).to_vec(); s.ReleaseFileFragment(x); Some(v)
     }
 }
-fn family(l: &[Face]) -> Result<Option<Fam>> {
+/// Семейство, описанное закрытым процессом, под своим именем в реестре
+pub fn put(key: String, l: &[(&IDWriteFontFile, &Part)]) { if let (Ok(Some(f)), Ok(mut m)) = (family(l), registry().lock()) { m.insert(key, f); } }
+pub fn forget(key: &str) { if let Ok(mut m) = registry().lock() { m.remove(key); } }
+fn family(l: &[(&IDWriteFontFile, &Part)]) -> Result<Option<Fam>> {
     unsafe {
         let dw = factory()?; let f3: IDWriteFactory3 = dw.cast()?; let f6 = dw.cast::<IDWriteFactory6>().ok(); let set = f3.CreateFontSetBuilder()?;
         // Части шрифта с разными unicode-range — отдельные семейства, их связывает подстановка
         let mut parts: Vec<Vec<(u32, u32)>> = vec![]; let mut some = false; let loc: Vec<u16> = "en-us\0".encode_utf16().collect();
-        for f in l {
-            let State::Ready(file, var) = &f.state else { continue };
-            let k = match parts.iter().position(|p| *p == f.rule.range) { Some(k) => k, None => { parts.push(f.rule.range.clone()); parts.len() - 1 } };
-            let (a, b) = f.rule.weight; let mut ws: Vec<u16> = vec![a]; if *var && b > a { ws.extend((a / 100 + 1..=b / 100).map(|x| x * 100)); if ws.last() != Some(&b) { ws.push(b); } }
+        for (file, f) in l {
+            let (file, var) = (*file, &f.var);
+            let k = match parts.iter().position(|p| *p == f.range) { Some(k) => k, None => { parts.push(f.range.clone()); parts.len() - 1 } };
+            let (a, b) = f.weight; let mut ws: Vec<u16> = vec![a]; if *var && b > a { ws.extend((a / 100 + 1..=b / 100).map(|x| x * 100)); if ws.last() != Some(&b) { ws.push(b); } }
             for w in ws {
                 let r: IDWriteFontFaceReference = match (&f6, var) { (Some(f6), true) => f6.CreateFontFaceReference(file, 0, DWRITE_FONT_SIMULATIONS_NONE, &[DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT, value: w as f32 }])?.cast()?, _ => f3.CreateFontFaceReference(file, 0, DWRITE_FONT_SIMULATIONS_NONE)? };
                 let z = |s: String| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
-                let v = [(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME, z(format!("w{k}"))), (DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME, z(format!("w{k}"))), (DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME, z(format!("f{w}{}", f.rule.italic as u8))), (DWRITE_FONT_PROPERTY_ID_FULL_NAME, z(format!("w{k} {w} {}", f.rule.italic as u8))), (DWRITE_FONT_PROPERTY_ID_WEIGHT, z(w.to_string())), (DWRITE_FONT_PROPERTY_ID_STRETCH, z("5".into())), (DWRITE_FONT_PROPERTY_ID_STYLE, z(if f.rule.italic { "2" } else { "0" }.into()))];
+                let v = [(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME, z(format!("w{k}"))), (DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME, z(format!("w{k}"))), (DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME, z(format!("f{w}{}", f.italic as u8))), (DWRITE_FONT_PROPERTY_ID_FULL_NAME, z(format!("w{k} {w} {}", f.italic as u8))), (DWRITE_FONT_PROPERTY_ID_WEIGHT, z(w.to_string())), (DWRITE_FONT_PROPERTY_ID_STRETCH, z("5".into())), (DWRITE_FONT_PROPERTY_ID_STYLE, z(if f.italic { "2" } else { "0" }.into()))];
                 let p: Vec<DWRITE_FONT_PROPERTY> = v.iter().map(|(i, s)| DWRITE_FONT_PROPERTY { propertyId: *i, propertyValue: PCWSTR(s.as_ptr()), localeName: PCWSTR(loc.as_ptr()) }).collect();
                 if set.AddFontFaceReference(&r, &p).is_ok() { some = true; }
             }

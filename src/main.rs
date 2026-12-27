@@ -138,12 +138,20 @@ unsafe fn harden() {
     let f: u32 = 0b111; let _ = SetProcessMitigationPolicy(ProcessImageLoadPolicy, &f as *const _ as _, 4);
 }
 
+fn probe(a: &str, b: &str) -> Result<()> {
+    let Some((rx, tx)) = aska::jail::inherited(a, b) else { return Ok(()) }; let mut n = [0u8; 4]; if !rx.read(&mut n) { return Ok(()); } let mut q = vec![0u8; u32::from_le_bytes(n).min(4096) as usize]; rx.read(&mut q);
+    let q = String::from_utf8_lossy(&q).into_owned(); let l: Vec<&str> = q.lines().collect(); let [f, pid, port] = l[..] else { return Ok(()) };
+    let s: Vec<String> = aska::jail::probe(f, pid.parse().unwrap_or(0), port.parse().unwrap_or(0)).iter().map(|x| format!("{} {}", x.0, x.1)).collect(); let s = s.join("\n"); tx.write(&(s.len() as u32).to_le_bytes()); tx.write(s.as_bytes()); Ok(())
+}
 fn main() -> Result<()> {
     unsafe {
         harden();
         let args: Vec<String> = std::env::args().skip(1).collect();
         let flag = |s: &str| args.iter().any(|a| a == s);
         let link = args.iter().find(|a| !a.starts_with("--")).cloned().unwrap_or_default();
+        // Закрытый процесс: окна и настроек у него нет, только каналы к главному
+        if let [k, a, b] = &args[..] { if k == "--probe" { return probe(a, b); } if let Some(v) = k.strip_prefix("--page=") { if v == aska::net::VERSION { aska::guest::run(a, b); } return Ok(()); } }
+        aska::jail::init();
         if flag("--uninstall") { return aska::install::run(true); }
         let own = std::env::var_os("ASKA_DATA").is_some();
         let class = if own { w!("AskaTestWindow") } else { w!("AskaWindow") };

@@ -60,6 +60,8 @@ pub struct Obj { pub proto: Option<Gc>, pub p: Props, pub k: Kind, pub ext: bool
 pub struct Fr { code: Rc<Code>, base: usize, pc: usize, tries: Vec<(u32, u32, Value)>, }
 enum Flow { Ret(Value), Yield(Value), Star(Value), Await(Value), Start }
 const H: usize = 5;
+/// Меньше стольких объектов мусор не собирается
+const GC_MIN: usize = 50_000;
 
 #[derive(Default, Clone)]
 pub struct Protos { /// async, генератор, async-генератор
@@ -105,13 +107,13 @@ pub fn to_i32(n: f64) -> i32 { if n.abs() < 2147483648.0 { return n as i32; } if
 
 impl Vm {
     pub fn new(host: super::bind::Host) -> Vm {
-        let mut v = Vm { objs: vec![], free: vec![], live: 0, next_gc: 150_000, str_gc: 64 << 20, stack: Vec::with_capacity(1024), temps: vec![], nat: 1, depth: 0, global: Gc(0), lex: HashMap::new(), pr: Protos::default(), syms: SYMS.iter().map(|s| (Some(JStr::new(&format!("Symbol.{s}"))), false)).collect(), symreg: HashMap::new(), jobs: VecDeque::new(), keep: vec![], tpls: HashMap::new(), deadline: None, stop: None, last: None, begun: None, fuel: 0, killed: false, wasm: Default::default(), why: "Скрипты страницы остановлены: они работали слишком долго", nt: Undef, me: Gc(0), frames: vec![], unhandled: vec![], host, mods: Default::default(), a: Names::new() };
+        let mut v = Vm { objs: vec![], free: vec![], live: 0, next_gc: GC_MIN, str_gc: 32 << 20, stack: Vec::with_capacity(1024), temps: vec![], nat: 1, depth: 0, global: Gc(0), lex: HashMap::new(), pr: Protos::default(), syms: SYMS.iter().map(|s| (Some(JStr::new(&format!("Symbol.{s}"))), false)).collect(), symreg: HashMap::new(), jobs: VecDeque::new(), keep: vec![], tpls: HashMap::new(), deadline: None, stop: None, last: None, begun: None, fuel: 0, killed: false, wasm: Default::default(), why: "Скрипты страницы остановлены: они работали слишком долго", nt: Undef, me: Gc(0), frames: vec![], unhandled: vec![], host, mods: Default::default(), a: Names::new() };
         super::lib::install(&mut v); super::bind::install(&mut v); v.nat = 0; v.temps.clear(); v
     }
     // ---------- Куча ----------
     pub fn alloc(&mut self, k: Kind, proto: Option<Gc>) -> Gc {
         let o = Obj { proto, p: Props::default(), k, ext: true, frozen: false, mark: false }; self.live += 1;
-        let g = match self.free.pop() { Some(i) => { self.objs[i as usize] = Some(o); Gc(i) } None => { self.objs.push(Some(o)); Gc(self.objs.len() as u32 - 1) } };
+        let g = match self.free.pop() { Some(i) => { self.objs[i as usize] = Some(o); Gc(i) } None => { let n = self.objs.len(); if n == self.objs.capacity() { self.objs.reserve_exact((n / 4).max(4096)); } self.objs.push(Some(o)); Gc(n as u32) } };
         if self.nat > 0 { self.temps.push(g); } g
     }
     #[inline] pub fn o(&self, g: Gc) -> &Obj { self.objs[g.0 as usize].as_ref().expect("js heap") }
@@ -121,6 +123,8 @@ impl Vm {
     pub fn array(&mut self, v: Vec<Value>) -> Value { let p = self.pr.arr; Obj(self.alloc(Kind::Array(v), p)) }
     /// Удерживает объект до возврата из текущей встроенной функции
     pub fn hold(&mut self, v: &Value) { if let (Obj(g), true) = (v, self.nat > 0) { self.temps.push(*g); } }
+    /// Страница затихла: убрать мусор и деревья функций, которые так и не позвали
+    pub fn tidy(&mut self) { if self.nat == 0 && self.depth == 0 { parse::flush(0); self.stack.shrink_to(4096); self.gc(); } }
     pub fn gc(&mut self) {
         let mut w: Vec<Gc> = vec![self.global, self.me]; let mut strs = 0usize;
         fn v(w: &mut Vec<Gc>, x: &Value) { if let Obj(g) = x { w.push(*g); } }
@@ -148,8 +152,11 @@ impl Vm {
         if w.is_empty() { for g in &weak { let dead: Vec<HKey> = match self.objs[g.0 as usize].as_ref().map(|o| &o.k) { Some(Kind::Weak(m)) => m.e.iter().flatten().filter(|e| !hot(&self.objs, &e.0)).map(|e| e.0.hkey()).collect(), _ => vec![] }; if let Some(Kind::Weak(m)) = self.objs[g.0 as usize].as_mut().map(|o| &mut o.k) { for k in dead { m.del(&k); } if m.m.len() * 2 < m.e.len() { m.pack(); } } } break; }
         }
         if self.host.page { let o = &self.objs; self.host.sweep(&|g| o[g.0 as usize].as_ref().is_some_and(|o| o.mark)); }
-        let mut live = 0; for (i, s) in self.objs.iter_mut().enumerate() { if let Some(o) = s { if o.mark { o.mark = false; live += 1; } else { *s = None; self.free.push(i as u32); } } }
-        self.live = live; self.next_gc = (live * 2).max(150_000); let held = STR_BYTES.with(|b| b.get()); self.str_gc = (held * 2).max(64 << 20);
+        let mut live = 0; for s in &mut self.objs { if let Some(o) = s { if o.mark { o.mark = false; live += 1; } else { *s = None; } } }
+        // Пустой хвост отдаётся системе, новые объекты занимают сначала младшие ячейки
+        while let Some(None) = self.objs.last() { self.objs.pop(); } let n = self.objs.len(); if self.objs.capacity() > n + n / 2 + 8192 { self.objs.shrink_to(n + n / 8); }
+        self.free.clear(); self.free.extend((0..n as u32).rev().filter(|i| self.objs[*i as usize].is_none())); self.free.shrink_to(n);
+        self.live = live; self.next_gc = (live * 2).max(GC_MIN); let held = STR_BYTES.with(|b| b.get()); self.str_gc = (held * 2).max(32 << 20);
         // Предел памяти страницы: 1 ГБ
         if live * 100 + strs + held > 1 << 30 { self.killed = true; }
     }
@@ -374,7 +381,7 @@ impl Vm {
         if !p.f.strict && !p.f.arrow { this = match this { Undef | Null => Obj(self.global), t @ (Obj(_) | Hole) => t, t => Obj(self.to_obj(&t)?) }; }
         self.stack.reserve(H + code.nloc as usize + 8); let f = self.stack[at + 1].clone(); self.stack.extend([env, f, this, nt, Undef]);
         if code.args { let a = self.argv(Args { at: at + 2, n }); let v = self.array(a); self.stack[base + 4] = v; }
-        let np = p.f.params.len(); for i in 0..np { let v = if i < n { self.stack[at + 2 + i].clone() } else { Undef }; self.stack.push(v); } self.stack.resize(base + H + code.nloc as usize, Undef);
+        let np = p.f.np as usize; for i in 0..np { let v = if i < n { self.stack[at + 2 + i].clone() } else { Undef }; self.stack.push(v); } self.stack.resize(base + H + code.nloc as usize, Undef);
         let mut fr = Fr { code, base, pc: 0, tries: vec![] };
         if p.simple() { let r = self.exec(p, &mut fr); return match r? { Flow::Ret(v) => Ok(v), _ => Ok(Undef) }; }
         // Генераторы и асинхронные функции: кадр переезжает в кучу

@@ -87,7 +87,7 @@ fn neterr(e: Error) -> NetErr {
 extern "system" { fn InternetGetConnectedState(flags: *mut u32, r: u32) -> i32; }
 pub fn online() -> bool { let mut f = 0; unsafe { InternetGetConnectedState(&mut f, 0) != 0 } }
 
-fn is_private(h: &str) -> bool {
+pub fn is_private(h: &str) -> bool {
     let p: Vec<u8> = h.split('.').filter_map(|x| x.parse().ok()).collect();
     h == "localhost" || h.ends_with(".local") || h.starts_with("[f") || h == "[::1]" || (p.len() == 4 && h.split('.').count() == 4 && (matches!(p[0], 10 | 127 | 0) || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && (16..32).contains(&p[1])) || (p[0] == 169 && p[1] == 254)))
 }
@@ -175,8 +175,8 @@ fn jar() -> &'static Mutex<Vec<Cookie>> { static J: Mutex<Vec<Cookie>> = Mutex::
 pub fn clear_cookies() { jar().lock().unwrap().clear(); }
 fn cookies(u: &Url) -> String { cookie_list(u, false) }
 /// document.cookie не видит cookies с пометкой HttpOnly
-pub fn doc_cookies(u: &Url) -> String { if u.is_web() { cookie_list(u, true) } else { String::new() } }
-pub fn set_doc_cookie(u: &Url, s: &str) { if u.is_web() && s.len() < 8192 && !s.contains(['\r', '\n', '\0']) { put_cookie(u, s, true); } }
+pub fn doc_cookies(u: &Url) -> String { if let Some(g) = crate::guest::get() { return g.cookies(u); } if u.is_web() { cookie_list(u, true) } else { String::new() } }
+pub fn set_doc_cookie(u: &Url, s: &str) { if let Some(g) = crate::guest::get() { return g.set_cookie(u, s); } if u.is_web() && s.len() < 8192 && !s.contains(['\r', '\n', '\0']) { put_cookie(u, s, true); } }
 fn cookie_list(u: &Url, doc: bool) -> String {
     let now = SystemTime::now();
     let mut j = jar().lock().unwrap();
@@ -230,12 +230,13 @@ fn http_date(s: &str) -> Option<SystemTime> {
 
 pub type Body = std::sync::Arc<(Url, Vec<(String, String)>, Vec<u8>)>;
 struct Cache { m: HashMap<String, (Body, Instant)>, size: usize }
-const CACHE: usize = 32 << 20;
+const CACHE: usize = 16 << 20;
 fn cache() -> &'static Mutex<Cache> { static C: OnceLock<Mutex<Cache>> = OnceLock::new(); C.get_or_init(|| Mutex::new(Cache { m: HashMap::new(), size: 0 })) }
 pub fn clear_cache() { let mut c = cache().lock().unwrap(); c.m.clear(); c.size = 0; }
 
 /// Подресурс страницы: CSS или картинка.
 pub fn sub(rq: &Req, max: usize) -> std::result::Result<Body, NetErr> {
+    if let Some(g) = crate::guest::get() { return g.sub(rq, max); }
     // Ключ включает сайт верхнего уровня: иначе по кэшу можно узнать, где вы были.
     let key = format!("{} {} {}", rq.outer.as_ref().map(|t| t.site()).unwrap_or_default(), rq.top.as_ref().map(|t| t.site()).unwrap_or_default(), rq.url.without_fragment());
     if let Some((b, t)) = cache().lock().unwrap().m.get_mut(&key) { *t = Instant::now(); return Ok(b.clone()); }
@@ -244,7 +245,7 @@ pub fn sub(rq: &Req, max: usize) -> std::result::Result<Body, NetErr> {
     let b = r.read_all(max)?;
     let nostore = r.header("cache-control").map(|c| c.contains("no-store")).unwrap_or(false);
     let v: Body = std::sync::Arc::new((r.url.clone(), std::mem::take(&mut r.headers), b));
-    if !nostore && v.2.len() < CACHE / 8 {
+    if !nostore && v.2.len() < CACHE / 4 {
         let mut c = cache().lock().unwrap();
         c.size += v.2.len();
         c.m.insert(key, (v.clone(), Instant::now()));
@@ -268,6 +269,7 @@ fn simple(k: &str, v: &str) -> bool { v.len() <= 128 && match k { "accept" => !v
 fn granted(h: &[(String, String)], o: &str, creds: bool) -> bool { let get = |n: &str| h.iter().find(|x| x.0 == n).map(|x| x.1.trim()); let a = get("access-control-allow-origin"); (a == Some(o) && (!creds || get("access-control-allow-credentials") == Some("true"))) || (!creds && a == Some("*")) }
 /// fetch() и XMLHttpRequest: правила CORS проверяются на каждом шаге, включая перенаправления.
 pub fn fetch(f: &Fetch, max: usize) -> std::result::Result<Fetched, NetErr> {
+    if let Some(g) = crate::guest::get() { return g.fetch(f, max); }
     let mut method = f.method.clone(); if !token(&method) || matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") { return Err(NetErr::Blocked); }
     let home = origin(&f.page); let mut from = home.clone(); let mut url = f.url.clone(); let mut body = f.body.clone().unwrap_or_default(); let mut far = false;
     let mut head: Vec<(String, String)> = f.headers.iter().filter(|(k, v)| token(k) && !forbidden(k) && !v.contains(['\r', '\n', '\0'])).cloned().collect();

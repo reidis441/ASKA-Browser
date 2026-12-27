@@ -97,6 +97,7 @@ fn uninstall(dir: &Path, data: bool) -> Res<()> {
         for k in [un_key(), format!(r"Software\Classes\{NAME}.Url"), format!(r"Software\Clients\StartMenuInternet\{NAME}")] { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(k)); }
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, w!(r"Software\RegisteredApplications"), &HSTRING::from(NAME));
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        if !cfg!(feature = "mock") { crate::jail::forget(); }
     }
     if data { let d = crate::store::dir(); if d.exists() { std::fs::remove_dir_all(&d).map_err(|e| format!("Программа удалена, но данные стереть не удалось: {e}"))?; } }
     Ok(())

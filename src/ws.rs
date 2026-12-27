@@ -22,24 +22,30 @@ unsafe impl Sync for Ws {}
 impl Ws { fn close(&self) { if !self.1.swap(true, AcqRel) { unsafe { let _ = WinHttpCloseHandle(self.0); } } } }
 impl Drop for Ws { fn drop(&mut self) { self.close(); } }
 /// Соединение; когда выброшено, закрывается
-pub struct Sock { tx: Option<mpsc::Sender<Op>>, dead: Arc<AtomicBool>, wait: Arc<AtomicUsize> }
+pub struct Sock { far: Option<u32>, tx: Option<mpsc::Sender<Op>>, dead: Arc<AtomicBool>, wait: Arc<AtomicUsize> }
 impl Sock {
-    pub fn send(&self, o: Op) { if let Some(t) = &self.tx { let _ = t.send(o); } }
+    pub fn send(&self, o: Op) { if let (Some(n), Some(g)) = (self.far, crate::guest::get()) { return g.sock_op(n, o); } if let Some(t) = &self.tx { let _ = t.send(o); } }
     /// Страница получила сообщение
-    pub fn took(&self, s: &Say) { let n = s.size(); let _ = self.wait.fetch_update(Relaxed, Relaxed, |x| Some(x.saturating_sub(n))); }
-    pub fn open(url: Url, protocols: Vec<String>, origin: String, left: Arc<AtomicUsize>, top: Url, outer: Option<Url>, say: impl Fn(Say) -> bool + Send + 'static) -> Sock {
+    pub fn took(&self, s: &Say) { let n = s.size(); if let (Some(k), Some(g)) = (self.far, crate::guest::get()) { return g.took(k, n); } self.got(n); }
+    pub fn got(&self, n: usize) { let _ = self.wait.fetch_update(Relaxed, Relaxed, |x| Some(x.saturating_sub(n))); }
+    pub fn open(url: Url, protocols: Vec<String>, origin: String, left: Arc<AtomicUsize>, top: Url, outer: Option<Url>, say: impl Fn(Say) -> bool + Send + Sync + 'static) -> Sock {
+        if let Some(g) = crate::guest::get() { return Sock { far: Some(g.sock(url, protocols, origin, left, top, outer, Box::new(say))), tx: None, dead: Default::default(), wait: Default::default() }; }
+        Sock::real(url, protocols, origin, move |n| { left.fetch_sub(n, Relaxed); }, top, outer, say)
+    }
+    /// Настоящее соединение; sent — сколько байт ушло в сеть
+    pub fn real(url: Url, protocols: Vec<String>, origin: String, sent: impl Fn(usize) + Send + 'static, top: Url, outer: Option<Url>, say: impl Fn(Say) -> bool + Send + 'static) -> Sock {
         let (tx, rx) = mpsc::channel(); let (dead, wait) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0))); let (d, w) = (dead.clone(), wait.clone());
         let fail = |s: &dyn Fn(Say) -> bool| { s(Say::Close(1006, String::new(), false)); };
         let _ = std::thread::Builder::new().name("ws".into()).stack_size(256 << 10).spawn(move || {
             let Some((h, proto)) = connect(url, &protocols, origin, top, outer) else { return fail(&say) };
             let (h, code, (ended, end)) = (Arc::new(h), Arc::new(AtomicU32::new(0)), mpsc::channel::<()>()); let (h2, c2) = (h.clone(), code.clone()); if d.load(Acquire) || !say(Say::Open(proto)) { return; }
-            let d2 = d.clone(); if std::thread::Builder::new().name("ws-out".into()).stack_size(128 << 10).spawn(move || { sender(&h2, rx, &left, &c2, end); d2.store(true, Release); h2.close(); }).is_err() { return fail(&say); }
+            let d2 = d.clone(); if std::thread::Builder::new().name("ws-out".into()).stack_size(128 << 10).spawn(move || { sender(&h2, rx, &sent, &c2, end); d2.store(true, Release); h2.close(); }).is_err() { return fail(&say); }
             let r = reader(&h, &d, &w, &code, &say); let _ = ended.send(()); say(r);
         });
-        Sock { tx: Some(tx), dead, wait }
+        Sock { far: None, tx: Some(tx), dead, wait }
     }
 }
-impl Drop for Sock { fn drop(&mut self) { self.tx = None; self.dead.store(true, Release); } }
+impl Drop for Sock { fn drop(&mut self) { if let (Some(n), Some(g)) = (self.far, crate::guest::get()) { g.sock_end(n); } self.tx = None; self.dead.store(true, Release); } }
 
 fn connect(url: Url, protocols: &[String], origin: String, top: Url, outer: Option<Url>) -> Option<(Ws, String)> {
     let mut headers = vec![]; if !protocols.is_empty() { headers.push(("Sec-WebSocket-Protocol".to_string(), protocols.join(", "))); }
@@ -50,10 +56,10 @@ fn connect(url: Url, protocols: &[String], origin: String, top: Url, outer: Opti
     let h = r.upgrade(); (!h.is_null()).then(|| (Ws(h, AtomicBool::new(false)), proto))
 }
 
-fn sender(h: &Ws, rx: mpsc::Receiver<Op>, left: &AtomicUsize, code: &AtomicU32, end: mpsc::Receiver<()>) {
+fn sender(h: &Ws, rx: mpsc::Receiver<Op>, sent: &dyn Fn(usize), code: &AtomicU32, end: mpsc::Receiver<()>) {
     let (mut c, mut why) = (1001u16, String::new());
     while let Ok(o) = rx.recv() { match o {
-        Op::Send(b, bin) => { let t = if bin { WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE } else { WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE }; let e = unsafe { WinHttpWebSocketSend(h.0, t, if b.is_empty() { None } else { Some(&b) }) }; if e != 0 { return; } left.fetch_sub(b.len(), Relaxed); }
+        Op::Send(b, bin) => { let t = if bin { WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE } else { WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE }; let e = unsafe { WinHttpWebSocketSend(h.0, t, if b.is_empty() { None } else { Some(&b) }) }; if e != 0 { return; } sent(b.len()); }
         Op::Close(x, w) => { c = x; why = w; break; } _ => {}
     } }
     let back = code.load(Acquire); if back != 0 { c = back as u16; }

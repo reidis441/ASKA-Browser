@@ -58,8 +58,8 @@ pub fn add(vm: &mut Vm, u: &str, src: &str) -> R<()> {
     let pr = match parse::parse(src, true) { Ok(p) => p, Err(e) => return Err(vm.error("SyntaxError", &format!("{e} — {u}"))) }; let p = script(pr, u, true, false);
     let names = module_names(&p); let env = vm.alloc(Kind::Scope(Box::new((vec![Hole; names.len()], Undef))), None); let mut m = Mod { p: p.clone(), env, deps: vec![], exp: HashMap::new(), star: vec![], gen: None, linked: false, ran: false, ns: None, err: None };
     let mut bad = None; let res = |vm: &Vm, a: &Atom, bad: &mut Option<String>| { let s = a.s(); vm.mods.resolve(&s, u).unwrap_or_else(|| { *bad = Some(s); String::new() }) };
-    let mut imp: HashMap<Atom, (String, Option<Atom>)> = HashMap::new(); walk(&p.f.body, &mut |s| if let St::Import(a, v) = s { let d = res(vm, a, &mut bad); for (n, l) in v { imp.insert(*l, (d.clone(), *n)); } m.deps.push(d); });
-    walk(&p.f.body, &mut |s| match s {
+    let mut imp: HashMap<Atom, (String, Option<Atom>)> = HashMap::new(); let body = p.body(); walk(&body.body, &mut |s| if let St::Import(a, v) = s { let d = res(vm, a, &mut bad); for (n, l) in v { imp.insert(*l, (d.clone(), *n)); } m.deps.push(d); });
+    walk(&body.body, &mut |s| match s {
         St::ExportFrom(a, v) => { let d = res(vm, a, &mut bad); for (n, l) in v { m.exp.insert(*l, Exp::From(d.clone(), *n)); } m.deps.push(d); } St::ExportAll(a) => { let d = res(vm, a, &mut bad); m.star.push(d.clone()); m.deps.push(d); }
         St::Export(v) => for (l, n) in v { if let Some((d, x)) = imp.get(l) { m.exp.insert(*n, Exp::From(d.clone(), *x)); } else if let Some(i) = names.iter().position(|x| x == l) { m.exp.insert(*n, Exp::Own(i)); } }, _ => {}
     });
@@ -83,7 +83,7 @@ fn find(vm: &mut Vm, u: &str, n: Atom, depth: u32) -> Option<Found> {
 }
 fn cell(vm: &mut Vm, f: Found) -> Value { let k = match f { Found::Cell(g, i) => Kind::Acc(Box::new((Obj(g), Num(i as f64)))), Found::Ns(v) => Kind::Acc(Box::new((Undef, v))) }; Obj(vm.alloc(k, None)) }
 fn link(vm: &mut Vm, u: &str) -> R<()> {
-    let Some(m) = getm(vm, u) else { return Ok(()) }; if m.linked { return Ok(()); } m.linked = true; let (p, env) = (m.p.clone(), m.env); let names = module_names(&p); let mut imp = vec![]; walk(&p.f.body, &mut |s| if let St::Import(a, v) = s { for (n, l) in v { imp.push((*a, *n, *l)); } });
+    let Some(m) = getm(vm, u) else { return Ok(()) }; if m.linked { return Ok(()); } m.linked = true; let (p, env) = (m.p.clone(), m.env); let names = module_names(&p); let mut imp = vec![]; let body = p.body(); walk(&body.body, &mut |s| if let St::Import(a, v) = s { for (n, l) in v { imp.push((*a, *n, *l)); } });
     for (a, n, l) in imp { let Some(d) = vm.mods.resolve(&a.s(), u) else { continue }; let f = match n { None => Found::Ns(namespace(vm, &d)), Some(n) => match find(vm, &d, n, 0) { Some(f) => f, None => return Err(vm.error("SyntaxError", &format!("The requested module '{}' does not provide an export named '{}'", a.s(), n.s()))) } }; let c = cell(vm, f); if let (Some(i), Kind::Scope(s)) = (names.iter().position(|x| *x == l), &mut vm.om(env).k) { s.0[i] = c; } }
     let g = vm.run_env(&p, Obj(env))?; if let Some(m) = getm(vm, u) { m.gen = g.obj(); } Ok(())
 }

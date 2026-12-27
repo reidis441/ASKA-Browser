@@ -67,7 +67,7 @@ impl App {
         let a = self.born.elapsed().as_secs_f32() / 0.28; if a < 1.0 { let r = R::new(0.0, 0.0, self.w, self.hh); self.g.fill(r, 0.0, BG, 1.0 - ease(a)); self.ui.moving = true; }
         let ok = self.g.end(true).is_ok(); if !ok { self.revive(); }
         self.anim = self.ui.moving;
-        for (i, w, h) in std::mem::take(&mut self.g.want) { net::spawn(move || { let p = i.decode(w, h); post(Msg::Pix(i.id, p)); }); }
+        for (i, w, h) in std::mem::take(&mut self.g.want) { if let Some(f) = &i.far { (f.0)(w, h); continue; } net::spawn(move || { let p = i.decode(w, h); post(Msg::Pix(i.id, p)); }); }
         // После перестройки под курсором могла оказаться другая кнопка
         let m = self.mouse; if let Some(h) = self.hots.iter().rev().find(|h| h.1.has(m.0, m.1)).map(|h| h.0).or(Some(Hot::None)) { if h != self.hover && matches!(self.drag, Drag::None) { self.hover = h; self.dirty = true; self.hover_page(m); } }
         let n = self.tab().name(); let n = if n.is_empty() || start { "ASKA".to_string() } else { format!("{n} — ASKA") }; if n != self.title { self.title = n.clone(); self.acts.push(WinAct::Title(n)); }

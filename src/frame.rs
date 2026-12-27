@@ -119,7 +119,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
             Ev::Top(url, post) => if touched { if self.frame.is_some() { (self.ev)(Ev::Top(url, post)); } else { (self.ev)(Ev::Navigate { url, post, replace: false }); } },
             Ev::Post(p) => self.route(p),
             Ev::Crashed => { self.loaded(i); if let Some(d) = &mut self.doc { if i < d.kids.len() { d.kids[i].list = None; d.dirty = true; } } }
-            Ev::Loading(_) | Ev::Title(_) | Ev::Go(_) => {}
+            Ev::Loading(_) | Ev::Title(_) | Ev::Go(_) | Ev::Icon(..) | Ev::Pix(..) => {}
         }
     }
     fn loaded(&mut self, i: usize) { let d = self.doc.as_mut().unwrap(); let k = &mut d.kids[i]; let n = k.node; if std::mem::take(&mut k.counted) { d.wait_img = d.wait_img.saturating_sub(1); } if std::mem::take(&mut k.loading) { self.js(|p| p.fire(n, "load")); } }

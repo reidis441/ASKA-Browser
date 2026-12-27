@@ -15,7 +15,7 @@ jobs:
         shell: bash
         run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - name: Тесты
-        run: cargo test --profile fast --lib --test scripts
+        run: cargo test --profile fast --lib --test scripts --test sandbox
       - name: Сборка
         shell: pwsh
         run: ./tools/release.ps1

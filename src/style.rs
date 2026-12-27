@@ -2,6 +2,7 @@
 use crate::css::*;
 use crate::dom::*;
 use std::collections::HashMap;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -683,13 +684,16 @@ impl Styler {
             ds.extend(inline.iter().filter(|d| d.important == imp));
         }
         let custom: Vec<&&Decl> = ds.iter().filter(|d| d.name.starts_with("--")).collect();
-        if !custom.is_empty() {
-            let mut m = (*s.vars).clone();
+        // Повторное объявление тех же значений (правила вида *{--x:…}) не создаёт новую таблицу
+        let same = custom.iter().all(|d| !d.has_var && s.vars.get(&d.name).is_some_and(|v| Rc::ptr_eq(v, &d.val) || v == &d.val));
+        let key = || (Rc::as_ptr(&s.vars) as usize, custom.iter().map(|d| (Rc::as_ptr(&d.name) as *const u8 as usize, Rc::as_ptr(&d.val) as *const u8 as usize)).collect::<Vec<_>>());
+        if same {} else if let Some(v) = VARS.with(|m| m.borrow().get(&key()).map(|e| e.2.clone())) { s.vars = v; } else {
+            let k = key(); let old = s.vars.clone(); let mut m = (*s.vars).clone();
             for d in &custom { m.insert(d.name.clone(), d.val.clone()); }
             let mut res = vec![];
             for d in custom.iter().filter(|d| d.has_var) { res.push((d.name.clone(), subst(&d.val, &m, 0, &mut 20_000))); }
             for (k, v) in res { match v { Some(v) => { m.insert(k, v.into()); } None => { m.remove(&k); } } }
-            s.vars = Rc::new(m);
+            m.shrink_to_fit(); s.vars = Rc::new(m); VARS.with(|c| c.borrow_mut().insert(k, (old, custom.iter().map(|d| (d.name.clone(), d.val.clone())).collect(), s.vars.clone())));
         }
         let mut cx = Cx { fs: ps.fs, root: if is_root { 16.0 } else { rootfs }, env: self.env };
         let vars = s.vars.clone();
@@ -723,13 +727,17 @@ pub fn turn(all: &[Styler], d: &mut Dom, k: usize, new: Vec<Id>) -> bool {
     for c in [&old, &new] { d.chain[k] = c.clone(); hit = hit || moved.iter().any(|&n| all.iter().flat_map(|a| a.live[k].iter()).any(|s| s.matches(d, n))); }
     d.chain[k] = new; if hit { d.ver += 1; } hit
 }
+type VarKey = (usize, Vec<(usize, usize)>); type VarVal = (Rc<HashMap<Rc<str>, Rc<[Tok]>>>, Vec<(Rc<str>, Rc<[Tok]>)>, Rc<HashMap<Rc<str>, Rc<[Tok]>>>);
+thread_local! { /// Готовые таблицы переменных на время одного прохода: ключ — адреса, поэтому запись держит их владельцев
+    static VARS: RefCell<HashMap<VarKey, VarVal>> = RefCell::new(HashMap::new()); }
+struct Forget; impl Drop for Forget { fn drop(&mut self) { VARS.with(|m| *m.borrow_mut() = HashMap::new()); } }
 /// Правило по общему номеру: старшие биты — набор таблиц, младшие — место в нём
 const SET: u32 = 20;
 fn at(all: &[Styler], i: u32) -> &Entry { &all[(i >> SET) as usize].entries[(i & ((1 << SET) - 1)) as usize] }
 /// Стили всех узлов. all[0] — таблицы документа, остальные — теневых деревьев; of — какой набор у какого корня
 pub fn compute(all: &[Styler], of: &HashMap<Id, usize>, d: &Dom, fam: FamilyResolver) -> Styles {
     let mut out = Styles { node: vec![None; d.nodes.len()], before: HashMap::new(), after: HashMap::new() };
-    let mut cache: HashMap<(usize, Vec<u32>), Rc<Style>> = HashMap::new();
+    let mut cache: HashMap<(usize, Vec<u32>), Rc<Style>> = HashMap::new(); let _vars = Forget;
     let root = Rc::new(Style::initial());
     let mut rootfs = 16.0;
     let mut st: Vec<(Id, Rc<Style>, usize)> = d.children(0).iter().rev().map(|&c| (c, root.clone(), 0)).collect();

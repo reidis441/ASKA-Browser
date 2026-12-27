@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub static HW: AtomicIsize = AtomicIsize::new(0);
 static Q: Mutex<Vec<Msg>> = Mutex::new(vec![]);
 pub enum Up { Found(Release), Same(String), Progress(u64, u64), Ready(String), Fail(String) }
-pub enum Msg { Ev(u64, u32, Ev), Pix(u64, Option<Pixels>), Fav(String, Option<Img>), Dl, Up(Up) }
+pub enum Msg { Ev(u64, u32, Ev), Pix(u64, Option<Pixels>), Dl, Up(Up) }
 pub fn post(m: Msg) { let first = { let mut q = Q.lock().unwrap(); q.push(m); q.len() == 1 }; if first { unsafe { let _ = PostMessageW(HWND(HW.load(Relaxed) as _), WM_APP, WPARAM(0), LPARAM(0)); } } }
 
 pub enum WinAct { Min, Max, Close, Capture(bool), Title(String), PickDir, Restart }
@@ -117,7 +117,7 @@ impl App {
     fn engine(&mut self, i: usize) {
         let v = self.view(); let o = self.opts(); let t = &mut self.tabs[i];
         let size = (v.w / t.zoom, v.h / t.zoom);
-        if t.eng.is_none() { t.gen += 1; let (id, gen) = (t.id, t.gen); t.eng = Some(Engine::start(o, size.0, size.1, move |e| post(Msg::Ev(id, gen, e)))); t.size = size; t.seen = true; }
+        if t.eng.is_none() { t.gen += 1; let (id, gen) = (t.id, t.gen); t.eng = Some(Engine::closed(o, size.0, size.1, move |e| post(Msg::Ev(id, gen, e)))); t.size = size; t.seen = true; }
     }
     /// Сообщает движкам новый размер: сразу видимой вкладке, остальным при переключении
     pub fn fit(&mut self) { let v = self.view(); let t = self.tabm(); let s = (v.w / t.zoom, v.h / t.zoom); if t.size != s { t.size = s; if let Some(e) = &t.eng { e.send(Cmd::Resize(s.0, s.1)); } } }
@@ -215,7 +215,6 @@ impl App {
         for m in v { match m {
             Msg::Ev(id, gen, e) => if let Some(i) = self.tabs.iter().position(|t| t.id == id && t.gen == gen) { self.event(i, e); },
             Msg::Pix(id, p) => { if let Some(p) = p { self.g.upload(id, &p); self.dirty = true; } }
-            Msg::Fav(h, i) => { self.favs.insert(h, i.map(Arc::new)); self.dirty = true; }
             Msg::Dl => { self.refresh("downloads"); self.dirty = true; }
             Msg::Up(x) => self.updated(x),
         } }
@@ -233,7 +232,7 @@ impl App {
                 t.to = t.to.min(max); t.sy = t.sy.min(max);
                 if i == self.cur { self.phit = None; self.dirty = true; if self.find { self.search(false); } let m = self.mouse; self.hover_page(m); }
             }
-            Ev::Done => { let t = &mut self.tabs[i]; t.loading = false; if t.target.is_some() { t.target = None; } self.dirty = true; let x = t.url.clone(); if x.is_web() { self.favicon(&x); } }
+            Ev::Done => { let t = &mut self.tabs[i]; t.loading = false; if t.target.is_some() { t.target = None; } self.dirty = true; let x = t.url.clone(); if x.is_web() { self.favicon(i, &x); } }
             Ev::Failed { err, .. } => { let t = &mut self.tabs[i]; let x = t.target.clone().unwrap_or(t.url.clone()); let nav = t.nav; t.loading = false; if err == NetErr::Cancelled { t.target = None; return; } t.err = Some((x, err)); if let Some(html) = self.html(&u("aska://error"), i) { let t = &mut self.tabs[i]; t.nav = nav; t.eng.as_ref().unwrap().send(Cmd::Html { url: u("aska://error"), html }); } self.dirty = true; }
             Ev::Download { url, name, referrer, .. } => { let own = self.tabs[i].hist.len() == 1 && self.tabs[i].start() && self.tabs.len() > 1 && i != self.cur; let id = self.tabs[i].id; { let t = &mut self.tabs[i]; t.loading = false; t.target = None; } self.save(url, name, referrer); if own { self.close(id); } }
             Ev::Navigate { url, post, replace } => { if replace && self.tabs[i].hist.len() > 1 && url.is_web() && !self.tabs[i].internal() { let r = Some(self.tabs[i].url.clone()); let p = self.tabs[i].at; self.go(i, url, post, r, false, Nav::Pos(p)); } else { self.follow(i, url, post); } }
@@ -250,15 +249,17 @@ impl App {
             Ev::Focus(on) => { self.tabs[i].focus = on; self.blink = Instant::now(); if on && i == self.cur { self.focus = None; self.sugg.clear(); } self.dirty = true; }
             Ev::Blocked(n) => { self.tabs[i].blocked = n; self.dirty = true; }
             Ev::Post(_) | Ev::Top(..) => {}
+            Ev::Pix(id, p) => { if let Some(p) = p { self.g.upload(id, &p); self.dirty = true; } }
+            Ev::Icon(h, p) => { self.favs.insert(h, p.map(|p| Arc::new(Img::raw(aska::img::next_id(), p)))); self.dirty = true; }
             Ev::Copy(s) => crate::input::clip_set(self.h, &s),
             Ev::Crashed => { let t = &mut self.tabs[i]; t.eng = None; t.loading = false; t.list = None; t.target = None; let nav = Nav::Pos(t.at); self.engine(i); if let Some(html) = self.html(&u("aska://crash"), i) { let t = &mut self.tabs[i]; t.nav = nav; let real = t.hist[t.at].url.clone(); t.err = Some((real, NetErr::Other("сбой".into()))); t.eng.as_ref().unwrap().send(Cmd::Html { url: u("aska://error"), html }); } }
         }
     }
-    fn favicon(&mut self, x: &Url) {
+    /// Значок загружает и распаковывает процесс самой страницы
+    fn favicon(&mut self, i: usize, x: &Url) {
         if !self.cfg.images || self.favs.contains_key(&x.host) { return; }
         self.favs.insert(x.host.clone(), None);
-        let (h, top) = (x.host.clone(), x.clone());
-        if let Some(f) = x.join("/favicon.ico") { net::spawn(move || { let i = net::sub(&net::Req { url: f, referrer: Some(top.clone()), top: Some(top), accept: "image/*", ..Default::default() }, 512 << 10).ok().filter(|b| b.2.len() > 60).and_then(|b| Img::new(b.2.clone())); post(Msg::Fav(h, i)); }); }
+        if let Some(e) = &self.tabs[i].eng { e.send(Cmd::Icon(x.clone())); }
     }
     pub fn say(&mut self, s: impl Into<String>) { self.toast = Some((s.into(), Instant::now())); self.dirty = true; }
     pub fn save(&mut self, url: Url, name: Option<String>, referrer: Option<Url>) { let d = self.dl.add(url, name, referrer, &self.cfg.dir.clone()); self.say(format!("Загружается: {}", d.name())); }
@@ -282,7 +283,7 @@ impl App {
             "notes" => { self.st.save_notes(&param(q, "t").replace("\r\n", "\n")); self.saved_note = true; if let Some(e) = &self.tabs[i].eng { e.send(Cmd::Blur); } self.refresh("notes"); self.saved_note = false; }
             "engine" => { self.cfg.engine = param(q, "v").parse().ok().filter(|&n: &usize| n < ENGINES.len()).unwrap_or(0); self.cfg.save(); self.refresh("settings"); }
             "set" => { let on = !param(q, "v").is_empty(); let k = param(q, "k"); if let Some(b) = self.cfg.flag(&k) { *b = on; } self.applied(&k); }
-            "clear-data" => { net::clear_cookies(); net::clear_cache(); aska::js::bind::clear_storage(); self.say("Данные сайтов очищены"); }
+            "clear-data" => { net::clear_cookies(); net::clear_cache(); aska::js::bind::clear_storage(); aska::host::cleared(); self.say("Данные сайтов очищены"); }
             "pick-dir" => self.acts.push(WinAct::PickDir),
             "update" => { self.check(); self.refresh("settings"); }
             _ => {}

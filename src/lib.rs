@@ -25,3 +25,7 @@ pub mod update;
 pub mod install;
 pub mod store;
 pub mod pages;
+pub mod jail;
+pub mod wire;
+pub mod guest;
+pub mod host;

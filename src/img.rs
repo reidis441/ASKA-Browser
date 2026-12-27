@@ -6,7 +6,12 @@ use windows::Win32::System::Com::*;
 
 #[derive(Debug)]
 pub struct Img { pub id: u64, pub bytes: Vec<u8>, pub w: u32, pub h: u32, /// готовые пиксели холста и их версия
-    pub raw: Option<Pixels>, pub ver: u64 }
+    pub raw: Option<Pixels>, pub ver: u64, /// картинка закрытого процесса: распаковать её может только он
+    pub far: Option<Far> }
+/// Просит владельца распаковать картинку к размеру; пиксели придут событием
+#[derive(Clone)]
+pub struct Far(pub std::sync::Arc<dyn Fn(u32, u32) + Send + Sync>);
+impl std::fmt::Debug for Far { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Far") } }
 #[derive(Debug, Clone)]
 pub struct Pixels { pub w: u32, pub h: u32, pub data: Vec<u8> }
 
@@ -50,9 +55,9 @@ impl Img {
         let (mut w, mut h) = (0, 0);
         unsafe { frame(&wic().ok()?, &bytes).ok()?.GetSize(&mut w, &mut h).ok()?; }
         if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || w as u64 * h as u64 > MAX_PIXELS { return None; }
-        Some(Img { id: next_id(), bytes, w, h, raw: None, ver: 0 })
+        Some(Img { id: next_id(), bytes, w, h, raw: None, ver: 0, far: None })
     }
-    pub fn raw(id: u64, p: Pixels) -> Img { Img { id, bytes: vec![], w: p.w, h: p.h, raw: Some(p), ver: next_id() } }
+    pub fn raw(id: u64, p: Pixels) -> Img { Img { id, bytes: vec![], w: p.w, h: p.h, raw: Some(p), ver: next_id(), far: None } }
     /// Распаковка сразу в нужном размере: большая фотография не занимает лишнюю память.
     pub fn decode(&self, tw: u32, th: u32) -> Option<Pixels> {
         if let Some(p) = &self.raw { return Some(p.clone()); }

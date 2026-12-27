@@ -58,7 +58,7 @@ impl Page {
     }
     /// Вход в JavaScript: лимит времени, затем микрозадачи и необработанные отказы
     pub fn enter<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
-        let t0 = Instant::now(); self.vm.limit(if self.vm.host.worker { 3_600_000 } else { 10_000 }); let r = f(&mut self.vm); let bad = self.vm.run_jobs(); for e in bad { self.vm.keep.push(e.clone()); let ok = js(&mut self.vm, "rejected", &[e.clone()]); if let Ok(Bool(true)) = ok { let s = self.vm.describe(&e); bind::log(&self.vm, &format!("Необработанный отказ: {s}")); } self.vm.keep.pop(); } let _ = self.vm.run_jobs(); self.collect(); self.t += t0.elapsed(); r
+        let t0 = Instant::now(); self.vm.limit(if self.vm.host.worker { 3_600_000 } else { 10_000 }); let r = f(&mut self.vm); let bad = self.vm.run_jobs(); for e in bad { self.vm.keep.push(e.clone()); let ok = js(&mut self.vm, "rejected", &[e.clone()]); if let Ok(Bool(true)) = ok { let s = self.vm.describe(&e); bind::log(&self.vm, &format!("Необработанный отказ: {s}")); } self.vm.keep.pop(); } let _ = self.vm.run_jobs(); super::parse::flush(1 << 20); self.collect(); self.t += t0.elapsed(); r
     }
     pub fn js(&mut self, name: &str, a: &[Value]) -> Value { self.enter(|vm| match js(vm, name, a) { Ok(v) => v, Err(e) => { report(vm, e); Undef } }) }
     pub fn node(&mut self, n: Option<Id>) -> Value { match n { Some(n) => wrap(&mut self.vm, n), None => Null } }

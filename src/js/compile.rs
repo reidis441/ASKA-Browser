@@ -31,7 +31,8 @@ pub struct Code { pub ops: Vec<Op>, pub nums: Vec<f64>, pub bigs: Vec<Rc<super::
 /// Функция до привязки к окружению
 pub struct Proto { pub f: Rc<Func>, cs: Option<Rc<Cs>>, code: OnceCell<Rc<Code>>, pub src: Rc<str>, pub file: Rc<str>, pub native: bool, pub class_src: Option<(u32, u32)>, pub module: bool }
 impl Proto {
-    pub fn code(&self) -> Rc<Code> { self.code.get_or_init(|| Rc::new(function(self))).clone() }
+    pub fn code(&self) -> Rc<Code> { self.code.get_or_init(|| { let c = Rc::new(function(self)); if self.f.redo > 0 || self.cs.is_none() { self.f.drop_ast(); } c }).clone() }
+    pub fn body(&self) -> Rc<Body> { self.f.body(&self.src) }
     pub fn simple(&self) -> bool { !self.f.gen && !self.f.asy }
 }
 #[derive(Clone, Copy, Debug)]
@@ -45,26 +46,26 @@ struct C<'a> { c: Code, cs: Rc<Cs>, ctl: Vec<Ctl<'a>>, chain: Vec<Vec<(usize, bo
 
 pub fn script(pr: Program, file: &str, module: bool, native: bool) -> Rc<Proto> { Rc::new(Proto { f: Rc::new(pr.f), cs: None, code: OnceCell::new(), src: pr.src, file: file.into(), native, class_src: None, module }) }
 /// Имена верхнего уровня модуля в порядке ячеек его окружения
-pub fn module_names(p: &Proto) -> Vec<Atom> { p.f.scope.d.iter().map(|d| d.name).collect() }
+pub fn module_names(p: &Proto) -> Vec<Atom> { p.body().scope.d.iter().map(|d| d.name).collect() }
 
 fn function(p: &Proto) -> Code {
-    let f: &Func = &p.f; let top = p.cs.is_none();
+    let f: &Func = &p.f; let a = p.body(); let a: &Body = &a; let top = p.cs.is_none();
     let mut c = C { c: Code::default(), cs: Rc::new(Cs { v: HashMap::new(), up: p.cs.clone(), heap: false, func: true, with: 0 }), ctl: vec![], chain: vec![], p, labels: vec![], res: None, line: 0, sm: HashMap::new() };
-    c.c.nloc = f.params.len() as u32;
-    let mut own: HashMap<Atom, u32> = HashMap::new(); for (i, x) in f.params.iter().enumerate() { if let Pat::Id(a) = x { own.insert(*a, i as u32); } }
+    c.c.nloc = a.params.len() as u32;
+    let mut own: HashMap<Atom, u32> = HashMap::new(); for (i, x) in a.params.iter().enumerate() { if let Pat::Id(n) = x { own.insert(*n, i as u32); } }
     let glob = top && !p.module;
-    c.scope(&f.scope, true, glob, &own); c.c.env = 0;
+    c.scope(&a.scope, true, glob, &own); c.c.env = 0;
     if glob { let r = c.tmp(); c.res = Some(r); }
-    if glob { for d in &f.scope.d { match d.kind { DK::Special => {} DK::Let | DK::Const => c.e(Op::DeclLex(d.name)), _ => c.e(Op::DeclVar(d.name)) } } }
-    for d in &f.scope.d {
+    if glob { for d in &a.scope.d { match d.kind { DK::Special => {} DK::Let | DK::Const => c.e(Op::DeclLex(d.name)), _ => c.e(Op::DeclVar(d.name)) } } }
+    for d in &a.scope.d {
         if d.kind != DK::Special { continue; }
         if d.name == atom("this") { c.e(Op::Hdr(2)); } else if d.name == atom("%fn") || Some(d.name) == f.name && !special(d.name) { c.e(Op::Hdr(1)); } else if d.name == atom("new.target") { c.e(Op::Hdr(3)); } else { c.c.args = true; c.e(Op::Hdr(4)); }
         c.init(d.name);
     }
-    for (i, x) in f.params.iter().enumerate() { if let Pat::Id(a) = x { if own.get(a) == Some(&(i as u32)) { match c.cs.v.get(a).map(|v| v.loc) { Some(Loc::Local(l)) if l == i as u32 => continue, _ => {} } } } c.e(Op::Loc(i as u32)); c.pat(x, Some(DK::Param)); }
-    if let Some(r) = &f.rest { c.c.args = true; c.e(Op::Hdr(4)); c.e(Op::Int(f.params.len() as i32)); c.e(Op::CopyRest(u32::MAX)); c.pat(r, Some(DK::Param)); }
+    for (i, x) in a.params.iter().enumerate() { if let Pat::Id(n) = x { if own.get(n) == Some(&(i as u32)) { match c.cs.v.get(n).map(|v| v.loc) { Some(Loc::Local(l)) if l == i as u32 => continue, _ => {} } } } c.e(Op::Loc(i as u32)); c.pat(x, Some(DK::Param)); }
+    if let Some(r) = &a.rest { c.c.args = true; c.e(Op::Hdr(4)); c.e(Op::Int(a.params.len() as i32)); c.e(Op::CopyRest(u32::MAX)); c.pat(r, Some(DK::Param)); }
     if f.gen { c.e(Op::Start); }
-    c.hoist(&f.body); if p.module { c.e(Op::Start); } for s in &f.body { c.st(s); }
+    c.hoist(&a.body); if p.module { c.e(Op::Start); } for s in &a.body { c.st(s); }
     match c.res { Some(r) => c.e(Op::Loc(r)), None => c.e(Op::Undef) }
     c.leave_fn(); fuse(&mut c.c); c.c
 }
@@ -137,7 +138,7 @@ impl<'a> C<'a> {
         }
     }
     fn init(&mut self, a: Atom) { match self.find(a) { Some((Loc::Local(l), _, _)) => self.e(Op::InitLoc(l)), Some((Loc::Env(i), d, _)) => self.e(Op::InitEnv(d, i)), Some((Loc::Global, _, k)) if matches!(k, DK::Let | DK::Const) => self.e(Op::InitLex(a, k == DK::Const)), _ => self.e(Op::SetGlob(a)) } }
-    fn proto(&mut self, f: &Rc<Func>, class: Option<(u32, u32)>) -> u32 { self.c.fns.push(Rc::new(Proto { f: f.clone(), cs: Some(self.cs.clone()), code: OnceCell::new(), src: self.p.src.clone(), file: self.p.file.clone(), native: self.p.native, class_src: class, module: false })); self.c.fns.len() as u32 - 1 }
+    fn proto(&mut self, f: &Rc<Func>, class: Option<(u32, u32)>) -> u32 { hold(f); self.c.fns.push(Rc::new(Proto { f: f.clone(), cs: Some(self.cs.clone()), code: OnceCell::new(), src: self.p.src.clone(), file: self.p.file.clone(), native: self.p.native, class_src: class, module: false })); self.c.fns.len() as u32 - 1 }
     fn closure(&mut self, f: &Rc<Func>) { let i = self.proto(f, None); self.e(Op::Fn(i)); }
     /// Объявления функций поднимаются в начало блока
     fn hoist(&mut self, v: &'a [St]) { for s in v { match s { St::Fn(f) => { self.closure(f); self.init(f.name.unwrap()); } St::Label(a, b) if *a == atom("%export") => if let St::Block(_, v) = &**b { self.hoist(v); }, _ => {} } } }

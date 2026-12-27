@@ -8,7 +8,10 @@ fn main() {
     let (tx, rx) = channel::<Ev>();
     let tx = std::sync::Mutex::new(tx);
     let t0 = Instant::now();
-    let e = Engine::start(Opts { dark: !a.iter().any(|x| x == "light"), block: true, images: true, js: !a.iter().any(|x| x == "nojs") }, w, h, move |v| { let _ = tx.lock().unwrap().send(v); });
+    // ASKA_JAIL=1 — страница в закрытом процессе, как в самом браузере
+    let jail = std::env::var_os("ASKA_JAIL").is_some(); aska::jail::set_exe(std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("aska.exe"));
+    let start = |o, w, h, f: Box<dyn Fn(Ev) + Send + Sync>| if jail { Engine::closed(o, w, h, f) } else { Engine::start(o, w, h, f) };
+    let e = start(Opts { dark: !a.iter().any(|x| x == "light"), block: true, images: true, js: !a.iter().any(|x| x == "nojs") }, w, h, Box::new(move |v| { let _ = tx.lock().unwrap().send(v); }));
     if std::path::Path::new(&a[1]).exists() { e.send(Cmd::Html { url: Url::parse(&std::env::var("ASKA_BASE").unwrap_or("https://test.local/".into())).unwrap(), html: std::fs::read_to_string(&a[1]).unwrap() }); }
     else { e.send(Cmd::Load { url: Url::parse(&a[1]).unwrap(), post: None, referrer: None, allow_http: false }); }
     let mut last: Option<Arc<List>> = None;
@@ -31,6 +34,6 @@ fn main() {
     let Some(l) = last else { println!("no list"); return };
     println!("первый кадр {:?}, всего {:?}, перерисовок {n}, элементов {}, высота {}", first.unwrap(), t0.elapsed(), l.items.len(), l.h);
     let mut g = Gfx::new(None, w as u32, h as u32, 1.0).unwrap();
-    for _ in 0..2 { g.begin(); g.list(&l, R::new(0.0, 0.0, w, h), sy, false); g.end(false).unwrap(); for (i, tw, th) in std::mem::take(&mut g.want) { if let Some(p) = i.decode(tw, th) { g.upload(i.id, &p); } } }
+    for _ in 0..2 { g.begin(); g.list(&l, R::new(0.0, 0.0, w, h), sy, false); g.end(false).unwrap(); for (i, tw, th) in std::mem::take(&mut g.want) { if let Some(f) = &i.far { (f.0)(tw, th); let t = Instant::now(); while let Ok(v) = rx.recv_timeout(Duration::from_secs(5).saturating_sub(t.elapsed())) { if let Ev::Pix(id, p) = v { if let Some(p) = p { g.upload(id, &p); } if id == i.id { break; } } } continue; } if let Some(p) = i.decode(tw, th) { g.upload(i.id, &p); } } }
     g.save_png(&a[2]).unwrap();
 }

@@ -1,7 +1,8 @@
 //! Лексер и парсер ECMAScript. Области видимости разрешаются по ходу разбора.
 use super::str::*;
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum T { Eof, Id(Atom, bool), Kw(K), P(&'static str), Num(f64), Big(Rc<super::big::B>), Str(JStr), Tpl(Option<JStr>, JStr, bool), Priv(Atom) }
@@ -29,8 +30,13 @@ pub enum Pk { N(Atom), C(E), Num(f64), Priv(Atom) }
 pub enum Prop { Kv(Pk, E), Get(Pk, Rc<Func>), Set(Pk, Rc<Func>), Spread(E) }
 #[derive(Debug)]
 pub enum Pat { Id(Atom), Mem(E), Arr(Vec<Option<Pat>>, Option<Box<Pat>>), Obj(Vec<(Pk, Pat)>, Option<Box<Pat>>), Def(Box<Pat>, E) }
+/// Разобранное содержимое функции
 #[derive(Debug, Default)]
-pub struct Func { pub name: Option<Atom>, pub params: Vec<Pat>, pub rest: Option<Pat>, pub body: Vec<St>, pub scope: Scope, pub arrow: bool, pub asy: bool, pub gen: bool, pub strict: bool, pub method: bool, pub ctor: u8, pub src: (u32, u32), pub len: u32, pub line: u32 }
+pub struct Body { pub params: Vec<Pat>, pub rest: Option<Pat>, pub body: Vec<St>, pub scope: Scope }
+/// Заголовок функции живёт всегда, дерево — только до компиляции: понадобится снова, разбирается из текста.
+/// redo: как разобрать заново — 0 никак, 1 function, 2 function внутри выражения, 3 метод, 4 стрелка
+#[derive(Debug, Default)]
+pub struct Func { pub name: Option<Atom>, pub(super) ast: RefCell<Option<Rc<Body>>>, pub np: u32, pub redo: u8, pub arrow: bool, pub asy: bool, pub gen: bool, pub strict: bool, pub method: bool, pub ctor: u8, pub src: (u32, u32), pub len: u32, pub line: u32 }
 #[derive(Debug)]
 pub enum Mem { Method(Pk, Rc<Func>, bool), Get(Pk, Rc<Func>, bool), Set(Pk, Rc<Func>, bool), Field(Pk, Option<Rc<Func>>, bool), Static(Rc<Func>) }
 #[derive(Debug)]
@@ -198,7 +204,7 @@ impl<'a> P<'a> {
         let mut body = vec![]; while self.t != T::Eof { self.stmt_line(&mut body)?; }
         let strict = self.strict; let mut scope = self.pop(); let lex = scope.d.iter().filter(|d| matches!(d.kind, DK::Let | DK::Const)).map(|d| d.name).collect();
         if module { for d in &mut scope.d { d.cap = true; } }
-        Ok(Program { f: Func { body, scope, strict, asy: module, src: (0, self.b.len() as u32), ..Default::default() }, lex, src: self.s.into() })
+        Ok(Program { f: Func { ast: Body { body, scope, ..Default::default() }.keep(), strict, asy: module, src: (0, self.b.len() as u32), ..Default::default() }, lex, src: self.s.into() })
     }
     /// Тело для new Function(...) и подобного: разбор обычной функции из текста
     fn directives(&mut self) -> R<()> { let s = self.save(); while let T::Str(_) = &self.t { let raw = &self.s[self.start + 1..self.end - 1]; let us = raw == "use strict"; self.next()?; if !(self.is(";") || self.is("}") || self.nl || self.t == T::Eof) { break; } if us { self.strict = true; } self.eat(";")?; } self.load(s); Ok(()) }
@@ -337,7 +343,7 @@ impl<'a> P<'a> {
         let body = self.block_body()?;
         if let (Some(n), true) = (name, selfname) { if !self.sc.last().unwrap().d.iter().any(|d| d.name == n) { self.sc.last_mut().unwrap().d.push(Decl { name: n, kind: DK::Special, cap: false }); } }
         let strict = self.strict; let scope = self.pop(); (self.strict, self.asy, self.gen) = old; let end = self.i; self.next()?;
-        Ok(Rc::new(Func { name, params, rest, body, scope, asy, gen, strict, method, ctor, src: (s as u32, end as u32), len, line, arrow: false }))
+        Ok(Rc::new(Func { name, np: params.len() as u32, redo: if method { 3 } else if selfname { 2 } else { 1 }, ast: Body { params, rest, body, scope }.keep(), asy, gen, strict, method, ctor, src: (s as u32, end as u32), len, line, arrow: false }))
     }
     fn params(&mut self) -> R<(Vec<Pat>, Option<Pat>, u32)> {
         let (mut v, mut rest, mut len, mut open) = (vec![], None, 0, true);
@@ -357,7 +363,7 @@ impl<'a> P<'a> {
         let (body, end) = if self.is("{") { self.next()?; self.directives()?; let b = self.block_body()?; (b, self.i) } else { let e = self.assign(true)?; (vec![St::Ret(Some(e))], 0) };
         let strict = self.strict; let scope = self.pop(); (self.strict, self.asy, self.gen) = old; if end > 0 { self.next()?; }
         let e = if end > 0 { end } else { self.prev_end() };
-        Ok(Some(E::Fn(Rc::new(Func { params, rest, body, scope, asy, strict, arrow: true, src: (s as u32, e as u32), len, line, ..Default::default() }))))
+        Ok(Some(E::Fn(Rc::new(Func { np: params.len() as u32, redo: 4, ast: Body { params, rest, body, scope }.keep(), asy, strict, arrow: true, src: (s as u32, e as u32), len, line, ..Default::default() }))))
     }
     fn prev_end(&self) -> usize { self.s[..self.start].trim_end().len() }
     fn pkey(&mut self) -> R<Pk> {
@@ -390,7 +396,7 @@ impl<'a> P<'a> {
         }
         let scope = self.pop(); let end = self.i; self.strict = old; self.next()?; Ok(Class { name, sup, ctor, mem, scope, src: (s0 as u32, end as u32) })
     }
-    fn thunk(&mut self, f: impl FnOnce(&mut Self) -> R<Vec<St>>) -> R<Rc<Func>> { let old = (self.asy, self.gen); self.asy = false; self.gen = false; self.push(true, false); let body = f(self)?; let scope = self.pop(); (self.asy, self.gen) = old; Ok(Rc::new(Func { body, scope, strict: true, method: true, ..Default::default() })) }
+    fn thunk(&mut self, f: impl FnOnce(&mut Self) -> R<Vec<St>>) -> R<Rc<Func>> { let old = (self.asy, self.gen); self.asy = false; self.gen = false; self.push(true, false); let body = f(self)?; let scope = self.pop(); (self.asy, self.gen) = old; Ok(Rc::new(Func { ast: Body { body, scope, ..Default::default() }.keep(), strict: true, method: true, ..Default::default() })) }
 
     // ---------- Выражения ----------
     fn expr(&mut self) -> R<E> { self.expr_in(true) }
@@ -496,4 +502,22 @@ fn is_ref(e: &E) -> bool { matches!(e, E::Id(_) | E::Dot(_, _, false) | E::Idx(_
 /// Безымянная функция получает имя переменной
 fn name_fn(e: E, p: &Pat) -> E { let Pat::Id(n) = p else { return e }; match e { E::Fn(mut f) if f.name.is_none() => { if let Some(f) = Rc::get_mut(&mut f) { f.name = Some(*n); } E::Fn(f) } E::Class(mut c) if c.name.is_none() => { c.name = Some(*n); E::Class(c) } e => e } }
 pub fn names(p: &Pat, o: &mut Vec<Atom>) { match p { Pat::Id(a) => o.push(*a), Pat::Mem(_) => {} Pat::Arr(v, r) => { for p in v.iter().flatten() { names(p, o); } if let Some(r) = r { names(r, o); } } Pat::Obj(v, r) => { for p in v { names(&p.1, o); } if let Some(r) = r { names(r, o); } } Pat::Def(p, _) => names(p, o) } }
+impl Body { fn keep(self) -> RefCell<Option<Rc<Body>>> { RefCell::new(Some(Rc::new(self))) } }
+impl Func {
+    /// Дерево функции; если его уже выбросили, текст разбирается ещё раз
+    pub fn body(&self, src: &str) -> Rc<Body> {
+        if let Some(b) = &*self.ast.borrow() { return b.clone(); } if self.redo == 0 { return Rc::default(); }
+        let mut p = P::new(src); p.strict = self.strict; p.i = self.src.0 as usize; p.line_at = (p.i, self.line); p.push(true, false);
+        let f = (|| -> R<Option<Rc<Func>>> { p.next()?; Ok(match self.redo { 1 | 2 => Some(p.func(self.redo == 2, false)?), 3 => { p.mods()?; p.pkey()?; Some(p.fn_rest(self.name, false, self.asy, self.gen, true, self.ctor, self.src.0 as usize)?) } _ => match p.arrow()? { Some(E::Fn(f)) => Some(f), _ => None } }) })();
+        match f { Ok(Some(f)) if f.src == self.src => f.ast.borrow().clone().unwrap_or_default(), f => { debug_assert!(false, "повторный разбор: {:?}", f.err()); Rc::default() } }
+    }
+    pub fn drop_ast(&self) { self.ast.take(); }
+}
+thread_local! { static LIVE: RefCell<Vec<Weak<Func>>> = const { RefCell::new(vec![]) }; static HELD: Cell<usize> = const { Cell::new(0) }; static EAGER: Cell<bool> = const { Cell::new(false) }; }
+/// Для проверок: выбрасывать каждое дерево сразу
+pub fn eager(on: bool) { EAGER.with(|e| e.set(on)); }
+/// Функция ждёт первого вызова: её дерево можно выбросить, когда их накопится много
+pub fn hold(f: &Rc<Func>) { if f.redo > 0 && f.ast.borrow().is_some() { if EAGER.with(|e| e.get()) { return f.drop_ast(); } LIVE.with(|l| l.borrow_mut().push(Rc::downgrade(f))); HELD.with(|h| h.set(h.get() + (f.src.1 - f.src.0) as usize)); } }
+/// Выбрасывает деревья ещё не вызванных функций, если текста под ними больше max байт
+pub fn flush(max: usize) { if HELD.with(|h| h.get()) <= max { return; } HELD.with(|h| h.set(0)); for f in LIVE.with(|l| std::mem::take(&mut *l.borrow_mut())) { if let Some(f) = f.upgrade() { f.drop_ast(); } } }
 pub fn parse(s: &str, module: bool) -> R<Program> { P::new(s).program(module) }

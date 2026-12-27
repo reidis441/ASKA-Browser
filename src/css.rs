@@ -168,7 +168,7 @@ pub enum Comb { Desc, Child, Next, Sibling, /// ::slotted() и ::part(): сле�
 pub enum PseudoEl { None, Before, After, Marker, Placeholder }
 /// Части хранятся справа налево: parts[0] — сам элемент.
 #[derive(Clone, Debug)]
-pub struct Selector { pub parts: Vec<(Comb, Compound)>, pub spec: u32, pub pe: PseudoEl }
+pub struct Selector { pub parts: Rc<[(Comb, Compound)]>, pub spec: u32, pub pe: PseudoEl }
 
 pub fn parse_selector_list(s: &str) -> Option<Vec<Selector>> { split_top(s, ',').iter().map(|p| parse_selector(p)).collect() }
 
@@ -253,7 +253,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
                     lx.i = (lx.i + 1).min(s.len());
                 }
                 any = true;
-                if el && n == "slotted" { let i = parse_selector(arg)?; if i.parts.len() != 1 { return None; } if cur.id.is_none() && cur.classes.is_empty() && cur.attrs.is_empty() && cur.pseudo.is_empty() { cur.tag = Some("slot".into()); } b += (i.spec >> 8) & 255; c += (i.spec & 255) + 1; parts.push((comb, std::mem::replace(&mut cur, i.parts.into_iter().next()?.1))); comb = Comb::Slot; continue; }
+                if el && n == "slotted" { let i = parse_selector(arg)?; if i.parts.len() != 1 { return None; } if cur.id.is_none() && cur.classes.is_empty() && cur.attrs.is_empty() && cur.pseudo.is_empty() { cur.tag = Some("slot".into()); } b += (i.spec >> 8) & 255; c += (i.spec & 255) + 1; parts.push((comb, std::mem::replace(&mut cur, i.parts.first()?.1.clone()))); comb = Comb::Slot; continue; }
                 if el && n == "part" { parts.push((comb, std::mem::take(&mut cur))); for w in arg.split_ascii_whitespace() { cur.attrs.push(AttrSel { name: "part".into(), op: b'~', val: w.into(), ci: false }); } c += 1; comb = Comb::Part; continue; }
                 if el || matches!(n.as_str(), "before" | "after" | "first-line" | "first-letter") {
                     pe = match n.as_str() { "before" => PseudoEl::Before, "after" => PseudoEl::After, "marker" => PseudoEl::Marker, "placeholder" => PseudoEl::Placeholder, _ => return None };
@@ -305,7 +305,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
     let n = parts.len();
     let combs: Vec<Comb> = parts.iter().map(|p| p.0).collect();
     for (i, (_, cp)) in parts.into_iter().enumerate().rev() { out.push((if i + 1 < n { combs[i + 1] } else { Comb::Desc }, cp)); }
-    Some(Selector { parts: out, spec: (a.min(255) << 16) | (b.min(255) << 8) | c.min(255), pe })
+    Some(Selector { parts: out.into(), spec: (a.min(255) << 16) | (b.min(255) << 8) | c.min(255), pe })
 }
 
 fn parse_anb(s: &str) -> Option<(i32, i32)> {
@@ -396,7 +396,7 @@ impl Compound {
 }
 
 impl Selector {
-    pub fn live(&self, k: u8, o: &mut Vec<Compound>) { for (_, c) in &self.parts { c.live(k, o); } }
+    pub fn live(&self, k: u8, o: &mut Vec<Compound>) { for (_, c) in self.parts.iter() { c.live(k, o); } }
     pub fn matches(&self, d: &Dom, n: Id) -> bool { self.parts[0].1.matches(d, n) && self.rest(d, n, 0) }
     fn rest(&self, d: &Dom, n: Id, i: usize) -> bool {
         if i + 1 >= self.parts.len() { return true; }
