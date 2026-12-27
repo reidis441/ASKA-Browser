@@ -92,4 +92,5 @@ t('with',()=>new Function(`const o={a:1,f(){return this===o},n:{b:2}},r=[];let z
 t('with и Proxy',()=>{const p=new Proxy({},{has:(t,k)=>k==='x'||k==='g',get:(t,k)=>k==='x'?42:k==='g'?function(){return this===p}:undefined});return new Function('p','with(p){return [x,g(),typeof Math]}')(p).join()},'42,true,object');
 t('RegExp.$1',()=>{/(\d+)-(\w)?/.exec('a12-');return RegExp.$1+'|'+RegExp.$2},'12|');
 t('AsyncFunction',()=>{const A=Object.getPrototypeOf(async()=>{}).constructor,G=Object.getPrototypeOf(function*(){}).constructor;return [A.name,new A('a','return await a')(1) instanceof Promise,[...new G('yield 1;yield 2')()].join('-'),(async()=>{}) instanceof Function,typeof (async()=>{}).call,Object.prototype.toString.call(async()=>{})].join()},'AsyncFunction,true,1-2,true,function,[object AsyncFunction]');
+t('CRLF в шаблоне',()=>[new Function('return `a\r\nb`')().length,new Function('return String.raw`a\r\nb`')().length].join(),'3,3');
 print('00-lang: '+N+' проверок, провалов '+F); if(F)throw new Error('провалы');

@@ -181,8 +181,11 @@ impl Builder {
 
 pub fn parse(src: &str) -> Dom { parse_js(src, false) }
 pub fn parse_js(src: &str, js: bool) -> Dom { let mut d = Dom::new(); document(&mut d, 0, src, js); d }
+/// Переводы строк \r\n и \r по стандарту превращаются в \n до разбора
+fn lines(s: &str) -> std::borrow::Cow<'_, str> { if s.contains('\r') { s.replace("\r\n", "\n").replace('\r', "\n").into() } else { s.into() } }
 /// Строит документ внутри корня root
 pub fn document(d: &mut Dom, root: Id, src: &str, js: bool) {
+    let src = &*lines(src);
     let mut dom = std::mem::take(d);
     let html = dom.element("html", vec![]);
     dom.append(root, html);
@@ -196,6 +199,7 @@ pub fn document(d: &mut Dom, root: Id, src: &str, js: bool) {
 }
 /// innerHTML: разбирает кусок разметки в контексте элемента ctx и возвращает фрагмент
 pub fn fragment(d: &mut Dom, src: &str, ctx: &str) -> Id {
+    let src = &*lines(src);
     let mut dom = std::mem::take(d);
     let html = dom.create(Data::Fragment);
     let root = dom.element(ctx, vec![]);

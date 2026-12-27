@@ -19,8 +19,12 @@ fn page(html: &str, sec: u64, mut stop: impl FnMut(&Engine, &Ev) -> bool) -> Vec
     panic!("не дождались; было: {log:?}");
 }
 fn titled(html: &str, want: &str) { let mut last = String::new(); let l = page(html, 15, |_, v| if let Ev::Title(t) = v { last = t.clone(); true } else { false }); assert!(last.starts_with(want), "{l:?}"); }
+/// Страница проверяется с обоими видами переводов строк: сайты отдают и те и другие
 #[test]
-fn document() { titled(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/js/dom.html")).unwrap(), "ГОТОВО"); }
+fn document() {
+    let s = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/js/dom.html")).unwrap().replace("\r\n", "\n");
+    titled(&s, "ГОТОВО"); titled(&s.replace('\n', "\r\n"), "ГОТОВО");
+}
 #[test]
 fn endless_loop_is_stopped() { let l = page("<p>текст<script>while(true){}</script>", 25, |_, v| matches!(v, Ev::Say(_))); assert!(l[0].contains("слишком долго"), "{l:?}"); }
 #[test]
