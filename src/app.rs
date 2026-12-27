@@ -129,7 +129,7 @@ impl App {
         let t = &mut self.tabs[i];
         // Переход внутри страницы
         if post.is_none() && nav == Nav::New && url.fragment.is_some() && !t.internal() && t.list.is_some() && url.without_fragment() == t.url.without_fragment() {
-            if t.scripted { if let Some(e) = &t.eng { e.send(Cmd::Hash(url)); } return; }
+            if let Some(e) = &t.eng { e.send(Cmd::Hash(url.clone())); } if t.scripted { return; }
             let y = Self::anchor(t, &url); t.hist[t.at].sy = t.sy; t.hist.truncate(t.at + 1); let doc = t.hist[t.at].doc; t.hist.push(Entry { url: url.clone(), title: t.title.clone(), sy: y, doc, idx: 0 }); t.at += 1; t.url = url; t.to = y; self.dirty = true; return;
         }
         t.hist[t.at].sy = t.sy; t.nav = nav; t.target = Some(url.clone()); t.loading = true; t.t0 = Instant::now(); t.asleep = false;
@@ -243,10 +243,13 @@ impl App {
             Ev::Scroll(y, smooth) => { let v = self.view(); let t = &mut self.tabs[i]; let max = t.list.as_ref().map(|l| (l.h - v.h / t.zoom).max(0.0)).unwrap_or(f32::MAX); t.to = y.clamp(0.0, max.max(y.min(1e7))); if !smooth { t.sy = t.to; t.sent = t.sy; } self.dirty = true; }
             Ev::Open(x, bg) => if x.is_web() && i == self.cur { let r = Some(self.tabs[i].url.clone()); let c = self.cur; let n = self.add(u("aska://start"), bg); self.go(n, x, None, r, false, Nav::New); if bg { self.cur = c + (n <= c) as usize; } },
             Ev::Say(s) => if i == self.cur { let s: String = s.chars().take(160).collect(); self.say(s); },
+            Ev::Held => if i == self.cur { if let Drag::Select = self.drag { self.drag = Drag::None; self.tabs[i].sel = None; self.dirty = true; } },
+            Ev::Roll(_, dy) => if i == self.cur { let z = self.tab().zoom; self.scroll(dy * z); },
             Ev::Unkey(k, m) => if i == self.cur && self.focus.is_none() { self.plain(windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(k), m); },
             Ev::Menu { node, items, sel } => if i == self.cur { let (x, y) = self.mouse; let v = items.into_iter().enumerate().map(|(k, t)| Mi { on: Some(k == sel), ..mi(&t, "", Do::Choose(node, k)) }).collect(); self.open_menu(v, x - 20.0, y + 10.0, false, Hot::Page); if let Some(m) = &mut self.menu { m.skip = sel.saturating_sub(5); } },
             Ev::Focus(on) => { self.tabs[i].focus = on; self.blink = Instant::now(); if on && i == self.cur { self.focus = None; self.sugg.clear(); } self.dirty = true; }
             Ev::Blocked(n) => { self.tabs[i].blocked = n; self.dirty = true; }
+            Ev::Post(_) | Ev::Top(..) => {}
             Ev::Copy(s) => crate::input::clip_set(self.h, &s),
             Ev::Crashed => { let t = &mut self.tabs[i]; t.eng = None; t.loading = false; t.list = None; t.target = None; let nav = Nav::Pos(t.at); self.engine(i); if let Some(html) = self.html(&u("aska://crash"), i) { let t = &mut self.tabs[i]; t.nav = nav; let real = t.hist[t.at].url.clone(); t.err = Some((real, NetErr::Other("сбой".into()))); t.eng.as_ref().unwrap().send(Cmd::Html { url: u("aska://error"), html }); } }
         }

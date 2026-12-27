@@ -9,14 +9,15 @@ fn main() {
     let tx = std::sync::Mutex::new(tx);
     let t0 = Instant::now();
     let e = Engine::start(Opts { dark: !a.iter().any(|x| x == "light"), block: true, images: true, js: !a.iter().any(|x| x == "nojs") }, w, h, move |v| { let _ = tx.lock().unwrap().send(v); });
-    if std::path::Path::new(&a[1]).exists() { e.send(Cmd::Html { url: Url::parse("https://test.local/").unwrap(), html: std::fs::read_to_string(&a[1]).unwrap() }); }
+    if std::path::Path::new(&a[1]).exists() { e.send(Cmd::Html { url: Url::parse(&std::env::var("ASKA_BASE").unwrap_or("https://test.local/".into())).unwrap(), html: std::fs::read_to_string(&a[1]).unwrap() }); }
     else { e.send(Cmd::Load { url: Url::parse(&a[1]).unwrap(), post: None, referrer: None, allow_http: false }); }
     let mut last: Option<Arc<List>> = None;
     let (mut first, mut n) = (None, 0);
-    while t0.elapsed() < Duration::from_secs(20) {
-        match rx.recv_timeout(Duration::from_millis(200)) {
+    let mut end: Option<Instant> = None; let linger: u64 = std::env::var("ASKA_LINGER").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+    while t0.elapsed() < Duration::from_millis(20_000 + linger) && end.is_none_or(|e| Instant::now() < e) {
+        match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(Ev::List(l)) => { n += 1; first.get_or_insert(t0.elapsed()); last = Some(l); }
-            Ok(Ev::Done) => break,
+            Ok(Ev::Done) => { end.get_or_insert(Instant::now() + Duration::from_millis(linger)); } // последние рисунки встроенных страниц
             Ok(Ev::Commit { url, title }) => println!("commit {url} «{title}» {:?}", t0.elapsed()),
             Ok(Ev::Failed { err, .. }) => { println!("FAILED {err}"); return; }
             Ok(Ev::Navigate { url, .. }) => { println!("redirect {url}"); e.send(Cmd::Load { url, post: None, referrer: None, allow_http: false }); }
@@ -26,6 +27,7 @@ fn main() {
             _ => {}
         }
     }
+    println!("память {} МБ", aska::js::vm::memory() >> 20);
     let Some(l) = last else { println!("no list"); return };
     println!("первый кадр {:?}, всего {:?}, перерисовок {n}, элементов {}, высота {}", first.unwrap(), t0.elapsed(), l.items.len(), l.h);
     let mut g = Gfx::new(None, w as u32, h as u32, 1.0).unwrap();

@@ -28,52 +28,91 @@ pub enum Item {
     Text { r: R, text: Arc<str>, font: Arc<FontKey>, ls: f32, c: Color, deco: u8, dc: Color },
     Image { r: R, dest: R, img: Arc<Img>, rad: [f32; 4], tile: (bool, bool) },
     Path { d: Arc<str>, m: M, fill: Option<Color>, stroke: Option<Color>, sw: f32, evenodd: bool },
-    Caret { r: R, c: Color },
+    Caret { r: R, c: Color }, /// встроенная страница и её прокрутка
+    Frame { r: R, list: Arc<List>, sy: f32 },
 }
 #[derive(Clone, Debug)]
-pub struct DItem { pub y0: f32, pub y1: f32, pub clip: u32, pub fixed: bool, pub alpha: f32, pub it: Item }
+pub struct DItem { pub y0: f32, pub y1: f32, pub clip: u32, /// 0 — едет со страницей, 1 — закреплён в окне, дальше — «липкие» блоки List::sticks
+    pub layer: u16, pub alpha: f32, pub it: Item }
 #[derive(Clone, Debug, PartialEq)]
-pub enum HitKind { Link(Arc<str>), Node(Id), Text }
+pub enum HitKind { Link(Arc<str>), Node(Id), Text, /// встроенная страница; true — под курсором ссылка или кнопка
+    Frame(bool) }
 #[derive(Clone, Debug)]
-pub struct Hit { pub r: R, pub clip: u32, pub fixed: bool, pub kind: HitKind, pub edit: bool }
+pub struct Hit { pub r: R, pub clip: u32, pub layer: u16, pub kind: HitKind, pub edit: bool }
+/// position: sticky у прокрутки страницы: насколько блок может сдвинуться вниз или вверх от своего места
+#[derive(Clone, Copy, Debug)]
+pub struct Stick { pub y: f32, pub h: f32, pub top: Option<f32>, pub bottom: Option<f32>, pub down: f32, pub up: f32 }
+/// Блок с собственной прокруткой: положение и предел по обеим осям
+#[derive(Clone, Copy, Debug)]
+pub struct Area { pub r: R, pub clip: u32, pub layer: u16, pub node: Id, pub at: (f32, f32), pub max: (f32, f32) }
 #[derive(Default, Debug)]
 pub struct List { /// скриптам нужны события мыши, движение мыши, клавиши
-    pub js: bool, pub moves: bool, pub keys: bool, /// рамки узлов для поиска элемента под курсором
-    pub boxes: Vec<(R, u32, bool, Id)>, pub items: Vec<DItem>, pub clips: Vec<(R, f32)>, pub hits: Vec<Hit>, pub w: f32, pub h: f32, pub bg: Color, pub anchors: HashMap<String, f32> }
+    pub js: bool, /// у страницы нет своего фона
+    pub clear: bool, /// места встроенных страниц: узел, рамка, клип, слой
+    pub frames: Vec<(Id, R, u32, u16)>, pub moves: bool, pub keys: bool, /// колесо: 1 — страница слушает, 2 — и может отменить прокрутку
+    pub wheel: u8, /// рамки узлов для поиска элемента под курсором
+    pub boxes: Vec<(R, u32, u16, Id)>, pub sticks: Vec<Stick>, pub areas: Vec<Area>, pub vh: f32, pub items: Vec<DItem>, pub clips: Vec<(R, f32)>, pub hits: Vec<Hit>, pub w: f32, pub h: f32, pub bg: Color, pub anchors: HashMap<String, f32> }
+
+pub fn off(sticks: &[Stick], vh: f32, layer: u16, sy: f32) -> f32 {
+    match layer { 0 => sy, 1 => 0.0, k => { let Some(s) = sticks.get(k as usize - 2) else { return sy }; let mut d = 0f32; if let Some(b) = s.bottom { d = d.min(sy + vh - b - s.h - s.y); } if let Some(t) = s.top { d = d.max(sy + t - s.y); } sy - d.clamp(-s.up, s.down) } }
+}
+impl List {
+    /// Прокрутка, с которой рисуется слой
+    pub fn off(&self, layer: u16, sy: f32) -> f32 { off(&self.sticks, self.vh, layer, sy) }
+    /// Самый верхний прокручиваемый блок под точкой, которому есть куда ехать
+    pub fn area(&self, x: f32, y: f32, sy: f32, dx: f32, dy: f32) -> Option<&Area> { self.areas.iter().rev().find(|a| { let q = y + self.off(a.layer, sy); a.r.has(x, q) && self.clips[a.clip as usize].0.has(x, q) && (dy < 0.0 && a.at.1 > 0.5 || dy > 0.0 && a.at.1 < a.max.1 - 0.5 || dx < 0.0 && a.at.0 > 0.5 || dx > 0.0 && a.at.0 < a.max.0 - 0.5) }) }
+}
 
 pub struct Focus { pub node: Id, pub caret: usize, pub all: bool }
+
+/// Правый нижний край содержимого блока в его координатах, с внутренним отступом
+pub fn extent(b: &LBox) -> (f32, f32) {
+    fn walk(b: &LBox, x: f32, y: f32, d: u32, o: &mut (f32, f32)) {
+        for f in &b.frags { if let Frag::Text { x: a, y: c, w, h, .. } = f { o.0 = o.0.max(x + a + w); o.1 = o.1.max(y + c + h); } }
+        for c in &b.ch { if c.st.pos == Position::Fixed { continue; } let (cx, cy) = (x + c.x, y + c.y); o.0 = o.0.max(cx + c.w); o.1 = o.1.max(cy + c.h + if c.st.out_of_flow() { 0.0 } else { c.m[2].max(0.0) }); if d < 200 && !(c.st.ofx != Overflow::Visible && c.st.ofy != Overflow::Visible) { walk(c, cx, cy, d + 1, o); } }
+    }
+    let mut o = (0.0, 0.0); walk(b, 0.0, 0.0, 0, &mut o); if o.1 > 0.0 { o.1 += b.p[2]; } o
+}
 
 pub struct Painter<'a> {
     pub dom: &'a Dom, pub fonts: &'a mut Fonts, pub env: Env, pub images: &'a HashMap<String, Option<ImgInfo>>, pub data: &'a HashMap<String, Arc<Img>>,
     pub resolve: &'a dyn Fn(&str) -> Option<String>, pub focus: Option<&'a Focus>, pub list: List, pub nodes: bool,
-    links: HashMap<Id, Option<Arc<str>>>, keys: HashMap<*const Style, Arc<FontKey>>, skip_bg: Id,
+    pub scrolls: &'a HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, Arc<Img>>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>, bars: Vec<DItem>, body: Id, links: HashMap<Id, Option<Arc<str>>>, keys: HashMap<*const Style, Arc<FontKey>>, skip_bg: Id,
 }
 #[derive(Clone, Copy)]
-struct Pc { clip: u32, alpha: f32, fixed: bool, /// клип ближайшего содержащего блока для absolute
+struct Pc { clip: u32, alpha: f32, layer: u16, /// внутри блока, обрезающего содержимое
+    inner: bool, /// накопленная прокрутка и она же у содержащего блока для absolute
+    off: (f32, f32), aoff: (f32, f32), /// клип ближайшего содержащего блока для absolute
     aclip: u32 }
 struct Def<'b> { z: i32, node: Id, b: &'b LBox, x: f32, y: f32, pc: Pc }
 
 impl<'a> Painter<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(dom: &'a Dom, fonts: &'a mut Fonts, env: Env, images: &'a HashMap<String, Option<ImgInfo>>, data: &'a HashMap<String, Arc<Img>>, resolve: &'a dyn Fn(&str) -> Option<String>, focus: Option<&'a Focus>) -> Self {
-        Painter { dom, fonts, env, images, data, resolve, focus, list: List { clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() }, nodes: false, links: HashMap::new(), keys: HashMap::new(), skip_bg: NONE }
+    pub fn new(dom: &'a Dom, fonts: &'a mut Fonts, env: Env, images: &'a HashMap<String, Option<ImgInfo>>, data: &'a HashMap<String, Arc<Img>>, resolve: &'a dyn Fn(&str) -> Option<String>, focus: Option<&'a Focus>, scrolls: &'a HashMap<Id, (f32, f32)>) -> Self {
+        Painter { dom, fonts, env, images, data, resolve, focus, list: List { clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() }, nodes: false, scrolls, canvas: HashMap::new(), frames: HashMap::new(), bars: vec![], body: NONE, links: HashMap::new(), keys: HashMap::new(), skip_bg: NONE }
     }
     pub fn run(mut self, root: &LBox, height: f32) -> List {
         // Фон холста: от <html>, иначе от <body>
         let mut bg = root.st.bg;
         let mut src = root;
         if bg == CLEAR && root.st.bgi.is_empty() { if let Some(b) = root.ch.iter().find(|b| b.node != NONE && self.dom.tag(b.node) == "body") { bg = b.st.bg; src = b; self.skip_bg = b.node; } } else { self.skip_bg = root.node; }
+        self.list.clear = bg & 255 == 0 && src.st.bgi.is_empty() && !(self.env.dark && root.st.color == 0xe8e8e8ff);
         self.list.bg = if bg & 255 == 255 { bg } else { blend(if self.env.dark && root.st.color == 0xe8e8e8ff { 0x121212ff } else { 0xffffffff }, bg) };
-        self.list.w = self.env.vw; 
-        let pc = Pc { clip: 0, alpha: 1.0, fixed: false, aclip: 0 };
+        self.list.w = self.env.vw; self.list.vh = self.env.vh;
+        // overflow у <body> относится к окну, если у <html> он не задан
+        if !root.st.clips() { if let Some(b) = root.ch.iter().find(|b| b.node != NONE && self.dom.tag(b.node) == "body") { self.body = b.node; } }
+        let pc = Pc { clip: 0, alpha: 1.0, layer: 0, inner: false, off: (0.0, 0.0), aoff: (0.0, 0.0), aclip: 0 };
         if !src.st.bgi.is_empty() { let h = height.max(self.env.vh); self.bg_images(&src.st, R::new(0.0, 0.0, self.env.vw, h), [0.0; 4], pc); }
         self.stack(root, root.x, root.y, pc);
         let mut h = height;
-        for i in &self.list.items { if !i.fixed && i.clip == 0 { h = h.max(i.y1); } }
+        for i in &self.list.items { if i.layer == 0 && i.clip == 0 { h = h.max(i.y1); } }
+        // Приложение во весь экран: страница целиком не прокручивается
+        let hide = |s: &Style| s.ofy == Overflow::Hidden; if height <= self.env.vh + 1.0 && (hide(&root.st) || root.ch.iter().any(|b| b.node == self.body && self.body != NONE && hide(&b.st))) { h = self.env.vh; }
+        let bars = std::mem::take(&mut self.bars); self.list.items.extend(bars);
         self.list.h = h;
         self.list
     }
-    fn push(&mut self, y0: f32, y1: f32, pc: Pc, it: Item) { if pc.alpha > 0.003 { self.list.items.push(DItem { y0, y1, clip: pc.clip, fixed: pc.fixed, alpha: pc.alpha, it }); } }
+    fn push(&mut self, y0: f32, y1: f32, pc: Pc, it: Item) { if pc.alpha > 0.003 { self.list.items.push(DItem { y0, y1, clip: pc.clip, layer: pc.layer, alpha: pc.alpha, it }); } }
     fn stack(&mut self, b: &LBox, x: f32, y: f32, pc: Pc) {
         let mut defs: Vec<Def> = vec![];
         let start = self.list.items.len();
@@ -90,21 +129,38 @@ impl<'a> Painter<'a> {
         while !rest.is_empty() {
             let i = (0..rest.len()).min_by_key(|&i| (rest[i].z, rest[i].node)).unwrap();
             let d = rest.swap_remove(i);
-            let own = d.b.st.z.is_some() || d.b.st.opacity < 1.0 || d.b.st.tr.is_some() || d.b.st.pos == Position::Fixed;
+            let own = d.b.st.z.is_some() || d.b.st.opacity < 1.0 || d.b.st.tr.is_some() || matches!(d.b.st.pos, Position::Fixed | Position::Sticky);
             if own { self.stack(d.b, d.x, d.y, d.pc); } else { self.decor(d.b, d.x, d.y, d.pc); self.content(d.b, d.x, d.y, d.pc, &mut rest); }
         }
     }
-    fn content<'b>(&mut self, b: &'b LBox, x: f32, y: f32, mut pc: Pc, defs: &mut Vec<Def<'b>>) {
-        let st = &b.st;
-        if st.clips() && b.node != self.skip_bg && b.disp != Display::Row && self.dom.tag(if b.node == NONE { 0 } else { b.node }) != "html" {
+    /// Полоса прокрутки поверх содержимого блока
+    fn bar(&mut self, st: &Style, r: R, at: (f32, f32), max: (f32, f32), pc: Pc) {
+        if st.nobar { return; } let c = if (st.color >> 24) + (st.color >> 16 & 255) + (st.color >> 8 & 255) > 380 { 0xffffff50 } else { 0x00000050 };
+        let mut add = |q: R| self.bars.push(DItem { y0: q.y, y1: q.y + q.h, clip: pc.clip, layer: pc.layer, alpha: pc.alpha, it: Item::Rect { r: q, c, rad: [3.0; 4] } });
+        if max.1 > 1.0 && st.ofy == Overflow::Scroll && r.h > 30.0 { let l = (r.h * r.h / (r.h + max.1)).max(24.0); add(R::new(r.x + r.w - 8.0, r.y + 2.0 + (r.h - l - 4.0) * at.1 / max.1, 6.0, l)); }
+        if max.0 > 1.0 && st.ofx == Overflow::Scroll && r.w > 30.0 && r.h > 60.0 { let l = (r.w * r.w / (r.w + max.0)).max(24.0); add(R::new(r.x + 2.0 + (r.w - l - 4.0) * at.0 / max.0, r.y + r.h - 8.0, l, 6.0)); }
+    }
+    fn content<'b>(&mut self, b: &'b LBox, mut x: f32, mut y: f32, mut pc: Pc, defs: &mut Vec<Def<'b>>) {
+        let st = &b.st; let (bx, by) = (x, y);
+        if st.clips() && b.node != self.body && b.node != self.skip_bg && b.disp != Display::Row && self.dom.tag(if b.node == NONE { 0 } else { b.node }) != "html" {
             let r = R::new(x + b.b[3], y + b.b[0], b.w - b.b[1] - b.b[3], b.h - b.b[0] - b.b[2]);
             // overflow только по одной оси
             let r = R { x: if st.ofx == Overflow::Visible { -1e6 } else { r.x }, w: if st.ofx == Overflow::Visible { 4e6 } else { r.w }, y: if st.ofy == Overflow::Visible { -1e6 } else { r.y }, h: if st.ofy == Overflow::Visible { 1e8 } else { r.h } };
             let c = self.list.clips[pc.clip as usize].0.intersect(&r);
             self.list.clips.push((c, self.radii(st, b.w, b.h)[0]));
-            pc.clip = self.list.clips.len() as u32 - 1;
+            let out = pc.clip; pc.clip = self.list.clips.len() as u32 - 1; pc.inner = true;
+            if b.node != NONE && !b.anon && b.kind_is_box() {
+                let max = extent(b); let max = ((max.0 - (b.w - b.b[1])).max(0.0), (max.1 - (b.h - b.b[2])).max(0.0));
+                let max = (if st.ofx == Overflow::Visible { 0.0 } else { max.0 }, if st.ofy == Overflow::Visible { 0.0 } else { max.1 });
+                if max.0 > 0.5 || max.1 > 0.5 {
+                    let at = self.scrolls.get(&b.node).map(|p| (p.0.clamp(0.0, max.0), p.1.clamp(0.0, max.1))).unwrap_or((0.0, 0.0));
+                    let r = R::new(bx + b.b[3], by + b.b[0], b.w - b.b[1] - b.b[3], b.h - b.b[0] - b.b[2]); let wheel = |o: Overflow, m: f32| if o == Overflow::Scroll { m } else { 0.0 };
+                    let free = (wheel(st.ofx, max.0), wheel(st.ofy, max.1)); if free.0 > 0.5 || free.1 > 0.5 { self.list.areas.push(Area { r, clip: out, layer: pc.layer, node: b.node, at, max: free }); self.bar(st, r, at, free, pc); }
+                    x -= at.0; y -= at.1; pc.off = (pc.off.0 + at.0, pc.off.1 + at.1);
+                }
+            }
         }
-        if st.positioned() || st.tr.is_some() { pc.aclip = pc.clip; }
+        if st.positioned() || st.tr.is_some() { pc.aclip = pc.clip; pc.aoff = pc.off; }
         if b.kind_is_box() {
             if let Some(m) = &b.marker { if st.visible { self.marker(b, m, x, y, pc); } }
             for f in &b.frags { self.frag(f, x, y, pc); }
@@ -112,17 +168,27 @@ impl<'a> Painter<'a> {
         for fl in [false, true] {
             for c in &b.ch {
                 if (c.st.float != Side::None) != fl { continue; }
-                let (cx, cy) = (x + c.x, y + c.y);
+                let (mut cx, mut cy) = (x + c.x, y + c.y);
                 let mut p = pc;
                 p.alpha *= c.st.opacity;
                 if c.st.positioned() || c.st.opacity < 1.0 || c.st.tr.is_some() {
-                    if c.st.pos == Position::Absolute { p.clip = pc.aclip; }
-                    if c.st.pos == Position::Fixed { p.clip = 0; p.aclip = 0; p.fixed = true; }
+                    if c.st.pos == Position::Absolute { p.clip = pc.aclip; cx += pc.off.0 - pc.aoff.0; cy += pc.off.1 - pc.aoff.1; p.off = pc.aoff; }
+                    if c.st.pos == Position::Fixed { p.clip = 0; p.aclip = 0; p.layer = 1; cx += pc.off.0; cy += pc.off.1; p.off = (0.0, 0.0); p.aoff = p.off; }
+                    if c.st.pos == Position::Sticky { self.sticky(b, c, (x, y), &mut cx, &mut cy, &mut p); }
                     let z = if c.st.pos == Position::Static { 0 } else { c.st.z.unwrap_or(0) };
                     defs.push(Def { z, node: c.node, b: c, x: cx, y: cy, pc: p });
                 } else { self.decor(c, cx, cy, p); self.content(c, cx, cy, p, defs); }
             }
         }
+    }
+    /// «Липкий» блок: внутри своей прокрутки место известно сразу, у прокрутки страницы его каждый кадр находит окно
+    fn sticky(&mut self, b: &LBox, c: &LBox, o: (f32, f32), cx: &mut f32, cy: &mut f32, p: &mut Pc) {
+        let (top, bottom) = (c.st.inset[0].px(Some(self.env.vh)), c.st.inset[2].px(Some(self.env.vh))); if top.is_none() && bottom.is_none() && c.st.inset[3].is_auto() { return; }
+        let down = (o.1 + b.h - b.b[2] - b.p[2] - c.h - c.m[2].max(0.0) - *cy).max(0.0); let up = (*cy - o.1 - b.b[0] - b.p[0]).max(0.0);
+        if !p.inner { if p.layer == 0 && self.list.sticks.len() < 60_000 { self.list.sticks.push(Stick { y: *cy, h: c.h, top, bottom, down, up }); p.layer = self.list.sticks.len() as u16 + 1; } return; }
+        let port = self.list.clips[p.clip as usize].0; if port.h > 1e6 { return; }
+        let mut d = 0f32; if let Some(t) = bottom { d = d.min(port.y + port.h - t - c.h - *cy); } if let Some(t) = top { d = d.max(port.y + t - *cy); } *cy += d.clamp(-up, down);
+        if let (Some(l), true) = (c.st.inset[3].px(Some(port.w)), port.w < 1e5) { let right = (o.0 + b.w - b.b[1] - b.p[1] - c.w - *cx).max(0.0); *cx += (port.x + l - *cx).clamp(0.0, right); }
     }
     fn radii(&self, s: &Style, w: f32, h: f32) -> [f32; 4] {
         let m = w.min(h);
@@ -136,7 +202,7 @@ impl<'a> Painter<'a> {
         if !st.visible || b.w <= 0.0 { return; }
         let r = R::new(x, y, b.w, b.h);
         let rad = self.radii(&st, b.w, b.h);
-        if self.nodes && b.node != NONE && !st.noev { self.list.boxes.push((r, pc.clip, pc.fixed, b.node)); }
+        if self.nodes && b.node != NONE && !st.noev { self.list.boxes.push((r, pc.clip, pc.layer, b.node)); }
         if b.node != self.skip_bg { self.bg(&st, r, rad, pc); }
         self.border(&st, r, [b.b[0], b.b[1], b.b[2], b.b[3]], rad, pc);
         // Кликабельность блока целиком (ссылка-карточка)
@@ -146,12 +212,12 @@ impl<'a> Painter<'a> {
             if matches!(t, "button" | "summary" | "label" | "input" | "select" | "textarea") { let edit = matches!(&b.kind, Kind::Ctl(Ctl::Text { .. })); self.hit(r, pc, HitKind::Node(b.node), edit); }
         }
     }
-    fn near(&mut self, n: Id, st: &Style, r: R, pc: Pc) { if self.nodes && n != NONE && !st.noev { let n = if self.dom.is_element(n) { n } else { self.dom.parent(n).unwrap_or(0) }; self.list.boxes.push((r, pc.clip, pc.fixed, n)); } }
-    fn hit(&mut self, r: R, pc: Pc, kind: HitKind, edit: bool) { self.list.hits.push(Hit { r, clip: pc.clip, fixed: pc.fixed, kind, edit }); }
+    fn near(&mut self, n: Id, st: &Style, r: R, pc: Pc) { if self.nodes && n != NONE && !st.noev { let n = if self.dom.is_element(n) { n } else { self.dom.parent(n).unwrap_or(0) }; self.list.boxes.push((r, pc.clip, pc.layer, n)); } }
+    fn hit(&mut self, r: R, pc: Pc, kind: HitKind, edit: bool) { self.list.hits.push(Hit { r, clip: pc.clip, layer: pc.layer, kind, edit }); }
     fn link(&mut self, n: Id) -> Option<Arc<str>> {
         if n == NONE { return None; }
         if let Some(l) = self.links.get(&n) { return l.clone(); }
-        let l = if matches!(self.dom.tag(n), "a" | "area") && self.dom.attr(n, "href").is_some() { (self.resolve)(self.dom.attr(n, "href").unwrap()).map(|s| s.into()) } else { self.dom.parent(n).and_then(|p| self.link(p)) };
+        let l = if matches!(self.dom.tag(n), "a" | "area") && self.dom.attr(n, "href").is_some() { (self.resolve)(self.dom.attr(n, "href").unwrap()).map(|s| s.into()) } else { self.dom.up(n).and_then(|p| self.link(p)) };
         self.links.insert(n, l.clone());
         l
     }
@@ -255,18 +321,29 @@ impl<'a> Painter<'a> {
             self.push(r.y, r.y + r.h, q, Item::Path { d: p.d.clone(), m: svg::mul(m, p.m), fill, stroke, sw: p.sw, evenodd: p.evenodd });
         }
     }
+    /// Готовый рисунок встроенной страницы; её кликабельные места и прокрутка видны окну
+    fn embed(&mut self, n: Id, st: &Style, r: R, pc: Pc, live: bool) {
+        let Some((l, sy, max)) = self.frames.get(&n).cloned() else { return }; if r.w < 1.0 || r.h < 1.0 || pc.alpha < 0.02 { return; } self.push(r.y, r.y + r.h, pc, Item::Frame { r, list: l.clone(), sy }); if !live { return; }
+        let c = self.list.clips[pc.clip as usize].0.intersect(&r); self.list.clips.push((c, 0.0)); let mut q = pc; q.clip = self.list.clips.len() as u32 - 1; let at = |a: &R, layer: u16| { let y = r.y + a.y - l.off(layer, sy); R::new(r.x + a.x, y, a.w, a.h) };
+        for h in &l.hits { let a = at(&h.r, h.layer); if a.y > r.y + r.h || a.y + a.h < r.y { continue; } self.hit(a, q, HitKind::Frame(matches!(h.kind, HitKind::Link(_) | HitKind::Node(_) | HitKind::Frame(true))), h.edit || h.kind == HitKind::Text); }
+        if max > 0.5 { self.list.areas.push(Area { r, clip: q.clip, layer: pc.layer, node: n, at: (0.0, sy), max: (0.0, max) }); let mut s = st.clone(); s.ofy = Overflow::Scroll; self.bar(&s, r, (0.0, sy), (0.0, max), q); }
+        for a in &l.areas { self.list.areas.push(Area { r: at(&a.r, a.layer).intersect(&r), clip: q.clip, layer: pc.layer, node: n, at: a.at, max: a.max }); }
+    }
     fn replaced(&mut self, b: &LBox, x: f32, y: f32, pc: Pc) {
         let st = b.st.clone();
         let r = R::new(x + b.b[3] + b.p[3], y + b.b[0] + b.p[0], b.w - b.b[1] - b.b[3] - b.p[1] - b.p[3], b.h - b.b[0] - b.b[2] - b.p[0] - b.p[2]);
         match &b.kind {
             Kind::Image { url, iw, ih, alt } => {
-                if let Some(img) = self.data.get(&**url) {
+                if let Some(img) = if self.dom.tag(b.node) == "canvas" { self.canvas.get(&b.node) } else { self.data.get(&**url) } {
                     let (iw, ih) = (iw.max(1.0), ih.max(1.0));
                     let k = match st.fit { Fit::Fill => None, Fit::Contain => Some((r.w / iw).min(r.h / ih)), Fit::Cover => Some((r.w / iw).max(r.h / ih)), Fit::None => Some(1.0), Fit::ScaleDown => Some((r.w / iw).min(r.h / ih).min(1.0)) };
                     let dest = match k { None => r, Some(k) => R::new(r.x + (r.w - iw * k) / 2.0, r.y + (r.h - ih * k) / 2.0, iw * k, ih * k) };
                     let rad = self.radii(&st, b.w, b.h);
                     self.push(r.y, r.y + r.h, pc, Item::Image { r, dest, img: img.clone(), rad, tile: (false, false) });
                 } else if let Some(a) = alt { let c = st.color; self.text(&st, a, r.x, r.y, c, pc); }
+            }
+            Kind::Frame => {
+                self.list.frames.push((b.node, r, pc.clip, pc.layer)); if st.noev { self.embed(b.node, &st, r, pc, false); return; } self.hit(r, pc, HitKind::Frame(false), false); self.embed(b.node, &st, r, pc, true);
             }
             Kind::Svg(s) => { let s = s.clone(); self.svg(&s, r, None, pc) }
             Kind::Ctl(c) => {

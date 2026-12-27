@@ -104,7 +104,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_MBUTTONUP => { let p = pos(l); with(|a| a.middle(p.0, p.1)); return LRESULT(0); }
         WM_RBUTTONUP => { let p = pos(l); with(|a| a.context(p.0, p.1)); return LRESULT(0); }
         WM_XBUTTONUP => { let b = (w.0 >> 16) as u16; with(|a| a.hist_step(if b == 1 { -1 } else { 1 })); return LRESULT(1); }
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => { let d = (w.0 >> 16) as i16 as f32 / 120.0; if m == WM_MOUSEWHEEL { with(|a| a.wheel(d, down(VK_CONTROL))); } return LRESULT(0); }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => { let d = (w.0 >> 16) as i16 as f32 / 120.0; if m == WM_MOUSEHWHEEL { with(|a| a.roll(d * 120.0, 0.0)); } else if down(VK_SHIFT) { with(|a| a.roll(-d * 120.0, 0.0)); } else { with(|a| a.wheel(d, down(VK_CONTROL))); } return LRESULT(0); }
         WM_SETCURSOR if (l.0 & 0xffff) as u32 == HTCLIENT => { let c = with(|a| a.cursor()).unwrap_or(IDC_ARROW); SetCursor(LoadCursorW(None, c).unwrap_or_default()); return LRESULT(1); }
         WM_KEYDOWN | WM_SYSKEYDOWN => { let k = VIRTUAL_KEY(w.0 as u16); if with(|a| { a.rep = l.0 >> 30 & 1 == 1; a.key(k, mods()) }).unwrap_or(false) { return LRESULT(0); } }
         WM_KEYUP => { with(|a| a.key_up(VIRTUAL_KEY(w.0 as u16), mods())); return LRESULT(0); }

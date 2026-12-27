@@ -69,7 +69,7 @@ pub struct Vm {
     pub global: Gc, pub lex: HashMap<Atom, (Value, bool)>, pub pr: Protos, pub syms: Vec<(Option<JStr>, bool)>, pub symreg: HashMap<JStr, u32>, pub jobs: VecDeque<Job>, pub keep: Vec<Value>, tpls: HashMap<usize, (Rc<Tplt>, Value)>,
     pub deadline: Option<Instant>, /// 1 — поторопить, 2 — остановить
     pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>, begun: Option<Instant>, fuel: u32, pub killed: bool, /// причина остановки скриптов
-    pub last: Option<(JStr, [usize; 20])>, pub why: &'static str, pub nt: Value, pub me: Gc, pub frames: Vec<(Rc<Proto>, u32)>, pub unhandled: Vec<Gc>, pub host: super::bind::Host, pub mods: super::Mods, pub a: Names,
+    pub last: Option<(JStr, [usize; 20])>, pub why: &'static str, pub nt: Value, pub me: Gc, pub frames: Vec<(Rc<Proto>, u32)>, pub unhandled: Vec<Gc>, pub host: super::bind::Host, pub mods: super::Mods, pub wasm: super::wasm::Store, pub a: Names,
 }
 macro_rules! names { ($($n:ident $s:literal),*) => { pub struct Names { $(pub $n: Atom),* } impl Names { fn new() -> Names { Names { $($n: atom($s)),* } } } } }
 names!(length "length", prototype "prototype", constructor "constructor", name "name", message "message", value "value", done "done", next "next", ret "return", throw "throw", then "then", get "get", set "set", to_string "toString", value_of "valueOf", index "index", input "input", groups "groups", last_index "lastIndex", raw "raw", callee "callee", stack "stack", cause "cause", empty "", pvalues "%values");
@@ -105,7 +105,7 @@ pub fn to_i32(n: f64) -> i32 { if n.abs() < 2147483648.0 { return n as i32; } if
 
 impl Vm {
     pub fn new(host: super::bind::Host) -> Vm {
-        let mut v = Vm { objs: vec![], free: vec![], live: 0, next_gc: 150_000, str_gc: 64 << 20, stack: Vec::with_capacity(1024), temps: vec![], nat: 1, depth: 0, global: Gc(0), lex: HashMap::new(), pr: Protos::default(), syms: SYMS.iter().map(|s| (Some(JStr::new(&format!("Symbol.{s}"))), false)).collect(), symreg: HashMap::new(), jobs: VecDeque::new(), keep: vec![], tpls: HashMap::new(), deadline: None, stop: None, last: None, begun: None, fuel: 0, killed: false, why: "Скрипты страницы остановлены: они работали слишком долго", nt: Undef, me: Gc(0), frames: vec![], unhandled: vec![], host, mods: Default::default(), a: Names::new() };
+        let mut v = Vm { objs: vec![], free: vec![], live: 0, next_gc: 150_000, str_gc: 64 << 20, stack: Vec::with_capacity(1024), temps: vec![], nat: 1, depth: 0, global: Gc(0), lex: HashMap::new(), pr: Protos::default(), syms: SYMS.iter().map(|s| (Some(JStr::new(&format!("Symbol.{s}"))), false)).collect(), symreg: HashMap::new(), jobs: VecDeque::new(), keep: vec![], tpls: HashMap::new(), deadline: None, stop: None, last: None, begun: None, fuel: 0, killed: false, wasm: Default::default(), why: "Скрипты страницы остановлены: они работали слишком долго", nt: Undef, me: Gc(0), frames: vec![], unhandled: vec![], host, mods: Default::default(), a: Names::new() };
         super::lib::install(&mut v); super::bind::install(&mut v); v.nat = 0; v.temps.clear(); v
     }
     // ---------- Куча ----------
@@ -125,7 +125,7 @@ impl Vm {
         let mut w: Vec<Gc> = vec![self.global, self.me]; let mut strs = 0usize;
         fn v(w: &mut Vec<Gc>, x: &Value) { if let Obj(g) = x { w.push(*g); } }
         let pr = &self.pr; w.extend([pr.obj, pr.fun, pr.arr, pr.str, pr.num, pr.boo, pr.sym, pr.big, pr.err, pr.gen, pr.agen, pr.iter, pr.prom, pr.re, pr.date, pr.map, pr.set, pr.weak, pr.buf, pr.it, pr.view].iter().flatten()); w.extend(pr.kinds.iter().flatten()); w.extend(pr.errs.values()); w.extend(&pr.typed);
-        w.extend(&self.temps); w.extend(&self.unhandled); for x in self.stack.iter().chain(&self.keep).chain(self.lex.values().map(|x| &x.0)).chain(self.tpls.values().map(|x| &x.1)) { v(&mut w, x); } v(&mut w, &self.nt); self.mods.trace(&mut |x| v(&mut w, x)); self.host.trace(&mut |x| v(&mut w, x));
+        w.extend(&self.temps); w.extend(&self.unhandled); for x in self.stack.iter().chain(&self.keep).chain(self.lex.values().map(|x| &x.0)).chain(self.tpls.values().map(|x| &x.1)) { v(&mut w, x); } v(&mut w, &self.nt); self.mods.trace(&mut |x| v(&mut w, x)); self.wasm.trace(&mut |x| v(&mut w, x)); self.host.trace(&mut |x| v(&mut w, x));
         fn react(w: &mut Vec<Gc>, r: &React) { match r { React::Js { ok, bad, res, rej } => for x in [ok, bad, res, rej] { v(w, x); }, React::Gen(g) => w.push(*g) } }
         for j in &self.jobs { match j { Job::React(r, _, x) => { react(&mut w, r); v(&mut w, x); } Job::Then(p, a, b) => { w.push(*p); v(&mut w, a); v(&mut w, b); } Job::Call(f, a) => { v(&mut w, f); for x in a { v(&mut w, x); } } } }
         for n in self.host.pins() { self.host.reach(n, &mut w); }
@@ -153,6 +153,8 @@ impl Vm {
         // Предел памяти страницы: 1 ГБ
         if live * 100 + strs + held > 1 << 30 { self.killed = true; }
     }
+    /// Не пора ли остановиться: зовёт WebAssembly из своих циклов
+    pub fn pause(&mut self) -> R<()> { self.fuel |= 1023; let n = self.next_gc; self.next_gc = usize::MAX; let r = self.safepoint(); self.next_gc = n; r }
     /// Вызывается в точках, где все живые значения лежат на стеке
     fn safepoint(&mut self) -> R<()> {
         self.fuel += 1;
@@ -623,7 +625,7 @@ impl Vm {
 }
 pub fn skey(s: &JStr) -> Key { match s.index() { Some(i) => Key::I(i), None => Key::A(atom_j(s)) } }
 /// Память, занятая процессом
-fn memory() -> usize { use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess}; let mut c = PROCESS_MEMORY_COUNTERS::default(); unsafe { let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c, std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32); } c.PagefileUsage }
+pub fn memory() -> usize { use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess}; let mut c = PROCESS_MEMORY_COUNTERS::default(); unsafe { let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c, std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32); } c.PagefileUsage }
 fn num_bin(b: Bin, x: f64, y: f64) -> Option<Value> {
     Some(match b {
         Bin::Add => Num(x + y), Bin::Sub => Num(x - y), Bin::Mul => Num(x * y), Bin::Div => Num(x / y), Bin::Mod => Num(if x >= 0.0 && y > 0.0 && x < 9e15 && y < 9e15 && x == x.trunc() && y == y.trunc() { (x as u64 % y as u64) as f64 } else { x % y }), Bin::Exp => Num(js_pow(x, y)),

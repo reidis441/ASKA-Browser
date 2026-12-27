@@ -1,4 +1,5 @@
 //! Вид документа: стили, вёрстка и геометрия. Кэшируется и служит как отрисовке, так и скриптам.
+use crate::anim::{Book, Motions};
 use crate::css::{Env, Sheet, Tok};
 use crate::dom::*;
 use crate::img::Img;
@@ -10,12 +11,14 @@ use crate::url::Url;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Файл стилей: None — ещё грузится, Some(None) — не загрузился
 type File = Option<Option<Rc<Sheet>>>;
 /// Таблицы стилей документа: файлы, <style>, добавленное скриптами
 #[derive(Default)]
-pub struct Css { pub files: HashMap<String, File>, pub again: bool, pub need: Vec<Url>, pub fire: Vec<(Id, bool)>, pub count: usize, own: HashMap<Id, (String, Rc<Sheet>)>, seen: u64, fired: HashSet<(Id, String)>, adopted: Vec<(String, Rc<Sheet>)> }
+pub struct Css { pub files: HashMap<String, File>, pub again: bool, pub need: Vec<Url>, pub fire: Vec<(Id, bool)>, pub count: usize, own: HashMap<Id, (String, Rc<Sheet>)>, seen: u64, fired: HashSet<(Id, String)>, adopted: Vec<(String, Rc<Sheet>)>, /// таблицы теневых деревьев по тексту: у сотен одинаковых компонентов она одна
+    texts: HashMap<Rc<str>, Rc<Sheet>> }
 impl Css {
     pub fn pending(&self) -> usize { self.files.values().filter(|f| f.is_none()).count() }
     fn put(&mut self, s: &Rc<Sheet>, l: &mut Vec<Rc<Sheet>>, deep: u32) { if deep < 6 { for u in &s.imports { match self.files.get(u) { Some(Some(Some(x))) => { let x = x.clone(); self.put(&x, l, deep + 1); } Some(_) => {} None => self.need.extend(Url::parse(u)) } } } l.push(s.clone()); }
@@ -23,27 +26,39 @@ impl Css {
 pub struct View {
     pub fonts: Fonts, pub env: Env, pub show: bool, pub base: Url, pub images: HashMap<String, Option<ImgInfo>>, pub data: HashMap<String, Arc<Img>>,
     /// Адреса картинок, которые понадобились вёрстке
-    pub want: Vec<String>, pub css: Css, sheets: Vec<Rc<Sheet>>, ver: u64, styler: Option<Styler>, styles: Option<((u64, u64), Styles)>, boxes: Option<((u64, u64), Option<LBox>, f32)>, rects: HashMap<Id, R>, sizes: HashMap<Id, [f32; 4]>, fixed: std::collections::HashSet<Id>,
+    pub want: Vec<String>, pub css: Css, sheets: Vec<Rc<Sheet>>, ver: u64, styler: Option<Vec<Styler>>, styles: Option<((u64, u64), Styles)>, boxes: Option<((u64, u64), Option<LBox>, f32)>, rects: HashMap<Id, R>, sizes: HashMap<Id, [f32; 4]>, fixed: std::collections::HashSet<Id>,
     /// Прямоугольники узлов в порядке отрисовки — для поиска элемента под курсором
-    pub hits: Vec<(R, R, bool, Id)>,
+    pub hits: Vec<(R, R, u16, Id)>, sticks: Vec<Stick>,
+    /// Прокрутка вложенных блоков
+    pub motions: Motions, anew: bool, /// таблицы теневых деревьев и какой набор у какого корня
+    sets: Vec<Vec<Rc<Sheet>>>, of: HashMap<Id, usize>, pub scrolls: HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, crate::canvas::Canvas>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>,
 }
 impl View {
-    pub fn new(fonts: Fonts, env: Env) -> View { View { fonts, env, show: true, base: Url::default(), images: HashMap::new(), data: HashMap::new(), want: vec![], css: Css::default(), sheets: vec![], ver: 1, styler: None, styles: None, boxes: None, rects: HashMap::new(), sizes: HashMap::new(), fixed: Default::default(), hits: vec![] } }
-    pub fn reset(&mut self, base: Url) { self.base = base; self.images.clear(); self.data.clear(); self.want.clear(); self.sheets.clear(); self.css = Css { again: true, ..Default::default() }; self.styler = None; self.touch(); }
+    pub fn new(fonts: Fonts, env: Env) -> View { View { fonts, env, show: true, base: Url::default(), images: HashMap::new(), data: HashMap::new(), want: vec![], css: Css::default(), sheets: vec![], ver: 1, styler: None, styles: None, boxes: None, rects: HashMap::new(), sizes: HashMap::new(), fixed: Default::default(), hits: vec![], sticks: vec![], motions: Motions::default(), anew: true, sets: vec![], of: HashMap::new(), scrolls: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new() } }
+    pub fn reset(&mut self, base: Url) { self.base = base; self.images.clear(); self.data.clear(); self.scrolls.clear(); self.canvas.clear(); self.frames.clear(); self.want.clear(); self.sheets.clear(); self.motions.clear(); self.sets.clear(); self.of.clear(); self.fonts.web = Default::default(); self.fonts.renew(); self.css = Css { again: true, ..Default::default() }; self.styler = None; self.touch(); }
     /// Изменились картинки или размеры — вёрстка устарела
     pub fn touch(&mut self) { self.ver += 1; self.styles = None; self.boxes = None; self.hits.clear(); }
     pub fn set_env(&mut self, e: Env, show: bool) { if e != self.env || show != self.show { self.env = e; self.show = show; self.styler = None; self.touch(); } }
-    pub fn set_sheets(&mut self, s: Vec<Rc<Sheet>>) { self.sheets = s; self.styler = None; self.touch(); }
+    pub fn set_sheets(&mut self, s: Vec<Rc<Sheet>>) { self.sheets = s; self.styler = None; self.touch(); let f: Vec<_> = self.sheets.iter().chain(self.sets.iter().flatten()).flat_map(|s| s.faces.iter().cloned()).collect(); self.fonts.web.set(f); self.fonts.renew(); }
+    /// Файлы веб-шрифтов, нужные буквам страницы
+    pub fn faces(&mut self, d: &Dom) -> Vec<String> {
+        if !self.show || !self.fonts.web.idle() { return vec![]; }
+        let mut set: Option<Vec<u64>> = None; let st = self.styles.as_ref();
+        let mut has = |r: &[(u32, u32)]| { let m = set.get_or_insert_with(|| { let mut m = vec![0u64; 0x110000 / 64]; let mut add = |s: &str| for c in s.chars() { let c = c as usize; m[c >> 6] |= 1 << (c & 63); }; for n in &d.nodes { if let Data::Text(t) = &n.data { add(t); } } if let Some((_, s)) = st { for p in s.before.values().chain(s.after.values()) { for t in p.content.iter().flat_map(|c| c.iter()) { if let Tok::Str(x) = t { add(x); } } } } m }); r.iter().any(|&(a, b)| (a as usize >> 6..=b as usize >> 6).any(|w| { let lo = if w == a as usize >> 6 { !0u64 << (a & 63) } else { !0 }; let hi = if w == b as usize >> 6 { !0u64 >> (63 - (b & 63)) } else { !0 }; m[w] & lo & hi != 0 })) };
+        self.fonts.web.want(&mut has)
+    }
+    pub fn font(&mut self, u: &str, data: Option<Vec<u8>>) -> bool { let ok = data.is_some(); if self.fonts.web.got(u, data) { if ok { self.fonts.renew(); self.touch(); } return true; } false }
     /// Собирает таблицы стилей в порядке документа. true — набор изменился
-    pub fn gather(&mut self, d: &Dom, extra: &HashMap<Id, Vec<String>>, adopted: &[String], page: bool) -> bool {
+    pub fn gather(&mut self, d: &Dom, extra: &HashMap<Id, Vec<String>>, adopted: &[String], roots: &HashMap<Id, Vec<Rc<str>>>, page: bool) -> bool {
         if d.css == self.css.seen && !self.css.again { return false; }
         let mut c = std::mem::take(&mut self.css); c.seen = d.css; c.again = false; let (env, base) = (self.env, self.base.clone());
         let fits = |m: &str| { let m = m.trim().to_ascii_lowercase(); m.is_empty() || crate::css::media_matches(&m, &env) };
         let (mut list, mut own) = (vec![], HashMap::new()); let none = vec![];
-        for n in d.descendants(0) {
+        let mut under: Vec<Id> = d.hosts.keys().copied().filter(|&r| d.live(r)).collect(); under.sort(); under.insert(0, 0); let (mut lists, mut texts) = (vec![], std::mem::take(&mut c.texts));
+        for root in under { for n in d.descendants(root) {
             match d.tag(n) {
                 "style" => { if !fits(d.attr(n, "media").unwrap_or("")) { continue; } let mut t = d.text_of(n); for x in extra.get(&n).unwrap_or(&none) { t.push('\n'); t.push_str(x); }
-                    let s = match c.own.remove(&n) { Some((o, s)) if o == t => s, _ => { let mut s = Sheet::parse(&absolutize(&t, &base)); s.imports = s.imports.iter().filter_map(|i| base.join(i)).map(|u| u.to_string()).collect(); Rc::new(s) } }; c.put(&s, &mut list, 0); own.insert(n, (t, s)); }
+                    let s = match c.own.remove(&n) { Some((o, s)) if o == t => s, _ if root != 0 && texts.contains_key(t.as_str()) => texts[t.as_str()].clone(), _ => { let mut s = Sheet::parse(&absolutize(&t, &base)); s.imports = s.imports.iter().filter_map(|i| base.join(i)).map(|u| u.to_string()).collect(); let s = Rc::new(s); if root != 0 { texts.insert(t.as_str().into(), s.clone()); } s } }; c.put(&s, &mut list, 0); own.insert(n, (t, s)); }
                 "link" => {
                     let rel = d.attr(n, "rel").unwrap_or("").to_ascii_lowercase(); let late = d.attr(n, "onload").is_some();
                     let sheet = rel.split_whitespace().any(|r| r == "stylesheet") && !rel.contains("alternate");
@@ -56,17 +71,37 @@ impl View {
                 _ => {}
             }
         }
+            for t in roots.get(&root).unwrap_or(&vec![]) { let s = texts.entry(t.clone()).or_insert_with(|| Rc::new(Sheet::parse(&absolutize(t, &base)))); list.push(s.clone()); } lists.push((root, std::mem::take(&mut list)));
+        }
+        let mut list = lists.remove(0).1; let same = |a: &[Rc<Sheet>], b: &[Rc<Sheet>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Rc::ptr_eq(a, b));
+        let (mut sets, mut of): (Vec<Vec<Rc<Sheet>>>, HashMap<Id, usize>) = (vec![], HashMap::new()); let mut known: HashMap<Vec<*const Sheet>, usize> = HashMap::new(); for (r, l) in lists { let k = l.iter().map(Rc::as_ptr).collect(); let i = *known.entry(k).or_insert_with(|| { if sets.len() < 4000 { sets.push(l); } sets.len() }); of.insert(r, i); } texts.retain(|_, s| Rc::strong_count(s) > 1); c.texts = texts;
         let old = std::mem::take(&mut c.adopted); for t in adopted { let s = old.iter().find(|x| x.0 == *t).map(|x| x.1.clone()).unwrap_or_else(|| Rc::new(Sheet::parse(&absolutize(t, &base)))); list.push(s.clone()); c.adopted.push((t.clone(), s)); }
-        c.own = own; self.css = c; if list.len() == self.sheets.len() && list.iter().zip(&self.sheets).all(|(a, b)| Rc::ptr_eq(a, b)) { return false; } self.set_sheets(list); true
+        c.own = own; self.css = c; if same(&list, &self.sheets) && sets.len() == self.sets.len() && sets.iter().zip(&self.sets).all(|(a, b)| same(a, b)) { let new = of != self.of; self.of = of; if new { self.touch(); } return new; } self.sets = sets; self.of = of; self.set_sheets(list); true
     }
+    fn styler(&mut self) -> &[Styler] { if self.styler.is_none() { self.anew = true; let v = std::iter::once(&self.sheets).chain(&self.sets).map(|l| { let mut st = Styler::new(self.env); for s in l { st.add(s, 1); } st }).collect(); self.styler = Some(v); } self.styler.as_ref().unwrap() }
+    /// Курсор (0), нажатие (1) или фокус (2) перешли на другой узел
+    pub fn turn(&mut self, d: &mut Dom, k: usize, n: Option<Id>) -> bool { let l = d.line(n); if d.chain[k] == l { return false; } turn(self.styler(), d, k, l) }
+    pub fn hovers(&mut self) -> bool { self.styler().iter().any(|s| s.hovers()) }
     pub fn styles(&mut self, d: &Dom) -> &Styles {
         let v = (d.ver, self.ver);
         if self.styles.as_ref().map(|s| s.0) != Some(v) {
-            if self.styler.is_none() { let mut st = Styler::new(self.env); for s in &self.sheets { st.add(s, 1); } self.styler = Some(st); }
-            let f = &self.fonts; let s = self.styler.as_ref().unwrap().compute(d, &|l| f.resolve(l)); self.styles = Some((v, s));
+            self.styler();
+            let f = &self.fonts; let mut s = compute(self.styler.as_ref().unwrap(), &self.of, d, &|l| f.resolve(l));
+            // Правила только что сменились (догрузились стили) — это не повод для переходов
+            let anew = std::mem::take(&mut self.anew); let old = self.styles.take().filter(|_| !anew); let now = Instant::now(); self.moves(|m, b| { m.begin(d, old.as_ref().map(|o| &o.1), &s, b, now); m.step(d, &mut s, b, now); }); self.styles = Some((v, s));
         }
         &self.styles.as_ref().unwrap().1
     }
+    fn moves<T>(&mut self, go: impl FnOnce(&mut Motions, &Book) -> T) -> T { let (st, f, env) = (self.styler.as_ref().unwrap(), &self.fonts, self.env); go(&mut self.motions, &Book { find: &|n| st.iter().find_map(|s| s.frames.get(n).cloned()), build: &|b, l| frame(b, l, 16.0, env, &|l| f.resolve(l)) }) }
+    /// Следующий кадр переходов и анимаций
+    pub fn tick(&mut self, d: &Dom) {
+        if self.motions.idle() { return; } self.styles(d); let Some((v, mut s)) = self.styles.take() else { return }; let (swap, lay) = self.moves(|m, b| m.step(d, &mut s, b, Instant::now())); self.styles = Some((v, s)); if swap.is_empty() { return; }
+        // Цвет, прозрачность и сдвиг меняются прямо в готовой раскладке
+        fn walk(b: &mut LBox, m: &HashMap<*const Style, Rc<Style>>) -> bool { let mut moved = false; if let Some(s) = m.get(&Rc::as_ptr(&b.st)) { let at = |s: &Style| s.tr.as_ref().map(|t| (t.0.or0(b.w), t.1.or0(b.h))).unwrap_or((0.0, 0.0)); let (p, q) = (at(&b.st), at(s)); moved = p != q || b.st.tr.is_some() != s.tr.is_some(); b.x += q.0 - p.0; b.y += q.1 - p.1; b.st = s.clone(); } for f in &mut b.frags { let (Frag::Text { st, .. } | Frag::Bg { st, .. }) = f; if let Some(s) = m.get(&Rc::as_ptr(st)) { *st = s.clone(); } } for c in &mut b.ch { moved |= walk(c, m); } moved }
+        let moved = if lay { self.boxes = None; true } else if let Some((_, Some(r), _)) = &mut self.boxes { walk(r, &swap) } else { false }; if moved { self.rects.clear(); self.sizes.clear(); self.fixed.clear(); }
+    }
+    /// Нужен ли следующий кадр: 1 — крутится только бесконечная анимация на экране, 2 — идёт переход
+    pub fn busy(&mut self, d: &Dom, y: f32) -> u8 { if self.motions.idle() { return 0; } let m = std::mem::take(&mut self.motions); let vh = self.env.vh; let r = m.busy(|n| self.rect(d, n).is_none_or(|(r, f)| f || r.y < y + vh && r.y + r.h > y)); self.motions = m; r }
     pub fn layout(&mut self, d: &Dom) {
         let v = (d.ver, self.ver);
         if self.boxes.as_ref().map(|b| b.0) == Some(v) { return; }
@@ -74,7 +109,7 @@ impl View {
         let want: std::cell::RefCell<Vec<String>> = Default::default();
         let (base, known) = (&self.base, &self.images);
         let res = |u: &str| -> Option<String> {
-            if u.starts_with("data:") { let s = u.to_string(); if !known.contains_key(&s) { want.borrow_mut().push(s.clone()); } return Some(s); }
+            if u.starts_with("data:") || u.starts_with("blob:") { let s = u.to_string(); if !known.contains_key(&s) { want.borrow_mut().push(s.clone()); } return Some(s); }
             let u = base.join(u)?;
             if !u.is_web() { return None; }
             let s = u.to_string();
@@ -93,13 +128,15 @@ impl View {
     fn measure(&mut self, d: &Dom) {
         self.layout(d); if !self.rects.is_empty() { return; }
         fn add(m: &mut HashMap<Id, R>, n: Id, r: R) { m.entry(n).and_modify(|o| { let (x, y) = (o.x.min(r.x), o.y.min(r.y)); *o = R { x, y, w: (o.x + o.w).max(r.x + r.w) - x, h: (o.y + o.h).max(r.y + r.h) - y }; }).or_insert(r); }
-        fn walk(b: &LBox, x: f32, y: f32, fx: bool, m: &mut HashMap<Id, R>, z: &mut HashMap<Id, [f32; 4]>, fs: &mut std::collections::HashSet<Id>) {
+        fn walk(b: &LBox, x: f32, y: f32, fx: bool, m: &mut HashMap<Id, R>, z: &mut HashMap<Id, [f32; 4]>, fs: &mut std::collections::HashSet<Id>, sc: &HashMap<Id, (f32, f32)>, mut off: (f32, f32), mut aoff: (f32, f32)) {
             let fx = fx || b.st.pos == Position::Fixed;
             if b.node != NONE && !b.anon { add(m, b.node, R::new(x, y, b.w, b.h)); z.entry(b.node).or_insert(b.b); if fx { fs.insert(b.node); } }
+            let (mut x, mut y) = (x, y); if b.node != NONE && !b.anon { if let Some(p) = sc.get(&b.node) { x -= p.0; y -= p.1; off = (off.0 + p.0, off.1 + p.1); } }
+            if b.st.positioned() || b.st.tr.is_some() { aoff = off; }
             for f in &b.frags { match f { Frag::Text { x: a, y: c, w, h, node, .. } | Frag::Bg { x: a, y: c, w, h, node, .. } => if *node != NONE && *node != b.node { add(m, *node, R::new(x + a, y + c, *w, *h)); if fx { fs.insert(*node); } } } }
-            for c in &b.ch { walk(c, x + c.x, y + c.y, fx, m, z, fs); }
+            for c in &b.ch { let (d, o) = match c.st.pos { Position::Absolute => ((off.0 - aoff.0, off.1 - aoff.1), aoff), Position::Fixed => (off, (0.0, 0.0)), _ => ((0.0, 0.0), off) }; walk(c, x + c.x + d.0, y + c.y + d.1, fx, m, z, fs, sc, o, aoff); }
         }
-        if let Some((_, Some(r), _)) = &self.boxes { walk(r, r.x, r.y, false, &mut self.rects, &mut self.sizes, &mut self.fixed); }
+        if let Some((_, Some(r), _)) = &self.boxes { walk(r, r.x, r.y, false, &mut self.rects, &mut self.sizes, &mut self.fixed, &self.scrolls, (0.0, 0.0), (0.0, 0.0)); }
     }
     /// Рамка элемента в координатах документа; true — элемент закреплён в окне
     pub fn rect(&mut self, d: &Dom, n: Id) -> Option<(R, bool)> {
@@ -109,7 +146,28 @@ impl View {
         // Строчный элемент без собственной рамки: объединение содержимого
         let st = self.styles.as_ref()?.1.node.get(n as usize)?.as_ref()?; if st.display == Display::None { return None; }
         let mut o: Option<(R, bool)> = None;
-        for &c in d.children(n) { if d.is_element(c) { if let Some((r, f)) = self.rect(d, c) { o = Some(match o { None => (r, f), Some((p, g)) => { let (x, y) = (p.x.min(r.x), p.y.min(r.y)); (R { x, y, w: (p.x + p.w).max(r.x + r.w) - x, h: (p.y + p.h).max(r.y + r.h) - y }, f || g) } }); } } }
+        for &c in d.kids(n).iter() { if d.is_element(c) { if let Some((r, f)) = self.rect(d, c) { o = Some(match o { None => (r, f), Some((p, g)) => { let (x, y) = (p.x.min(r.x), p.y.min(r.y)); (R { x, y, w: (p.x + p.w).max(r.x + r.w) - x, h: (p.y + p.h).max(r.y + r.h) - y }, f || g) } }); } } }
+        o
+    }
+    fn find<'b>(b: &'b LBox, n: Id) -> Option<&'b LBox> { if b.node == n && !b.anon { return Some(b); } b.ch.iter().find_map(|c| Self::find(c, n)) }
+    /// Прокрутка блока: (x, y, предел x, предел y); None — блок не прокручивается
+    pub fn scroller(&mut self, d: &Dom, n: Id) -> Option<[f32; 4]> {
+        self.layout(d); let b = Self::find(self.boxes.as_ref()?.1.as_ref()?, n)?; let e = extent(b); let s = &b.st; let v = Overflow::Visible;
+        let m = (if s.ofx == v { 0.0 } else { (e.0 - (b.w - b.b[1])).max(0.0) }, if s.ofy == v { 0.0 } else { (e.1 - (b.h - b.b[2])).max(0.0) });
+        let p = self.scrolls.get(&n).copied().unwrap_or((0.0, 0.0)); Some([p.0.min(m.0), p.1.min(m.1), m.0, m.1])
+    }
+    /// true — положение изменилось
+    pub fn scroll(&mut self, d: &Dom, n: Id, x: f32, y: f32) -> bool {
+        let Some(s) = self.scroller(d, n) else { return false }; let p = (x.clamp(0.0, s[2]), y.clamp(0.0, s[3])); if (p.0 - s[0]).abs() < 0.01 && (p.1 - s[1]).abs() < 0.01 { return false; }
+        if p == (0.0, 0.0) { self.scrolls.remove(&n); } else { self.scrolls.insert(n, p); } self.rects.clear(); self.sizes.clear(); self.fixed.clear(); true
+    }
+    /// Прокручивает вложенные блоки так, чтобы узел стал виден; возвращает изменённые. at: 0 — к верху, 0.5 — к середине, 1 — к низу, меньше нуля — только если не виден
+    pub fn reveal(&mut self, d: &Dom, n: Id, at: f32) -> Vec<Id> {
+        let mut o = vec![]; let mut x = d.up(n);
+        while let Some(p) = x { x = d.up(p); if d.tag(p) == "body" || d.tag(p) == "html" { break; }
+            let Some(s) = self.scroller(d, p) else { continue }; if s[3] < 0.5 && s[2] < 0.5 { continue; } let (Some((r, _)), Some((q, _))) = (self.rect(d, n), self.rect(d, p)) else { continue };
+            let move_to = |a: f32, l: f32, b: f32, m: f32, at: f32| if at >= 0.0 { a - b - (m - l) * at } else if a < b { a - b } else if a + l > b + m { (a + l - b - m).min(a - b) } else { 0.0 };
+            if self.scroll(d, p, s[0] + move_to(r.x, r.w, q.x, q.w, -1.0), s[1] + move_to(r.y, r.h, q.y, q.h, at)) { o.push(p); } }
         o
     }
     pub fn borders(&mut self, d: &Dom, n: Id) -> [f32; 4] { self.measure(d); self.sizes.get(&n).copied().unwrap_or([0.0; 4]) }
@@ -117,17 +175,17 @@ impl View {
     pub fn paint(&mut self, d: &Dom, focus: Option<&Focus>, nodes: bool) -> List {
         self.layout(d);
         let (base, h) = (&self.base, self.boxes.as_ref().unwrap().2);
-        let res = |u: &str| if u.starts_with("data:") { Some(u.to_string()) } else { base.join(u).map(|u| u.to_string()) };
+        let res = |u: &str| if u.starts_with("data:") || u.starts_with("blob:") { Some(u.to_string()) } else { base.join(u).map(|u| u.to_string()) };
         let mut l = match &self.boxes.as_ref().unwrap().1 {
-            Some(root) => { let mut p = Painter::new(d, &mut self.fonts, self.env, &self.images, &self.data, &res, focus); p.nodes = nodes; p.run(root, h) }
+            Some(root) => { let mut p = Painter::new(d, &mut self.fonts, self.env, &self.images, &self.data, &res, focus, &self.scrolls); p.nodes = nodes; self.canvas.retain(|n, _| (*n as usize) < d.nodes.len() && d.tag(*n) == "canvas"); p.canvas = self.canvas.iter_mut().filter(|c| d.live(*c.0)).filter_map(|(n, c)| Some((*n, c.image()?))).collect(); p.frames = std::mem::take(&mut self.frames); p.run(root, h) }
             None => List { bg: 0xffffffff, clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() },
         };
-        self.hits = std::mem::take(&mut l.boxes).into_iter().map(|(r, c, f, n)| (r, l.clips[c as usize].0, f, n)).collect();
+        self.hits = std::mem::take(&mut l.boxes).into_iter().map(|(r, c, f, n)| (r, l.clips[c as usize].0, f, n)).collect(); self.sticks = l.sticks.clone();
         l
     }
     /// Узел под точкой (x, y) документа при прокрутке (sx, sy)
     pub fn hit(&mut self, d: &Dom, x: f32, y: f32, sx: f32, sy: f32) -> Option<Id> {
-        self.hits.iter().rev().find(|(r, c, f, n)| { let (x, y) = if *f { (x - sx, y - sy) } else { (x, y) }; r.has(x, y) && c.has(x, y) && (*n as usize) < d.nodes.len() && d.is_element(*n) && d.root_of(*n) == 0 }).map(|h| h.3)
+        self.hits.iter().rev().find(|(r, c, f, n)| { let (x, y) = (x - sx, y - sy + off(&self.sticks, self.env.vh, *f, sy)); r.has(x, y) && c.has(x, y) && (*n as usize) < d.nodes.len() && d.is_element(*n) && d.live(*n) }).map(|h| h.3)
     }
     /// getComputedStyle
     pub fn computed(&mut self, d: &Dom, n: Id, name: &str, pseudo: u8) -> String {
@@ -161,7 +219,7 @@ fn style_text(s: &Style, name: &str) -> Option<String> {
         "clear" => match s.clear { Side::Left => "left", Side::Right => "right", Side::Both => "both", _ => "none" }.into(),
         "visibility" => if s.visible { "visible" } else { "hidden" }.into(), "opacity" => trim(s.opacity), "z-index" => s.z.map(|z| z.to_string()).unwrap_or("auto".into()),
         "color" => css_color(s.color), "background-color" => css_color(s.bg), "background-image" => s.bgi.iter().map(|b| match b { BgImg::Url(u) => format!("url(\"{u}\")"), _ => "linear-gradient()".into() }).reduce(|a, b| a + ", " + &b).unwrap_or("none".into()),
-        "font-size" => px(s.fs), "font-weight" => s.weight.to_string(), "font-family" => format!("\"{}\"", s.family), "font-style" => if s.italic { "italic" } else { "normal" }.into(),
+        "font-size" => px(s.fs), "font-weight" => s.weight.to_string(), "font-family" => format!("\"{}\"", crate::webfont::shown(&s.family)), "font-style" => if s.italic { "italic" } else { "normal" }.into(),
         "line-height" => s.line_height().map(px).unwrap_or("normal".into()), "letter-spacing" => if s.ls == 0.0 { "normal".into() } else { px(s.ls) },
         "text-align" => match s.align { TextAlign::Start => "start", TextAlign::Left => "left", TextAlign::Right => "right", TextAlign::Center => "center", TextAlign::Justify => "justify" }.into(),
         "text-transform" => ["none", "uppercase", "lowercase", "capitalize"][s.transform.min(3) as usize].into(), "white-space" => match s.ws { Ws::Normal => "normal", Ws::Nowrap => "nowrap", Ws::Pre => "pre", Ws::PreWrap => "pre-wrap", Ws::PreLine => "pre-line" }.into(),
@@ -170,9 +228,10 @@ fn style_text(s: &Style, name: &str) -> Option<String> {
         "overflow" => ov(s.ofx).into(), "overflow-x" => ov(s.ofx).into(), "overflow-y" => ov(s.ofy).into(), "box-sizing" => if s.border_box { "border-box" } else { "content-box" }.into(),
         "flex-direction" => match (s.fdir_col, s.frev) { (false, false) => "row", (false, true) => "row-reverse", (true, false) => "column", _ => "column-reverse" }.into(), "flex-wrap" => if s.fwrap { "wrap" } else { "nowrap" }.into(), "flex-grow" => trim(s.grow), "flex-shrink" => trim(s.shrink), "flex-basis" => len(&s.basis), "order" => s.order.to_string(),
         "justify-content" => al(s.jc).into(), "align-items" => al(s.ai).into(), "align-self" => al(s.aself).into(), "align-content" => al(s.ac).into(), "column-gap" => len(&s.gap.1), "row-gap" => len(&s.gap.0), "gap" => format!("{} {}", len(&s.gap.0), len(&s.gap.1)),
-        "pointer-events" => if s.noev { "none" } else { "auto" }.into(), "transform" => match &s.tr { Some((x, y, k)) => format!("matrix({}, 0, 0, {}, {}, {})", trim(*k), trim(*k), trim(x.px(Some(0.0)).unwrap_or(0.0)), trim(y.px(Some(0.0)).unwrap_or(0.0))), None => "none".into() },
+        "user-select" | "-webkit-user-select" => if s.nosel { "none" } else { "auto" }.into(), "pointer-events" => if s.noev { "none" } else { "auto" }.into(), "transform" => match &s.tr { Some((x, y, k)) => format!("matrix({}, 0, 0, {}, {}, {})", trim(*k), trim(*k), trim(x.px(Some(0.0)).unwrap_or(0.0)), trim(y.px(Some(0.0)).unwrap_or(0.0))), None => "none".into() },
         "border-radius" | "border-top-left-radius" => len(&s.radius[0]), "content" => s.content.as_ref().map(|t| toks(t)).unwrap_or("none".into()), "object-fit" => match s.fit { Fit::Fill => "fill", Fit::Contain => "contain", Fit::Cover => "cover", Fit::None => "none", Fit::ScaleDown => "scale-down" }.into(),
         "text-decoration" | "text-decoration-line" => if s.deco & 1 > 0 { "underline" } else if s.deco & 2 > 0 { "line-through" } else { "none" }.into(), "direction" => "ltr".into(), "cursor" => if s.pointer == Some(true) { "pointer" } else { "auto" }.into(),
+        n if n.starts_with("transition-") || n.starts_with("animation-") => s.motion.as_ref().map(|m| m.text(n)).unwrap_or_else(|| crate::anim::Motion::default().text(n))?,
         "transition-duration" | "animation-duration" | "transition-delay" | "animation-delay" => "0s".into(), "animation-name" | "transition" | "animation" | "filter" | "box-shadow" | "clip-path" | "will-change" => "none".into(), "transition-property" => "all".into(),
         _ => return None,
     })

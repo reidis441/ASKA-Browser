@@ -11,7 +11,8 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub enum Ctl { Text { value: String, placeholder: bool, password: bool, cols: f32, rows: f32 }, Check(bool), Radio(bool), Select(String, f32) }
 #[derive(Clone, Debug)]
-pub enum Kind { Box, Image { url: Rc<str>, iw: f32, ih: f32, alt: Option<Arc<str>> }, Svg(Rc<Svg>), Ctl(Ctl) }
+pub enum Kind { Box, Image { url: Rc<str>, iw: f32, ih: f32, alt: Option<Arc<str>> }, Svg(Rc<Svg>), Ctl(Ctl), /// встроенная страница
+    Frame }
 #[derive(Clone, Debug)]
 pub enum Inl { Text(Arc<str>, Rc<Style>, Id), Open(Rc<Style>, Id), Close, Box(usize), Br(Rc<Style>), Wbr }
 #[derive(Clone, Debug)]
@@ -115,10 +116,12 @@ impl<'a> Ctx<'a> {
         let mut img = None;
         for t in st.content.as_ref()?.iter() { match t { Tok::Str(s) => o.push_str(s), Tok::Func(f, a) if &**f == "attr" => if let Some(Tok::Ident(i)) = a.first() { o.push_str(self.dom.attr(n, i).unwrap_or("")) }, Tok::Url(u) => img = Some(u.clone()), Tok::Ident(i) if &**i == "open-quote" => o.push('«'), Tok::Ident(i) if &**i == "close-quote" => o.push('»'), Tok::Delim('/') => break, _ => {} } }
         // Символы из частной области — это иконочные веб-шрифты, их у нас нет: лучше пусто, чем квадратик.
-        o.retain(|c| !('\u{e000}'..='\u{f8ff}').contains(&c));
+        if crate::webfont::split(&st.family).is_none_or(|x| crate::webfont::find(x.0).is_none()) { o.retain(|c| !('\u{e000}'..='\u{f8ff}').contains(&c)); }
         Some((o, img))
     }
     fn pseudo(&mut self, n: Id, st: Rc<Style>, out: &mut Vec<Flow>) {
+        // Шрифт запрашивается, даже если до его загрузки рисовать нечего
+        if crate::webfont::split(&st.family).is_some() { self.fonts.id(&st); }
         let Some((t, img)) = self.content_text(n, &st) else { return };
         let inline = st.display == Display::Inline && !st.out_of_flow() && st.float == Side::None;
         let image = img.and_then(|u| self.image(&u, None));
@@ -150,7 +153,7 @@ impl<'a> Ctx<'a> {
     fn flow_children(&mut self, n: Id, st: &Rc<Style>, out: &mut Vec<Flow>) {
         if let Some(s) = self.styles.before.get(&n) { self.pseudo(n, s.clone(), out); }
         let dom = self.dom;
-        for &c in dom.children(n) { self.flow_node(c, st, out); }
+        for &c in dom.kids(n).iter() { self.flow_node(c, st, out); }
         if let Some(s) = self.styles.after.get(&n) { self.pseudo(n, s.clone(), out); }
     }
     fn flow_node(&mut self, c: Id, pst: &Rc<Style>, out: &mut Vec<Flow>) {
@@ -172,7 +175,9 @@ impl<'a> Ctx<'a> {
                     }
                     "svg" => kind = Some(Kind::Svg(Rc::new(crate::svg::from_dom(dom, c, self.styles)))),
                     "video" => { match dom.attr(c, "poster").and_then(|p| self.image(p, None)) { Some(k) => kind = Some(k), None => return } }
-                    "iframe" | "canvas" | "object" | "embed" => { if &**tag == "object" { self.flow_children(c, &st, out); } return; }
+                    "canvas" => { let (w, h) = canvas_size(dom, c); kind = Some(Kind::Image { url: "".into(), iw: w as f32, ih: h as f32, alt: None }); }
+                    "iframe" => kind = Some(Kind::Frame),
+                    "object" | "embed" => { if &**tag == "object" { self.flow_children(c, &st, out); } return; }
                     "input" => {
                         let ty = dom.attr(c, "type").unwrap_or("text").to_ascii_lowercase();
                         match ty.as_str() {
@@ -449,6 +454,7 @@ impl<'a> Ctx<'a> {
                 let lh = st.line_height().unwrap_or(self.fonts.get(f).asc + self.fonts.get(f).desc);
                 match c { Ctl::Text { cols, rows, .. } => ((cols * st.fs * 0.55).round(), (rows * lh).round(), None), Ctl::Check(_) | Ctl::Radio(_) => (11.0, 11.0, None), Ctl::Select(_, tw) => (*tw, lh.round(), None) }
             }
+            Kind::Frame => (300.0, 150.0, None),
             Kind::Box => (0.0, 0.0, None),
         };
         if ratio.is_none() || st.ratio.is_some() && iw == 0.0 { ratio = st.ratio.or(ratio); }
@@ -630,6 +636,8 @@ impl<'a> Ctx<'a> {
                     (Some(t), None) => c.y = cy + t + c.m[0], (None, Some(bt)) => c.y = cy + ch - bt - c.h - c.m[2], _ => c.y += c.m[0],
                 }
                 if let Some((x, y, _)) = &c.st.tr { c.x += x.or0(c.w); c.y += y.or0(c.h); }
+                // Закреплённое внутри закреплённого тоже отсчитывается от окна
+                if fixed { let (x, y) = (cx - c.x, cy - c.y); self.place_abs(c, x, y, cw, ch, true); }
             } else if fixed || !(c.st.positioned() || c.st.tr.is_some()) { let (x, y) = (cx - c.x, cy - c.y); self.place_abs(c, x, y, cw, ch, fixed); }
         }
         b.ch = v;
@@ -654,6 +662,8 @@ fn shift(b: &mut LBox, d: f32) {
     b.base += d;
 }
 
+/// Размер холста в точках рисунка
+pub fn canvas_size(d: &Dom, n: Id) -> (u32, u32) { let g = |k: &str, z: u32| d.attr(n, k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v >= 0.0).map(|v| v as u32).unwrap_or(z); (g("width", 300), g("height", 150)) }
 pub fn image_src(dom: &Dom, n: Id) -> Option<String> {
     let pick = |s: &str| -> Option<String> {
         // Берём из srcset вариант, ближайший к 1x, но не мельче
@@ -1364,8 +1374,8 @@ fn tracks(t: &[Track], mm: &mut [(f32, f32)], spans: &[(usize, usize, f32, f32)]
     let mut base = vec![0.0f32; n]; let mut max = vec![0.0f32; n]; let mut fr = vec![0.0f32; n];
     for i in 0..n {
         match &t[i] {
-            Track::Fr(f) => { fr[i] = *f; base[i] = mm[i].0; max[i] = f32::INFINITY; }
-            Track::MinMax(a, b) => { base[i] = lo(a, mm[i]); match &**b { Track::Fr(f) => { fr[i] = *f; max[i] = f32::INFINITY; } Track::Auto | Track::MaxC => max[i] = mm[i].1.max(base[i]), b => max[i] = lo(b, mm[i]).max(base[i]) } }
+            Track::Fr(f) => { fr[i] = *f; base[i] = mm[i].0; max[i] = if *f > 0.0 { f32::INFINITY } else { base[i] }; }
+            Track::MinMax(a, b) => { base[i] = lo(a, mm[i]); match &**b { Track::Fr(f) => { fr[i] = *f; max[i] = if *f > 0.0 { f32::INFINITY } else { base[i] }; } Track::Auto | Track::MaxC => max[i] = mm[i].1.max(base[i]), b => max[i] = lo(b, mm[i]).max(base[i]) } }
             Track::Auto | Track::MaxC => { base[i] = lo(&t[i], mm[i]); max[i] = mm[i].1; }
             Track::Fit(l) => { base[i] = mm[i].0; max[i] = mm[i].1.min(l.px(size).unwrap_or(f32::INFINITY)).max(base[i]); }
             x => { base[i] = lo(x, mm[i]); max[i] = base[i]; }

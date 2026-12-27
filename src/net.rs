@@ -51,14 +51,18 @@ fn session(dl: bool) -> &'static H {
 
 #[derive(Clone, Default, Debug)]
 pub struct Req { pub url: Url, pub post: Option<(String, Vec<u8>)>, pub referrer: Option<Url>, /// адрес страницы верхнего уровня; None — это сама страница
-    pub top: Option<Url>, pub accept: &'static str, pub range: Option<u64>, pub if_range: Option<String>, pub dl: bool, pub allow_http: bool, /// запрос скрипта: свой метод и заголовки
+    pub top: Option<Url>, /// чужая страница, внутри которой открыта эта (iframe)
+    pub outer: Option<Url>, pub accept: &'static str, pub range: Option<u64>, pub if_range: Option<String>, pub dl: bool, pub allow_http: bool, /// запрос скрипта: свой метод и заголовки
     pub x: Option<Box<Own>> }
 #[derive(Clone, Default, Debug)]
-pub struct Own { pub method: String, pub headers: Vec<(String, String)>, pub body: Vec<u8>, pub origin: Option<String>, pub cookies: bool }
+pub struct Own { pub method: String, pub headers: Vec<(String, String)>, pub body: Vec<u8>, pub origin: Option<String>, pub cookies: bool, /// переход на WebSocket
+    pub ws: bool }
 
 pub struct Resp { pub url: Url, pub status: u32, pub headers: Vec<(String, String)>, req: H, _con: H }
 impl Resp {
     pub fn header(&self, n: &str) -> Option<&str> { self.headers.iter().find(|h| h.0 == n).map(|h| h.1.as_str()) }
+    /// Ответ 101: дальше по соединению идёт WebSocket
+    pub fn upgrade(self) -> *mut c_void { unsafe { WinHttpWebSocketCompleteUpgrade(self.req.0, 0) } }
     pub fn read(&mut self, buf: &mut [u8]) -> std::result::Result<usize, NetErr> {
         let mut n = 0u32;
         unsafe { WinHttpReadData(self.req.0, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut n).map_err(neterr)?; }
@@ -103,7 +107,7 @@ pub fn open(rq: &Req) -> std::result::Result<Resp, NetErr> {
             Err(e) if was_http && !allow && !matches!(e, NetErr::Offline | NetErr::Dns | NetErr::Cancelled) => { url.scheme = "http".into(); return Err(NetErr::Insecure(url.to_string())); }
             r => r?,
         };
-        if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+        if matches!(r.status, 301 | 302 | 303 | 307 | 308) && !rq.x.as_ref().is_some_and(|x| x.ws) {
             if let Some(n) = r.header("location").and_then(|l| url.join(l)) {
                 if r.status == 303 || (post.is_some() && matches!(r.status, 301 | 302)) { post = None; }
                 let frag = url.fragment.clone();
@@ -131,11 +135,13 @@ fn once(rq: &Req, u: &Url, post: &Option<(String, Vec<u8>)>) -> std::result::Res
         if r.0.is_null() { return Err(last()); }
         // Cookies и перенаправления ведём сами; автоматическая отправка учётных данных Windows запрещена.
         let _ = WinHttpSetOption(Some(r.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&(WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION).to_ne_bytes()));
+        // WebSocket живёт на HTTP/1.1; ждать сообщения можно сколько угодно
+        if rq.x.as_ref().is_some_and(|x| x.ws) { let _ = WinHttpSetOption(Some(r.0), WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, Some(&0u32.to_ne_bytes())); WinHttpSetOption(Some(r.0), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, None).map_err(neterr)?; }
         let mut h = format!("Accept: {}\r\nAccept-Language: ru-RU,ru;q=0.9,en;q=0.7\r\nSec-GPC: 1\r\n", if rq.accept.is_empty() { "*/*" } else { rq.accept });
         if rq.top.is_none() && !rq.dl { h += "Upgrade-Insecure-Requests: 1\r\n"; }
         if let Some(rf) = &rq.referrer { if rf.is_web() && !(rf.scheme == "https" && u.scheme == "http") { h += &if rf.host == u.host { format!("Referer: {}\r\n", rf.without_fragment()) } else { format!("Referer: {}://{}/\r\n", rf.scheme, rf.host) }; } }
         let cross = rq.referrer.as_ref().map(|r| r.is_web() && r.site() != u.site()).unwrap_or(false);
-        let third = rq.top.as_ref().map(|t| t.site() != u.site()).unwrap_or(false);
+        let third = [&rq.top, &rq.outer].into_iter().flatten().any(|t| t.site() != u.site());
         // Сторонние cookies не отправляются; межсайтовый POST идёт без cookies (защита от CSRF).
         let use_cookies = !third && !(post.is_some() && cross) && rq.x.as_ref().map(|x| x.cookies).unwrap_or(true);
         if use_cookies { let c = cookies(u); if !c.is_empty() { h += &format!("Cookie: {c}\r\n"); } }
@@ -146,6 +152,7 @@ fn once(rq: &Req, u: &Url, post: &Option<(String, Vec<u8>)>) -> std::result::Res
         let body = rq.x.as_ref().map(|x| x.body.as_slice()).or(post.as_ref().map(|p| p.1.as_slice())).unwrap_or(&[]);
         WinHttpSendRequest(r.0, Some(&hw), if body.is_empty() { None } else { Some(body.as_ptr() as *const c_void) }, body.len() as u32, body.len() as u32, 0).map_err(neterr)?;
         WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(neterr)?;
+        if rq.x.as_ref().is_some_and(|x| x.ws) { let _ = WinHttpSetOption(Some(r.0), WINHTTP_OPTION_RECEIVE_TIMEOUT, Some(&u32::MAX.to_ne_bytes())); }
         let mut n = 0u32;
         let _ = WinHttpQueryHeaders(r.0, WINHTTP_QUERY_RAW_HEADERS_CRLF, None, None, &mut n, std::ptr::null_mut());
         let mut b = vec![0u16; n as usize / 2 + 1];
@@ -230,7 +237,7 @@ pub fn clear_cache() { let mut c = cache().lock().unwrap(); c.m.clear(); c.size 
 /// Подресурс страницы: CSS или картинка.
 pub fn sub(rq: &Req, max: usize) -> std::result::Result<Body, NetErr> {
     // Ключ включает сайт верхнего уровня: иначе по кэшу можно узнать, где вы были.
-    let key = format!("{} {}", rq.top.as_ref().map(|t| t.site()).unwrap_or_default(), rq.url.without_fragment());
+    let key = format!("{} {} {}", rq.outer.as_ref().map(|t| t.site()).unwrap_or_default(), rq.top.as_ref().map(|t| t.site()).unwrap_or_default(), rq.url.without_fragment());
     if let Some((b, t)) = cache().lock().unwrap().m.get_mut(&key) { *t = Instant::now(); return Ok(b.clone()); }
     let mut r = open(rq)?;
     if r.status >= 400 { return Err(NetErr::Other(format!("HTTP {}", r.status))); }
@@ -251,7 +258,7 @@ pub fn sub(rq: &Req, max: usize) -> std::result::Result<Body, NetErr> {
 pub struct Fetch { pub url: Url, pub method: String, pub headers: Vec<(String, String)>, pub body: Option<Vec<u8>>, /// 0 — cors, 1 — no-cors, 2 — same-origin
     pub mode: u8, /// 0 — только свой источник, 1 — всегда, 2 — никогда
     pub creds: u8, /// 0 — следовать, 1 — ошибка, 2 — вернуть как есть
-    pub redirect: u8, pub page: Url }
+    pub redirect: u8, pub page: Url, pub outer: Option<Url> }
 pub struct Fetched { pub status: u32, pub url: Url, pub headers: Vec<(String, String)>, pub body: Vec<u8>, pub opaque: bool }
 fn origin(u: &Url) -> String { format!("{}://{}{}", u.scheme, u.host, u.port.map(|p| format!(":{p}")).unwrap_or_default()) }
 fn token(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) }
@@ -271,9 +278,9 @@ pub fn fetch(f: &Fetch, max: usize) -> std::result::Result<Fetched, NetErr> {
         if is_private(&url.host) && !is_private(&f.page.host) { return Err(NetErr::Blocked); }
         let cross = far || origin(&url) != home; if cross && f.mode == 2 { return Err(NetErr::Blocked); }
         far |= cross; let cors = cross && f.mode == 0; let creds = f.creds == 1 || f.creds == 0 && !cross;
-        let mut rq = Req { url: url.clone(), referrer: Some(f.page.clone()), top: Some(f.page.clone()), ..Default::default() };
+        let mut rq = Req { url: url.clone(), referrer: Some(f.page.clone()), top: Some(f.page.clone()), outer: f.outer.clone(), ..Default::default() };
         if cors { preflight(&rq, &method, &head, &from, creds)?; }
-        rq.x = Some(Box::new(Own { method: method.clone(), headers: head.clone(), body: body.clone(), origin: (cors || !matches!(method.as_str(), "GET" | "HEAD")).then(|| from.clone()), cookies: creds }));
+        rq.x = Some(Box::new(Own { method: method.clone(), headers: head.clone(), body: body.clone(), origin: (cors || !matches!(method.as_str(), "GET" | "HEAD")).then(|| from.clone()), cookies: creds, ws: false }));
         let mut r = once(&rq, &url, &None)?;
         if cors && !granted(&r.headers, &from, creds) { return Err(NetErr::Blocked); }
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) { if let Some(n) = r.header("location").and_then(|l| url.join(l)) {
@@ -291,8 +298,8 @@ pub fn fetch(f: &Fetch, max: usize) -> std::result::Result<Fetched, NetErr> {
 /// Предварительный запрос: разрешает ли чужой сервер такой метод и заголовки
 fn preflight(rq: &Req, method: &str, head: &[(String, String)], from: &str, creds: bool) -> std::result::Result<(), NetErr> {
     let mut names: Vec<&str> = head.iter().filter(|(k, v)| !simple(k, v)).map(|x| x.0.as_str()).collect(); names.sort(); names.dedup(); if matches!(method, "GET" | "HEAD" | "POST") && names.is_empty() { return Ok(()); }
-    static OKS: Mutex<Vec<(String, Instant)>> = Mutex::new(vec![]); let key = format!("{} {} {method} {} {from} {creds}", rq.top.as_ref().map(|t| t.site()).unwrap_or_default(), rq.url.without_fragment(), names.join(",")); { let mut o = OKS.lock().unwrap(); o.retain(|x| x.1 > Instant::now()); if o.iter().any(|x| x.0 == key) { return Ok(()); } }
-    let mut q = rq.clone(); let mut h = vec![("access-control-request-method".to_string(), method.to_string())]; if !names.is_empty() { h.push(("access-control-request-headers".into(), names.join(","))); } q.x = Some(Box::new(Own { method: "OPTIONS".into(), headers: h, body: vec![], origin: Some(from.into()), cookies: false }));
+    static OKS: Mutex<Vec<(String, Instant)>> = Mutex::new(vec![]); let key = format!("{} {} {} {method} {} {from} {creds}", rq.outer.as_ref().map(|t| t.site()).unwrap_or_default(), rq.top.as_ref().map(|t| t.site()).unwrap_or_default(), rq.url.without_fragment(), names.join(",")); { let mut o = OKS.lock().unwrap(); o.retain(|x| x.1 > Instant::now()); if o.iter().any(|x| x.0 == key) { return Ok(()); } }
+    let mut q = rq.clone(); let mut h = vec![("access-control-request-method".to_string(), method.to_string())]; if !names.is_empty() { h.push(("access-control-request-headers".into(), names.join(","))); } q.x = Some(Box::new(Own { ws: false, method: "OPTIONS".into(), headers: h, body: vec![], origin: Some(from.into()), cookies: false }));
     let r = once(&q, &q.url, &None)?; if !(200..300).contains(&r.status) || !granted(&r.headers, from, creds) { return Err(NetErr::Blocked); }
     let list = |n: &str| -> Vec<String> { r.headers.iter().filter(|x| x.0 == n).flat_map(|x| x.1.split(',').map(|s| s.trim().to_string()).collect::<Vec<_>>()).collect() }; let (ms, hs) = (list("access-control-allow-methods"), list("access-control-allow-headers"));
     if !(matches!(method, "GET" | "HEAD" | "POST") || ms.iter().any(|m| m == method || m == "*" && !creds)) { return Err(NetErr::Blocked); } if !names.iter().all(|n| hs.iter().any(|h| h.eq_ignore_ascii_case(n) || h == "*" && !creds && *n != "authorization")) { return Err(NetErr::Blocked); }

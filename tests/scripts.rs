@@ -18,13 +18,31 @@ fn page(html: &str, sec: u64, mut stop: impl FnMut(&Engine, &Ev) -> bool) -> Vec
     while t0.elapsed() < Duration::from_secs(sec) { if let Ok(v) = rx.recv_timeout(Duration::from_millis(100)) { match &v { Ev::Title(t) => log.push(format!("title {t}")), Ev::Say(t) => log.push(format!("say {t}")), Ev::Crashed => panic!("поток движка упал"), Ev::Navigate { url, .. } => log.push(format!("nav {url}")), _ => {} } if stop(&e, &v) { return log; } } }
     panic!("не дождались; было: {log:?}");
 }
-fn titled(html: &str, want: &str) { let mut last = String::new(); let l = page(html, 15, |_, v| if let Ev::Title(t) = v { last = t.clone(); true } else { false }); assert!(last.starts_with(want), "{l:?}"); }
+fn titled(html: &str, want: &str) { titled_in(html, want, 15) }
+fn titled_in(html: &str, want: &str, sec: u64) { let mut last = String::new(); let l = page(html, sec, |_, v| if let Ev::Title(t) = v { last = t.clone(); true } else { false }); assert!(last.starts_with(want), "{l:?}"); }
 /// Страница проверяется с обоими видами переводов строк: сайты отдают и те и другие
 #[test]
 fn document() {
     let s = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/js/dom.html")).unwrap().replace("\r\n", "\n");
     titled(&s, "ГОТОВО"); titled(&s.replace('\n', "\r\n"), "ГОТОВО");
 }
+/// Версия 0.4: анимации, теневое дерево, холст, рамки, IndexedDB, фоновые скрипты, WebAssembly
+#[test]
+fn features() { let s = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/js/web.html")).unwrap(); titled_in(&s, "ГОТОВО", 50); }
+#[test]
+fn hover_restyles() {
+    let mut sent = false; let l = page("<style>a{display:block;width:100px;height:50px}a:hover{width:300px}</style><body style='margin:0'><a id=a>x</a><script>setInterval(()=>{if(a.offsetWidth===300)document.title='наведено'},20)</script>", 10, |e, v| { match v { Ev::List(_) if !sent => { sent = true; e.send(Cmd::Mouse(Mouse::Move, 20.0, 15.0, 0, 0, 0)); } Ev::Title(_) => return true, _ => {} } false }); assert_eq!(l.last().unwrap(), "title наведено");
+}
+/// Карты: страница забирает себе нажатие и колесо, а от чего отказалась — прокручивает браузер
+#[test]
+fn page_takes_drag_and_wheel() {
+    let mut step = 0; let mut seen = vec![]; page("<style>body{margin:0}</style><div id=m style='height:200px'></div><div style='height:3000px'></div><script>m.addEventListener('mousedown',e=>e.preventDefault());m.addEventListener('wheel',e=>{e.preventDefault();document.title='w'+e.deltaY})</script>", 10, |e, v| { match v {
+        Ev::List(l) if step == 0 && l.wheel == 2 => { step = 1; e.send(Cmd::Mouse(Mouse::Down, 20.0, 15.0, 0, 0, 1)); } Ev::Held => { seen.push("взято".into()); e.send(Cmd::Roll(20.0, 15.0, 0.0, 120.0, 0)); e.send(Cmd::Roll(20.0, 400.0, 0.0, 60.0, 0)); } Ev::Title(t) => seen.push(t.clone()), Ev::Roll(_, y) => { seen.push(format!("прокрутка {y}")); return seen.len() >= 3; } _ => {} } false });
+    seen.sort(); assert_eq!(seen, ["w120", "взято", "прокрутка 60"]);
+}
+/// Страница ушла — её фоновые скрипты тоже; испорченный или бесконечный модуль не роняет вкладку
+#[test]
+fn endless_wasm_is_stopped() { let l = page("<script>const b=new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,0x60,0,0,3,2,1,0,7,5,1,1,97,0,0,10,9,1,7,0,3,0x40,12,0,11,11]);new WebAssembly.Instance(new WebAssembly.Module(b)).exports.a()</script>", 25, |_, v| matches!(v, Ev::Say(_))); assert!(l[0].contains("слишком долго"), "{l:?}"); }
 #[test]
 fn endless_loop_is_stopped() { let l = page("<p>текст<script>while(true){}</script>", 25, |_, v| matches!(v, Ev::Say(_))); assert!(l[0].contains("слишком долго"), "{l:?}"); }
 #[test]

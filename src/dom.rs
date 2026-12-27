@@ -1,4 +1,5 @@
 //! DOM: плоская арена узлов.
+use std::{borrow::Cow, collections::HashMap};
 pub type Id = u32;
 
 #[derive(Debug, Clone)]
@@ -18,12 +19,14 @@ pub struct Node { pub parent: Id, pub children: Vec<Id>, pub data: Data }
 #[derive(Debug, Clone)]
 pub struct Dom { pub nodes: Vec<Node>, pub quirks: bool, /// растёт при любом изменении
     pub ver: u64, /// растёт, когда меняются <style> и <link>
-    pub css: u64, pub free: Vec<Id> }
+    pub css: u64, pub free: Vec<Id>, /// цепочки предков: под курсором, под нажатой кнопкой, в фокусе
+    pub chain: [Vec<Id>; 3], /// теневые деревья: хозяин → корень (true — закрытое) и обратно
+    pub shadow: HashMap<Id, (Id, bool)>, pub hosts: HashMap<Id, Id> }
 
 pub const NONE: Id = u32::MAX;
 
 impl Dom {
-    pub fn new() -> Dom { Dom { nodes: vec![Node { parent: NONE, children: vec![], data: Data::Document }], quirks: false, ver: 1, css: 1, free: vec![] } }
+    pub fn new() -> Dom { Dom { nodes: vec![Node { parent: NONE, children: vec![], data: Data::Document }], quirks: false, ver: 1, css: 1, free: vec![], chain: Default::default(), shadow: Default::default(), hosts: Default::default() } }
     pub fn create(&mut self, data: Data) -> Id { let n = Node { parent: NONE, children: vec![], data }; if let Some(i) = self.free.pop() { self.nodes[i as usize] = n; return i; } self.nodes.push(n); (self.nodes.len() - 1) as Id }
     pub fn element(&mut self, tag: &str, mut attrs: Vec<(Box<str>, Box<str>)>) -> Id {
         let mut seen = std::collections::HashSet::new();
@@ -34,7 +37,7 @@ impl Dom {
         self.create(Data::Element { tag: tag.into(), attrs, id, classes })
     }
     pub fn is_css(&self, n: Id) -> bool { matches!(self.tag(n), "style" | "link") }
-    pub fn has_css(&self, n: Id) -> bool { self.is_css(n) || self.children(n).iter().any(|&c| self.has_css(c)) }
+    pub fn has_css(&self, n: Id) -> bool { self.is_css(n) || self.shadow.contains_key(&n) || self.children(n).iter().any(|&c| self.has_css(c)) }
     fn touch(&mut self, p: Id, c: Id) { self.ver += 1; if self.is_css(p) || self.has_css(c) { self.css += 1; } }
     pub fn append(&mut self, p: Id, c: Id) { self.nodes[c as usize].parent = p; self.nodes[p as usize].children.push(c); self.touch(p, c); }
     pub fn insert_before(&mut self, p: Id, c: Id, before: Id) {
@@ -52,7 +55,23 @@ impl Dom {
     }
     pub fn set_text(&mut self, n: Id, s: String) { if let Data::Text(t) | Data::Comment(t) = &mut self.nodes[n as usize].data { *t = s; self.ver += 1; if let Some(p) = self.parent(n) { if self.is_css(p) { self.css += 1; } } } }
     /// Освобождает отсоединённое дерево целиком
-    pub fn release(&mut self, r: Id) { let mut v = self.descendants(r); v.push(r); for n in v { self.nodes[n as usize] = Node { parent: NONE, children: vec![], data: Data::Free }; self.free.push(n); } }
+    pub fn release(&mut self, r: Id) { if let Data::Free = self.nodes[r as usize].data { return; } let mut v = self.descendants(r); v.push(r); for n in v { if let Some(h) = self.hosts.remove(&n) { self.shadow.remove(&h); } if let Some((s, _)) = self.shadow.remove(&n) { self.hosts.remove(&s); self.release(s); } self.nodes[n as usize] = Node { parent: NONE, children: vec![], data: Data::Free }; self.free.push(n); } }
+    /// Родитель в дереве отображения
+    pub fn up(&self, n: Id) -> Option<Id> { let p = self.parent(n)?; if self.hosts.is_empty() { return Some(p); } if self.shadow.contains_key(&p) { return self.slot_of(n); } Some(self.hosts.get(&p).copied().unwrap_or(p)) }
+    /// Дети в дереве отображения: у хозяина — теневое дерево, у <slot> — вставленные в него узлы
+    pub fn kids(&self, n: Id) -> Cow<'_, [Id]> { if !self.hosts.is_empty() { if let Some(r) = self.shadow.get(&n) { return self.children(r.0).into(); } if self.tag(n) == "slot" { let v = self.assigned(n); if !v.is_empty() { return v.into(); } } } self.children(n).into() }
+    fn slots(&self, root: Id) -> impl Iterator<Item = Id> + '_ { self.descendants(root).into_iter().filter(|&s| self.tag(s) == "slot") }
+    /// <slot>, в который попадает ребёнок хозяина
+    pub fn slot_of(&self, n: Id) -> Option<Id> { let r = self.shadow.get(&self.parent(n)?)?.0; if !matches!(self.node(n).data, Data::Element { .. } | Data::Text(_)) { return None; } let k = self.attr(n, "slot").unwrap_or(""); self.slots(r).find(|&s| self.attr(s, "name").unwrap_or("") == k) }
+    pub fn assigned(&self, s: Id) -> Vec<Id> { let r = self.root_of(s); let Some(&h) = self.hosts.get(&r) else { return vec![] }; let k = self.attr(s, "name").unwrap_or(""); if self.slots(r).find(|&x| self.attr(x, "name").unwrap_or("") == k) != Some(s) { return vec![]; } self.children(h).iter().copied().filter(|&c| matches!(self.node(c).data, Data::Element { .. } | Data::Text(_)) && self.attr(c, "slot").unwrap_or("") == k).collect() }
+    pub fn attach(&mut self, h: Id, closed: bool) -> Id { let r = self.create(Data::Fragment); self.shadow.insert(h, (r, closed)); self.hosts.insert(r, h); self.ver += 1; self.css += 1; r }
+    /// Теневые деревья, записанные в разметке: <template shadowrootmode>
+    pub fn declare(&mut self) { let l: Vec<Id> = self.descendants(0).into_iter().filter(|&n| self.tag(n) == "template" && self.attr(n, "shadowrootmode").is_some()).collect(); for t in l { let Some(h) = self.parent(t).filter(|p| self.is_element(*p) && !self.shadow.contains_key(p)) else { continue }; let r = self.attach(h, self.attr(t, "shadowrootmode") == Some("closed")); for c in self.children(t).to_vec() { self.remove(c); self.append(r, c); } self.remove(t); } }
+    /// Корень с учётом теневых деревьев; 0 — узел показан в документе
+    pub fn top(&self, n: Id) -> Id { let mut r = self.root_of(n); while let Some(&h) = self.hosts.get(&r) { r = self.root_of(h); } r }
+    pub fn live(&self, n: Id) -> bool { self.top(n) == 0 }
+    /// Узел и все его предки-элементы, начиная с самого узла
+    pub fn line(&self, n: Option<Id>) -> Vec<Id> { let (mut v, mut x) = (vec![], n); while let Some(i) = x { if self.is_element(i) { v.push(i); } x = self.up(i); } v }
     pub fn root_of(&self, mut n: Id) -> Id { while let Some(p) = self.parent(n) { n = p; } n }
     /// Следующий узел в порядке обхода, не выходя за пределы root
     pub fn next(&self, n: Id, root: Id) -> Option<Id> { if let Some(&c) = self.children(n).first() { return Some(c); } self.skip(n, root) }

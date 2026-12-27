@@ -1,0 +1,30 @@
+<!doctype html><title>идёт</title><style>#h{width:50px;height:50px}#h:hover{width:70px}#t{width:100px;transition:width .1s linear}#t.b{width:200px}#g{display:grid;grid-template-rows:auto 0fr}#s{height:40px;overflow:auto}#k{animation:q .1s}@keyframes q{from{opacity:0}}</style><body>
+<div id=g><p>раз</p><div>два</div></div><div id=t></div><div id=k></div><div id=s><div style="height:500px"></div></div><div id=host><template shadowrootmode=open><style>:host{display:block;width:123px}</style><slot></slot></template><b id=in>свет</b></div><canvas id=c width=10 height=10></canvas>
+<script>
+// Возможности версии 0.4: каждая проверка обязана закончиться сама
+const I=0x7f,J=0x7e,F=0x7d,D=0x7c;
+const leb=n=>{const o=[];n>>>=0;do{let b=n&127;n>>>=7;o.push(n?b|128:b)}while(n);return o};
+const sleb=v=>{v=BigInt(v);const o=[];for(;;){const b=Number(v&127n);v>>=7n;if(v===0n&&!(b&64)||v===-1n&&b&64){o.push(b);return o}o.push(b|128)}};
+const str=s=>[...leb(s.length),...[...s].map(c=>c.charCodeAt())],vec=l=>[...leb(l.length),...l.flat()],sec=(i,b)=>[i,...leb(b.length),...b];
+// fns:[params,results,locals,code]
+const mod=(fns,o={})=>{const types=fns.map(f=>[0x60,...vec(f[0].map(x=>[x])),...vec(f[1].map(x=>[x]))]);const imp=o.imp??[];const k=imp.length;const all=[...imp.map(i=>[0x60,...vec(i[2].map(x=>[x])),...vec(i[3].map(x=>[x]))]),...types];
+return new Uint8Array([0,97,115,109,1,0,0,0,...sec(1,vec(all)),...(k?sec(2,vec(imp.map((i,n)=>[...str(i[0]),...str(i[1]),0,n]))):[]),...sec(3,vec(fns.map((_,i)=>leb(i+k)))),...(o.table?sec(4,[1,0x70,0,...leb(o.table)]):[]),...sec(5,[1,1,1,4]),...sec(6,vec([[I,1,0x41,...sleb(5),0x0b],[J,1,0x42,...sleb(-7),0x0b]])),...sec(7,vec([...fns.map((_,i)=>[...str('f'+i),0,...leb(i+k)]),[...str('m'),2,0]])),...(o.elem?sec(9,[1,0,0x41,0,0x0b,...vec(o.elem.map(e=>leb(e+k)))]):[]),...sec(10,vec(fns.map(f=>{const b=[...vec(f[2].map(t=>[1,t])),...f[3],0x0b];return[...leb(b.length),...b]}))),...sec(11,[1,0,0x41,16,0x0b,...str('hello wasm')])])};
+const inst=(b,i)=>new WebAssembly.Instance(new WebAssembly.Module(b),i).exports;
+const bad=[],eq=(n,a,b)=>{a=String(a);b=String(b);if(a!==b)bad.push(n+': '+a+' вместо '+b)},ev=(o,n)=>new Promise(r=>o.addEventListener(n,r,{once:true}));
+const blob=s=>URL.createObjectURL(new Blob([s],{type:'text/javascript'}));
+const tests={
+сетка(){eq('0fr',Number.isFinite(g.offsetHeight)&&g.offsetHeight<200,true)},
+async переход(){t.offsetWidth;const e=ev(t,'transitionend');t.classList.add('b');eq('начало',t.offsetWidth<200,true);await e;eq('конец',t.offsetWidth,200)},
+async кадры(){const a=t.animate([{opacity:0},{opacity:1}],{duration:50});await a.finished;eq('состояние',a.playState,'finished')},
+async прокрутка(){const e=ev(s,'scroll');s.scrollTop=60;await e;eq('место',s.scrollTop,60)},
+закреплённое(){const a=document.createElement('div');a.style.cssText='position:fixed;left:5px;top:5px;width:50px;height:50px';a.innerHTML='<div style="position:fixed;left:20px;top:30px;right:0;bottom:0"></div>';document.body.append(a);const r=a.firstChild.getBoundingClientRect();eq('угол',[r.left,r.top,r.width,r.height],[20,30,innerWidth-20,innerHeight-30]);a.remove()},
+тень(){eq('ширина',host.offsetWidth,123);eq('корень',host.shadowRoot.mode,'open');eq('слот',host.shadowRoot.querySelector('slot').assignedElements()[0].id,'in');eq('скрыто',document.querySelector('slot'),null)},
+холст(){const x=c.getContext('2d');x.fillStyle='#ff0000';x.fillRect(0,0,5,10);eq('слева',x.getImageData(1,1,1,1).data,'255,0,0,255');eq('справа',x.getImageData(8,1,1,1).data,'0,0,0,0')},
+async рамка(){const f=document.createElement('iframe');const p=new Promise(r=>addEventListener('message',e=>r(e.data),{once:true}));f.srcdoc='<script>parent.postMessage("из рамки","*")<\/script>';document.body.append(f);eq('письмо',await p,'из рамки');f.remove()},
+async база(){const r=indexedDB.open('т',1);r.onupgradeneeded=()=>r.result.createObjectStore('s',{keyPath:'k'});await ev(r,'success');const x=r.result.transaction('s','readwrite'),o=x.objectStore('s');o.put({k:2,v:'б'});o.put({k:1,v:'а'});const q=o.getAll();await ev(x,'complete');eq('записи',q.result.map(z=>z.v),'а,б');r.result.close()},
+async поток(){const w=new Worker(blob('onmessage=e=>postMessage([e.data.a*2,typeof document,typeof window,new OffscreenCanvas(3,3).width])'));const p=ev(w,'message');w.postMessage({a:21});eq('ответ',(await p).data,'42,undefined,undefined,3');w.terminate();const z=new Worker(blob('for(;;);'));z.terminate();const y=new Worker(blob('throw new Error("ой")'));const e=await ev(y,'error');eq('ошибка',e.message.includes('ой'),true)},
+wasm(){const T=mod([[[I],[I],[],[0x20,0,0x41,2,0x48,0x04,I,0x20,0,0x05,0x20,0,0x41,1,0x6b,0x10,1,0x20,0,0x41,2,0x6b,0x10,1,0x6a,0x0b]],[[I],[I],[],[0x20,0,0x10,0]],[[D,D],[D],[],[0x20,0,0x20,1,0xa3]],[[I],[],[],[0x03,0x40,0x0c,0,0x0b]],[[I],[I],[],[0x20,0,0x28,0,0]]],{imp:[['e','h',[I],[I]]]});const x=inst(T,{e:{h:v=>v+.9}});eq('числа Фибоначчи',x.f0(15),610);eq('импорт',x.f1(4),4);eq('дробь',x.f2(1,-0),-Infinity);eq('память',new TextDecoder().decode(new Uint8Array(x.m.buffer,16,5)),'hello');let n='';try{x.f4(-4)}catch(e){n=e.name}eq('за границей',n,'RuntimeError');eq('мусор',WebAssembly.validate(new Uint8Array(9)),false)},
+async wasmВПотоке(){const w=new Worker(blob('onmessage=e=>WebAssembly.instantiate(e.data).then(r=>postMessage(r.instance.exports.f0(20,22)))'));const p=ev(w,'message');w.postMessage(mod([[[I,I],[I],[],[0x20,0,0x20,1,0x6a]]]));eq('сумма',(await p).data,42);w.terminate()}
+};
+(async()=>{for(const n in tests)try{await Promise.race([tests[n](),new Promise((_,r)=>setTimeout(r,4000,new Error('не дождались')))])}catch(e){bad.push(n+': '+e)}document.title=bad.length?'ПЛОХО '+bad.join(' | '):'ГОТОВО'})();
+</script>

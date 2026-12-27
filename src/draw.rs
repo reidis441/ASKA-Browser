@@ -50,7 +50,7 @@ impl App {
         let now = Instant::now(); let dt = (now - self.last).as_secs_f32().min(0.05); self.last = now; self.dirty = false;
         self.ui.start(dt, self.mouse);
         // Плавная прокрутка
-        { let t = &mut self.tabs[self.cur]; if t.sy != t.to { t.sy += (t.to - t.sy) * (1.0 - (-dt * 17.0).exp()); if (t.sy - t.to).abs() < 0.4 { t.sy = t.to; } else { self.ui.moving = true; } } if (t.sent - t.sy).abs() >= 1.0 || t.sy == t.to && t.sent != t.sy { t.sent = t.sy; if let Some(e) = &t.eng { e.send(aska::engine::Cmd::Scroll(t.sy)); } } }
+        { let t = &mut self.tabs[self.cur]; if t.sy != t.to { t.sy += (t.to - t.sy) * (1.0 - (-dt * 17.0).exp()); if (t.sy - t.to).abs() < 0.4 { t.sy = t.to; } else { self.ui.moving = true; } } if (t.sent - t.sy).abs() >= 1.0 || t.sy == t.to && t.sent != t.sy { t.sent = t.sy; if let Some(e) = &t.eng { e.send(aska::engine::Cmd::Scroll(t.sy)); } let m = self.mouse; self.hover_page(m); } }
         let v = self.view(); let start = self.tab().start();
         if start {
             if self.cfg.art && self.active { let (mx, my) = self.mouse; let look = if mx < -100.0 { (0.0, 0.0) } else { ((mx / self.w - 0.27) * 1.7, (my / self.hh - 0.45) * 1.8) }; self.art.step(dt, look); }
@@ -206,11 +206,11 @@ impl App {
         self.g.list(&l, vz, sy, caret);
         self.g.clip(vz);
         let dark = { let c = l.bg; ((c >> 24) + (c >> 16 & 255) + (c >> 8 & 255)) < 380 };
-        let mut mark = |a: Spot, b: Spot, c: u32, al: f32| { let (a, b) = if a <= b { (a, b) } else { (b, a) }; for i in a.0..=b.0.min(l.items.len().saturating_sub(1)) { let it = &l.items[i]; let Item::Text { r, text, font, .. } = &it.it else { continue }; let y = vz.y + r.y - if it.fixed { 0.0 } else { sy }; if y > vz.y + vz.h || y + r.h < vz.y { continue; } let x0 = if i == a.0 { self.g.caret_x(text, font, a.1) } else { 0.0 }; let x1 = if i == b.0 { self.g.caret_x(text, font, b.1) } else { r.w }; if x1 > x0 { self.g.fill(R::new(vz.x + r.x + x0, y, x1 - x0, r.h), 3.0, c, al); } } };
+        let mut mark = |a: Spot, b: Spot, c: u32, al: f32| { let (a, b) = if a <= b { (a, b) } else { (b, a) }; for i in a.0..=b.0.min(l.items.len().saturating_sub(1)) { let it = &l.items[i]; let Item::Text { r, text, font, .. } = &it.it else { continue }; let y = vz.y + r.y - l.off(it.layer, sy); if y > vz.y + vz.h || y + r.h < vz.y { continue; } let x0 = if i == a.0 { self.g.caret_x(text, font, a.1) } else { 0.0 }; let x1 = if i == b.0 { self.g.caret_x(text, font, b.1) } else { r.w }; if x1 > x0 { self.g.fill(R::new(vz.x + r.x + x0, y, x1 - x0, r.h), 3.0, c, al); } } };
         if let Some((a, b)) = sel { mark(a, b, if dark { 0x9fb8ffff } else { 0x3b6cffff }, 0.32); }
         for (i, h) in self.fhits.iter().enumerate() { mark(h.0, h.1, if i == self.fcur { 0xff9a2eff } else { 0xffe14dff }, if i == self.fcur { 0.55 } else { 0.38 }); }
         // Подсветка ссылки под курсором перетекает так же, как у кнопок
-        let link = if stale || self.menu.is_some() || self.hover != Hot::Page { None } else { self.phit.and_then(|i| l.hits.get(i)).filter(|h| matches!(h.kind, HitKind::Link(_)) || (matches!(h.kind, HitKind::Node(_)) && !h.edit)).map(|h| { let y = h.r.y - if h.fixed { 0.0 } else { sy }; R::new(vz.x + h.r.x - 4.0, vz.y + y - 2.0, h.r.w + 8.0, h.r.h + 4.0) }) };
+        let link = if stale || self.menu.is_some() || self.hover != Hot::Page { None } else { self.phit.and_then(|i| l.hits.get(i)).filter(|h| matches!(h.kind, HitKind::Link(_)) || (matches!(h.kind, HitKind::Node(_)) && !h.edit)).map(|h| { let y = h.r.y - l.off(h.layer, sy); R::new(vz.x + h.r.x - 4.0, vz.y + y - 2.0, h.r.w + 8.0, h.r.h + 4.0) }) };
         self.ui.glide(&self.g, "links", link.filter(|r| r.h < 160.0), 7.0, self.press == Hot::Page, if dark { WHITE } else { 0x2b4bffff }, 0.075);
         self.g.unclip(); self.g.set(root);
         // Полоса прокрутки

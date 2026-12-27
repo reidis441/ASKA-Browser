@@ -21,28 +21,21 @@ pub fn mat(m: M) -> Matrix3x2 { Matrix3x2 { M11: m[0], M12: m[1], M21: m[2], M22
 #[derive(Clone, Copy, PartialEq)]
 pub enum Al { L, C, R }
 
-struct Bmp { b: ID2D1Bitmap1, size: usize, used: u64, w: u32 }
+struct Bmp { b: ID2D1Bitmap1, size: usize, used: u64, w: u32, ver: u64 }
 
 pub struct Gfx {
     pub dc: ID2D1DeviceContext, pub d2: ID2D1Factory1, pub dw: IDWriteFactory, pub dev: ID3D11Device, swap: Option<IDXGISwapChain1>, target: Option<ID2D1Bitmap1>,
     pub brush: ID2D1SolidColorBrush, round: ID2D1StrokeStyle, dash: ID2D1StrokeStyle, dot: ID2D1StrokeStyle,
     formats: HashMap<FontKey, IDWriteTextFormat>, texts: HashMap<u64, (IDWriteTextLayout, u64)>, geoms: HashMap<(usize, bool), (Arc<str>, ID2D1PathGeometry, u64)>, bmps: HashMap<u64, Bmp>,
-    pub want: Vec<(Arc<Img>, u32, u32)>, asked: HashMap<u64, u32>, pub frame: u64, pub scale: f32, pub base: M, /// кадр на каждое N-е обновление экрана
+    pub want: Vec<(Arc<Img>, u32, u32)>, asked: HashMap<u64, u32>, pub frame: u64, pub scale: f32, nest: u32, pub base: M, /// кадр на каждое N-е обновление экрана
     pub interval: u32,
 }
 
-/// Построитель контура
-pub struct Pb { pub s: ID2D1GeometrySink, open: bool }
-impl Pb {
-    pub fn mv(&mut self, x: f32, y: f32) { self.fin(false); unsafe { self.s.BeginFigure(pt(x, y), D2D1_FIGURE_BEGIN_FILLED); } self.open = true; }
-    pub fn ln(&mut self, x: f32, y: f32) { unsafe { self.s.AddLine(pt(x, y)); } }
-    pub fn cb(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) { unsafe { self.s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(a, b), point2: pt(c, d), point3: pt(x, y) }); } }
-    pub fn qd(&mut self, a: f32, b: f32, x: f32, y: f32) { unsafe { self.s.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: pt(a, b), point2: pt(x, y) }); } }
-    pub fn arc(&mut self, rx: f32, ry: f32, rot: f32, large: bool, cw: bool, x: f32, y: f32) { unsafe { self.s.AddArc(&D2D1_ARC_SEGMENT { point: pt(x, y), size: D2D_SIZE_F { width: rx.abs(), height: ry.abs() }, rotationAngle: rot, sweepDirection: if cw { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE }, arcSize: if large { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } }); } }
-    pub fn rrect(&mut self, r: R, z: f32) { let (x1, y1) = (r.x + r.w, r.y + r.h); self.mv(r.x + z, r.y); self.ln(x1 - z, r.y); if z > 0.0 { self.arc(z, z, 0.0, false, true, x1, r.y + z); } self.ln(x1, y1 - z); if z > 0.0 { self.arc(z, z, 0.0, false, true, x1 - z, y1); } self.ln(r.x + z, y1); if z > 0.0 { self.arc(z, z, 0.0, false, true, r.x, y1 - z); } self.ln(r.x, r.y + z); if z > 0.0 { self.arc(z, z, 0.0, false, true, r.x + z, r.y); } self.fin(true); }
-    pub fn fin(&mut self, close: bool) { if self.open { unsafe { self.s.EndFigure(if close { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN }); } self.open = false; } }
+/// Перо: строит контур по командам
+pub trait Pen {
+    fn opened(&self) -> bool; fn mv(&mut self, x: f32, y: f32); fn ln(&mut self, x: f32, y: f32); fn cb(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32); fn qd(&mut self, a: f32, b: f32, x: f32, y: f32); fn arc(&mut self, rx: f32, ry: f32, rot: f32, large: bool, cw: bool, x: f32, y: f32); fn fin(&mut self, close: bool);
     /// Синтаксис атрибута d из SVG
-    pub fn svg(&mut self, d: &str) {
+    fn svg(&mut self, d: &str) {
         let b = d.as_bytes();
         let mut i = 0;
         let (mut x, mut y, mut sx, mut sy) = (0.0f32, 0.0, 0.0, 0.0);
@@ -65,7 +58,7 @@ impl Pb {
             let rel = cmd.is_ascii_lowercase();
             let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
             let c = cmd.to_ascii_uppercase();
-            if c != b'M' && c != b'Z' && !self.open { self.mv(x, y); }
+            if c != b'M' && c != b'Z' && !self.opened() { self.mv(x, y); }
             let ok: Option<()> = (|| {
                 macro_rules! n { () => { num(b, &mut i)? } }
                 match c {
@@ -88,6 +81,21 @@ impl Pb {
         }
         self.fin(false);
     }
+}
+/// Построитель контура
+pub struct Pb { pub s: ID2D1GeometrySink, open: bool }
+impl Pb {
+    pub fn new(s: ID2D1GeometrySink) -> Pb { Pb { s, open: false } }
+    pub fn rrect(&mut self, r: R, z: f32) { let (x1, y1) = (r.x + r.w, r.y + r.h); self.mv(r.x + z, r.y); self.ln(x1 - z, r.y); if z > 0.0 { self.arc(z, z, 0.0, false, true, x1, r.y + z); } self.ln(x1, y1 - z); if z > 0.0 { self.arc(z, z, 0.0, false, true, x1 - z, y1); } self.ln(r.x + z, y1); if z > 0.0 { self.arc(z, z, 0.0, false, true, r.x, y1 - z); } self.ln(r.x, r.y + z); if z > 0.0 { self.arc(z, z, 0.0, false, true, r.x + z, r.y); } self.fin(true); }
+}
+impl Pen for Pb {
+    fn opened(&self) -> bool { self.open }
+    fn mv(&mut self, x: f32, y: f32) { self.fin(false); unsafe { self.s.BeginFigure(pt(x, y), D2D1_FIGURE_BEGIN_FILLED); } self.open = true; }
+    fn ln(&mut self, x: f32, y: f32) { unsafe { self.s.AddLine(pt(x, y)); } }
+    fn cb(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) { unsafe { self.s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(a, b), point2: pt(c, d), point3: pt(x, y) }); } }
+    fn qd(&mut self, a: f32, b: f32, x: f32, y: f32) { unsafe { self.s.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: pt(a, b), point2: pt(x, y) }); } }
+    fn arc(&mut self, rx: f32, ry: f32, rot: f32, large: bool, cw: bool, x: f32, y: f32) { unsafe { self.s.AddArc(&D2D1_ARC_SEGMENT { point: pt(x, y), size: D2D_SIZE_F { width: rx.abs(), height: ry.abs() }, rotationAngle: rot, sweepDirection: if cw { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE }, arcSize: if large { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } }); } }
+    fn fin(&mut self, close: bool) { if self.open { unsafe { self.s.EndFigure(if close { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN }); } self.open = false; } }
 }
 
 impl Gfx {
@@ -115,7 +123,7 @@ impl Gfx {
             };
             let brush = dc.CreateSolidColorBrush(&col(0xffffffff, 1.0), None)?;
             let ss = |cap, ds| d2.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES1 { startCap: cap, endCap: cap, dashCap: cap, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 4.0, dashStyle: ds, dashOffset: 0.0, transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL }, None).and_then(|s| s.cast::<ID2D1StrokeStyle>());
-            let mut g = Gfx { round: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID)?, dash: ss(D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_DASH)?, dot: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DOT)?, dc, d2, dw: crate::text::factory()?, dev, swap, target: None, brush, formats: HashMap::new(), texts: HashMap::new(), geoms: HashMap::new(), bmps: HashMap::new(), want: vec![], asked: HashMap::new(), frame: 0, scale, interval: 1, base: crate::svg::ID };
+            let mut g = Gfx { nest: 0, round: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID)?, dash: ss(D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_DASH)?, dot: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DOT)?, dc, d2, dw: crate::text::factory()?, dev, swap, target: None, brush, formats: HashMap::new(), texts: HashMap::new(), geoms: HashMap::new(), bmps: HashMap::new(), want: vec![], asked: HashMap::new(), frame: 0, scale, interval: 1, base: crate::svg::ID };
             if g.swap.is_some() { g.bind()?; } else {
                 let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
                 let b = g.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &p)?;
@@ -219,11 +227,13 @@ impl Gfx {
     // ---------- Картинки ----------
 
     pub fn upload(&mut self, id: u64, p: &Pixels) {
-        unsafe { let pr = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, ..Default::default() }; if let Ok(b) = self.dc.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.data.as_ptr() as *const _), p.w * 4, &pr) { self.bmps.insert(id, Bmp { b, size: p.data.len(), used: self.frame, w: p.w }); } }
+        unsafe { let pr = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, ..Default::default() }; if let Ok(b) = self.dc.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.data.as_ptr() as *const _), p.w * 4, &pr) { self.bmps.insert(id, Bmp { b, size: p.data.len(), used: self.frame, w: p.w, ver: 0 }); } }
     }
     fn bitmap(&mut self, i: &Arc<Img>, w: f32, h: f32) -> Option<ID2D1Bitmap1> {
         let (tw, th) = ((w * self.scale).ceil().max(1.0) as u32, (h * self.scale).ceil().max(1.0) as u32);
         let f = self.frame;
+        // Холст: готовые пиксели, прежняя карта того же размера обновляется на месте
+        if let Some(p) = &i.raw { if let Some(b) = self.bmps.get_mut(&i.id) { let z = unsafe { b.b.GetPixelSize() }; if (z.width, z.height) == (p.w, p.h) { b.used = f; if b.ver != i.ver { b.ver = i.ver; unsafe { let _ = b.b.CopyFromMemory(None, p.data.as_ptr() as *const _, p.w * 4); } } return Some(b.b.clone()); } } self.upload(i.id, p); let b = self.bmps.get_mut(&i.id)?; b.ver = i.ver; return Some(b.b.clone()); }
         let have = self.bmps.get_mut(&i.id).map(|b| { b.used = f; (b.b.clone(), b.w) });
         let need = match &have { None => true, Some((_, bw)) => *bw < i.w && tw > bw + bw / 4 };
         if need && self.asked.get(&i.id).copied().unwrap_or(0) < tw { self.asked.insert(i.id, tw); self.want.push((i.clone(), tw, th)); }
@@ -239,20 +249,19 @@ impl Gfx {
         let root = self.base;
         let tr = |m: M, x: f32, y: f32| crate::svg::mul(m, [1.0, 0.0, 0.0, 1.0, x, y]);
         self.clip(view);
-        self.fill(view, 0.0, l.bg, 1.0);
+        if self.nest == 0 || !l.clear { self.fill(view, 0.0, l.bg, 1.0); }
         let scroll = tr(root, view.x, view.y - sy);
-        let fixed = tr(root, view.x, view.y);
-        let mut cur: (u32, bool, u8) = (0, false, 0); // клип, fixed, вид (0 нет, 1 прямоугольник, 2 слой)
+        let mut cur: (u32, u16, u8) = (0, 0, 0); // клип, слой, вид (0 нет, 1 прямоугольник, 2 слой)
         self.set(scroll);
         for it in &l.items {
-            let (a, b) = if it.fixed { (0.0, view.h) } else { (sy, sy + view.h) };
+            let o = l.off(it.layer, sy); let (a, b) = (o, o + view.h);
             if it.y1 < a || it.y0 > b { continue; }
             let cr = l.clips[it.clip as usize];
             if cr.0.w <= 0.0 || cr.0.h <= 0.0 { continue; }
-            if (it.clip, it.fixed) != (cur.0, cur.1) {
+            if (it.clip, it.layer) != (cur.0, cur.1) {
                 match cur.2 { 1 => self.unclip(), 2 => unsafe { self.dc.PopLayer() }, _ => {} }
-                cur = (it.clip, it.fixed, 0);
-                self.set(if it.fixed { fixed } else { scroll });
+                cur = (it.clip, it.layer, 0);
+                self.set(tr(root, view.x, view.y - o));
                 if it.clip != 0 {
                     if cr.1 > 3.0 && cr.0.w < 1e5 && cr.0.h < 1e6 {
                         unsafe { if let Ok(g) = self.d2.CreateRoundedRectangleGeometry(&rr(cr.0, cr.1)) { let g: ID2D1Geometry = g.cast().unwrap(); let p = D2D1_LAYER_PARAMETERS1 { contentBounds: rf(cr.0), geometricMask: std::mem::ManuallyDrop::new(Some(g)), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2::identity(), opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS1_NONE }; self.dc.PushLayer(&p, None); drop(std::mem::ManuallyDrop::into_inner(p.geometricMask)); cur.2 = 2; } }
@@ -260,6 +269,7 @@ impl Gfx {
                     if cur.2 == 0 { self.clip(cr.0); cur.2 = 1; }
                 }
             }
+            if let Item::Frame { r, list, sy } = &it.it { let b = tr(root, view.x, view.y - o); let old = std::mem::replace(&mut self.base, b); self.nest += 1; if self.nest < 8 { self.list(list, *r, *sy, caret); } self.nest -= 1; self.base = old; self.set(b); continue; }
             self.item(&it.it, it.alpha, caret);
         }
         match cur.2 { 1 => self.unclip(), 2 => unsafe { self.dc.PopLayer() }, _ => {} }
@@ -272,6 +282,7 @@ impl Gfx {
     }
     fn item(&mut self, i: &Item, a: f32, caret: bool) {
         match i {
+            Item::Frame { .. } => {}
             Item::Rect { r, c, rad } => if rad.iter().all(|x| x == &rad[0]) { self.fill(*r, rad[0], *c, a) } else if let Some(g) = self.round(*r, rad) { self.fill_path(&g, *c, a) },
             Item::Shadow { r, cut, c, rad, blur } => {
                 let n = (blur / 2.0).ceil().clamp(1.0, 10.0);

@@ -22,7 +22,7 @@ impl App {
     pub fn cursor(&self) -> PCWSTR {
         match self.hover {
             Hot::Addr | Hot::Search | Hot::Find | Hot::DlgField => IDC_IBEAM,
-            Hot::Page => match (&self.drag, self.phit, &self.tab().list) { (Drag::Select, ..) => IDC_IBEAM, (_, Some(i), Some(l)) => match l.hits.get(i) { Some(h) if h.edit || h.kind == HitKind::Text => IDC_IBEAM, Some(_) => IDC_HAND, None => IDC_ARROW }, _ => IDC_ARROW },
+            Hot::Page => match (&self.drag, self.phit, &self.tab().list) { (Drag::Select, ..) => IDC_IBEAM, (_, Some(i), Some(l)) => match l.hits.get(i) { Some(h) if h.edit || h.kind == HitKind::Text => IDC_IBEAM, Some(h) if h.kind == HitKind::Frame(false) => IDC_ARROW, Some(_) => IDC_HAND, None => IDC_ARROW }, _ => IDC_ARROW },
             Hot::None | Hot::Shade | Hot::Bar | Hot::Dlg => IDC_ARROW, _ => IDC_ARROW,
         }
     }
@@ -32,13 +32,13 @@ impl App {
         let old = self.phit;
         self.phit = None;
         let (x, y) = self.local(p); let t = self.tab();
-        if self.hover == Hot::Page && !t.stale { if let Some(l) = &t.list { self.phit = l.hits.iter().rposition(|h| { let q = if h.fixed { y } else { y + t.sy }; h.r.has(x, q) && l.clips.get(h.clip as usize).is_none_or(|c| c.0.has(x, q)) }); } }
+        if self.hover == Hot::Page && !t.stale { if let Some(l) = &t.list { self.phit = l.hits.iter().rposition(|h| { let q = y + l.off(h.layer, t.sy); h.r.has(x, q) && l.clips.get(h.clip as usize).is_none_or(|c| c.0.has(x, q)) }); } }
         if self.phit != old { self.dirty = true; }
         let on = self.hover == Hot::Page && self.menu.is_none() || self.held; let k = if on { Mouse::Move } else { Mouse::Leave };
-        if (on || self.inside) && self.tab().list.as_ref().is_some_and(|l| l.js && (l.moves || self.held)) { self.inside = on; let m = if self.held { 16 } else { 0 }; self.tell(k, p, 0, m, 1); }
+        if (on || self.inside) && self.tab().list.as_ref().is_some_and(|l| l.moves || l.js && self.held) { self.inside = on; let m = if self.held { 16 } else { 0 }; self.tell(k, p, 0, m, 1); }
     }
     /// Событие мыши для страницы со скриптами
-    fn tell(&self, k: Mouse, p: (f32, f32), b: u8, m: u8, n: u32) { let (x, y) = self.local(p); if let (Some(e), true) = (&self.tab().eng, self.tab().scripted) { e.send(Cmd::Mouse(k, x, y, b, m, n)); } }
+    fn tell(&self, k: Mouse, p: (f32, f32), b: u8, m: u8, n: u32) { let (x, y) = self.local(p); if let (Some(e), true) = (&self.tab().eng, self.held || self.tab().scripted || matches!(k, Mouse::Move | Mouse::Leave)) { e.send(Cmd::Mouse(k, x, y, b, m, n)); } }
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         let p = (x as f32 / self.g.scale, y as f32 / self.g.scale);
         if p == self.mouse { return; }
@@ -89,7 +89,7 @@ impl App {
             Hot::Tab(id) => { if let Some(i) = self.tabs.iter().position(|t| t.id == id) { if i != self.cur { self.switch(i); } self.press = h; let r = self.hots.iter().find(|q| q.0 == h).map(|q| q.1.x).unwrap_or(p.0); self.drag = Drag::Tab(id, p.0 - r, false); self.acts.push(WinAct::Capture(true)); } }
             Hot::Bar => { let v = self.view(); let t = self.tabm(); if let Some(l) = &t.list { let (track, thumb) = crate::draw::bar(v, l.h * t.zoom); let max = (l.h - v.h / t.zoom).max(1.0); let ty = track.y + t.sy / max * (track.h - thumb); let off = if p.1 >= ty && p.1 <= ty + thumb { p.1 - ty } else { thumb / 2.0 }; self.drag = Drag::Bar(off); self.acts.push(WinAct::Capture(true)); self.mouse = (-1.0, -1.0); self.mouse_move(x, y); } }
             Hot::Page => {
-                let live = self.tab().scripted; if live { self.held = true; self.tell(Mouse::Down, p, 0, bits(m), n); }
+                let live = self.tab().scripted; if live || self.framed() { self.held = true; self.tell(Mouse::Down, p, 0, bits(m), n); }
                 let on = self.phit.and_then(|i| self.tab().list.as_ref().and_then(|l| l.hits.get(i).cloned()));
                 let t = self.tabm(); if t.focus && !live && !matches!(&on, Some(h) if matches!(h.kind, HitKind::Node(_))) { if let Some(e) = &t.eng { e.send(Cmd::Blur); } }
                 if matches!(&on, Some(h) if h.kind != HitKind::Text) { return; }
@@ -108,7 +108,7 @@ impl App {
         let d = std::mem::replace(&mut self.drag, Drag::None);
         if !matches!(d, Drag::None) { self.acts.push(WinAct::Capture(false)); }
         let h = std::mem::replace(&mut self.press, Hot::None);
-        if std::mem::take(&mut self.held) { let p = self.mouse; self.tell(Mouse::Up, p, 0, bits(m), 1); if let Drag::None = d { self.dirty = true; return; } }
+        if self.held { let p = self.mouse; self.tell(Mouse::Up, p, 0, bits(m), 1); self.held = false; if let Drag::None = d { self.dirty = true; return; } }
         self.dirty = true;
         if let Drag::Select = d { let t = self.tabm(); if t.sel.is_some_and(|s| s.0 == s.1) { t.sel = None; } return; }
         if h != self.hover || h == Hot::None { return; }
@@ -135,7 +135,7 @@ impl App {
             Hot::FindNext => self.step_find(1), Hot::FindPrev => self.step_find(-1), Hot::FindX => { self.find = false; self.fhits.clear(); }
             Hot::Page => { let Some(k) = self.phit.and_then(|i| self.tab().list.as_ref().and_then(|l| l.hits.get(i)).map(|h| h.kind.clone())) else { return }; match k {
                 HitKind::Link(s) => if let Some(x) = Url::parse(&s) { if m.ctrl { self.open_bg(x); } else { let i = self.cur; self.follow(i, x, None); } },
-                HitKind::Node(n) => { if let Some(e) = &self.tab().eng { e.send(Cmd::Click(n)); } } HitKind::Text => {} } }
+                HitKind::Node(n) => { if let Some(e) = &self.tab().eng { e.send(Cmd::Click(n)); } } HitKind::Text | HitKind::Frame(_) => {} } }
             _ => {}
         }
     }
@@ -143,8 +143,9 @@ impl App {
     fn take(&mut self, i: usize, new: bool) { if i == 0 { let s = self.typed.clone(); self.enter(&s, new); } else if let Some(s) = self.sugg.get(i - 1).map(|s| s.0.clone()) { self.enter(&s, new); } }
     pub fn middle(&mut self, x: i32, y: i32) {
         self.mouse_move(x, y);
-        match self.hover { Hot::Tab(id) | Hot::TabX(id) => self.close(id), Hot::Tile(i) => { if let Some(x) = self.st.tiles.get(i).and_then(|t| Url::parse(&t.url)) { self.open_bg(x); } } Hot::Page => { if let Some(x) = self.link() { self.open_bg(x); } } Hot::Home => self.run(Do::New), _ => {} }
+        match self.hover { Hot::Tab(id) | Hot::TabX(id) => self.close(id), Hot::Tile(i) => { if let Some(x) = self.st.tiles.get(i).and_then(|t| Url::parse(&t.url)) { self.open_bg(x); } } Hot::Page => { if let Some(x) = self.link() { self.open_bg(x); } else if self.framed() { let p = self.mouse; self.held = true; self.tell(Mouse::Down, p, 1, 0, 1); self.tell(Mouse::Up, p, 1, 0, 1); self.held = false; } } Hot::Home => self.run(Do::New), _ => {} }
     }
+    fn framed(&self) -> bool { self.phit.and_then(|i| self.tab().list.as_ref()?.hits.get(i)).is_some_and(|h| matches!(h.kind, HitKind::Frame(_))) }
     pub fn link(&self) -> Option<Url> { let l = self.tab().list.as_ref()?; match &l.hits.get(self.phit?)?.kind { HitKind::Link(s) => Url::parse(s), _ => None } }
 
     // ---------- Меню ----------
@@ -283,7 +284,13 @@ impl App {
         if let Some(m) = &mut self.menu { let n = m.items.len().saturating_sub(crate::draw::ROWS); m.skip = (m.skip as i32 - d.signum() as i32 * 2).clamp(0, n as i32) as usize; self.dirty = true; return; }
         if ctrl { self.run(Do::Zoom(if d > 0.0 { 1 } else { -1 })); return; }
         if self.mouse.1 < STRIP && self.tabs.len() > 1 { return; }
-        self.scroll(-d * 120.0);
+        self.roll(0.0, -d * 120.0);
+    }
+    /// Прокрутка колесом: блок под курсором, а если ему некуда ехать — вся страница
+    pub fn roll(&mut self, dx: f32, dy: f32) {
+        let (x, y) = self.local(self.mouse); let t = self.tab(); let z = t.zoom;
+        if self.hover == Hot::Page && !t.stale { if let (Some(l), Some(e)) = (&t.list, &t.eng) { if l.wheel > 0 { e.send(Cmd::Roll(x, y, dx / z, dy / z, 0)); if l.wheel == 2 { return; } } if let Some(a) = l.area(x, y, t.sy, dx, dy) { e.send(Cmd::Wheel(a.node, dx / z, dy / z)); return; } } }
+        if dy != 0.0 { self.scroll(dy); }
     }
 
     // ---------- Выделение и поиск ----------
@@ -291,7 +298,7 @@ impl App {
     fn spot(&mut self, p: (f32, f32)) -> Option<Spot> {
         let (x, y) = self.local(p); let t = &self.tabs[self.cur]; let l = t.list.clone()?; let sy = t.sy;
         let mut best: Option<(f32, usize)> = None;
-        for (i, it) in l.items.iter().enumerate() { let Item::Text { r, .. } = &it.it else { continue }; let q = if it.fixed { y } else { y + sy }; let dy = (r.y - q).max(q - r.y - r.h).max(0.0); if dy > 400.0 { continue; } let dx = (r.x - x).max(x - r.x - r.w).max(0.0); let d = dy * 6.0 + dx; if best.is_none_or(|b| d < b.0) { best = Some((d, i)); } }
+        for (i, it) in l.items.iter().enumerate() { let Item::Text { r, .. } = &it.it else { continue }; let q = y + l.off(it.layer, sy); let dy = (r.y - q).max(q - r.y - r.h).max(0.0); if dy > 400.0 { continue; } let dx = (r.x - x).max(x - r.x - r.w).max(0.0); let d = dy * 6.0 + dx; if best.is_none_or(|b| d < b.0) { best = Some((d, i)); } }
         let i = best?.1; let Item::Text { r, text, font, ls, .. } = &l.items[i].it else { return None };
         Some((i, self.g.hit_text(text, font, *ls, x - r.x)))
     }
@@ -316,7 +323,7 @@ impl App {
         self.dirty = true;
     }
     pub fn step_find(&mut self, d: i32) { let n = self.fhits.len() as i32; if n > 0 { self.fcur = (self.fcur as i32 + d).rem_euclid(n) as usize; if let Some(l) = &self.tab().list { self.ffrom = l.items.get(self.fhits[self.fcur].0 .0).map(|i| i.y0).unwrap_or(0.0); } self.show_find(); } }
-    fn show_find(&mut self) { let v = self.view(); if let (Some(h), Some(l)) = (self.fhits.get(self.fcur).copied(), self.tab().list.clone()) { if let Some(it) = l.items.get(h.0 .0) { let t = self.tabm(); let vh = v.h / t.zoom; if !it.fixed && (it.y0 < t.to + 20.0 || it.y1 > t.to + vh - 40.0) { t.to = (it.y0 - vh * 0.35).clamp(0.0, (l.h - vh).max(0.0)); } } } self.dirty = true; }
+    fn show_find(&mut self) { let v = self.view(); if let (Some(h), Some(l)) = (self.fhits.get(self.fcur).copied(), self.tab().list.clone()) { if let Some(it) = l.items.get(h.0 .0) { let t = self.tabm(); let vh = v.h / t.zoom; if it.layer == 0 && (it.y0 < t.to + 20.0 || it.y1 > t.to + vh - 40.0) { t.to = (it.y0 - vh * 0.35).clamp(0.0, (l.h - vh).max(0.0)); } } } self.dirty = true; }
 }
 /// Клавиши-модификаторы, как их ждёт движок
 fn bits(m: Mods) -> u8 { m.ctrl as u8 | (m.shift as u8) << 1 | (m.alt as u8) << 2 }

@@ -151,16 +151,19 @@ pub enum Pseudo {
     Nth(i32, i32, bool, bool),
     OnlyChild(bool),
     Root, Empty, Link, Checked, Disabled, Enabled, PlaceholderShown,
-    Never, Scope,
+    Never, Scope, /// :hover, :active, :focus-within (номер цепочки); true — только сам элемент
+    State(u8, bool), FocusText, Attr(&'static str, bool),
     Not(Vec<Selector>), Is(Vec<Selector>), Has(Vec<(Comb, Selector)>),
-    Lang(String),
+    Lang(String), /// :host, :host(…), :host-context(…)
+    Host(Vec<Selector>, bool),
 }
 #[derive(Clone, Debug)]
 pub struct AttrSel { name: Box<str>, op: u8, val: Box<str>, ci: bool }
 #[derive(Clone, Debug, Default)]
 pub struct Compound { pub tag: Option<Box<str>>, pub id: Option<Box<str>>, pub classes: Vec<Box<str>>, pub attrs: Vec<AttrSel>, pub pseudo: Vec<Pseudo> }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Comb { Desc, Child, Next, Sibling }
+pub enum Comb { Desc, Child, Next, Sibling, /// ::slotted() и ::part(): слева — <slot> или хозяин теневого дерева
+    Slot, Part }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PseudoEl { None, Before, After, Marker, Placeholder }
 /// Части хранятся справа налево: parts[0] — сам элемент.
@@ -250,6 +253,8 @@ fn parse_selector(s: &str) -> Option<Selector> {
                     lx.i = (lx.i + 1).min(s.len());
                 }
                 any = true;
+                if el && n == "slotted" { let i = parse_selector(arg)?; if i.parts.len() != 1 { return None; } if cur.id.is_none() && cur.classes.is_empty() && cur.attrs.is_empty() && cur.pseudo.is_empty() { cur.tag = Some("slot".into()); } b += (i.spec >> 8) & 255; c += (i.spec & 255) + 1; parts.push((comb, std::mem::replace(&mut cur, i.parts.into_iter().next()?.1))); comb = Comb::Slot; continue; }
+                if el && n == "part" { parts.push((comb, std::mem::take(&mut cur))); for w in arg.split_ascii_whitespace() { cur.attrs.push(AttrSel { name: "part".into(), op: b'~', val: w.into(), ci: false }); } c += 1; comb = Comb::Part; continue; }
                 if el || matches!(n.as_str(), "before" | "after" | "first-line" | "first-letter") {
                     pe = match n.as_str() { "before" => PseudoEl::Before, "after" => PseudoEl::After, "marker" => PseudoEl::Marker, "placeholder" => PseudoEl::Placeholder, _ => return None };
                     c += 1;
@@ -266,6 +271,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
                         let (p, q) = parse_anb(x)?;
                         Pseudo::Nth(p, q, n.contains("last"), n.contains("type"))
                     }
+                    "host" | "host-context" => { let v = if arg.trim().is_empty() { vec![] } else { parse_selector_list(arg)? }; b += (maxspec(&v) >> 8) & 255; Pseudo::Host(v, n == "host-context") }
                     "root" => Pseudo::Root, "scope" => Pseudo::Scope, "empty" => Pseudo::Empty, "link" | "any-link" => Pseudo::Link,
                     "checked" => Pseudo::Checked, "disabled" => Pseudo::Disabled, "enabled" => Pseudo::Enabled, "placeholder-shown" => Pseudo::PlaceholderShown,
                     "lang" => Pseudo::Lang(arg.trim_matches(|c| c == '"' || c == '\'' || c == ' ').to_ascii_lowercase()),
@@ -281,7 +287,9 @@ fn parse_selector(s: &str) -> Option<Selector> {
                         }
                         Pseudo::Has(v)
                     }
-                    "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target" | "invalid" | "valid" | "required" | "optional" | "read-only" | "indeterminate" | "autofill" | "-webkit-autofill" | "fullscreen" | "popover-open" | "modal" | "open" | "user-invalid" | "default" | "out-of-range" => Pseudo::Never,
+                    "hover" => Pseudo::State(0, false), "active" => Pseudo::State(1, false), "focus-within" => Pseudo::State(2, false), "focus" => Pseudo::State(2, true), "focus-visible" => Pseudo::FocusText,
+                    "required" => Pseudo::Attr("required", true), "optional" => Pseudo::Attr("required", false), "open" => Pseudo::Attr("open", true), "read-only" => Pseudo::Attr("readonly", true),
+                    "visited" | "target" | "invalid" | "valid" | "indeterminate" | "autofill" | "-webkit-autofill" | "fullscreen" | "popover-open" | "modal" | "user-invalid" | "default" | "out-of-range" => Pseudo::Never,
                     _ => return None,
                 };
                 cur.pseudo.push(p);
@@ -318,6 +326,8 @@ fn elem_index(d: &Dom, n: Id, last: bool, of_type: bool) -> i32 {
     if last { for c in d.children(p).iter().rev() { if f(c, &mut k) { break; } } } else { for c in d.children(p) { if f(c, &mut k) { break; } } }
     k
 }
+/// Родитель; из теневого дерева наружу видит только :host
+fn over(d: &Dom, n: Id, cp: &Compound) -> Option<Id> { let p = d.parent(n)?; Some(if cp.host() { d.hosts.get(&p).copied().unwrap_or(p) } else { p }) }
 fn prev_el(d: &Dom, n: Id) -> Option<Id> {
     let p = d.parent(n)?;
     let ch = d.children(p);
@@ -353,10 +363,14 @@ impl Compound {
             Pseudo::Disabled => d.attr(n, "disabled").is_some(),
             Pseudo::Enabled => matches!(&**tag, "input" | "button" | "select" | "textarea") && d.attr(n, "disabled").is_none(),
             Pseudo::PlaceholderShown => d.attr(n, "placeholder").is_some() && d.attr(n, "value").unwrap_or("").is_empty(),
+            Pseudo::State(k, own) => { let c = &d.chain[*k as usize]; if *own { c.first() == Some(&n) } else { c.contains(&n) } }
+            Pseudo::FocusText => d.chain[2].first() == Some(&n) && matches!(&**tag, "input" | "textarea" | "select"),
+            Pseudo::Attr(a, on) => d.attr(n, a).is_some() == *on && (*on || matches!(&**tag, "input" | "select" | "textarea")),
+            Pseudo::Host(v, far) => d.shadow.contains_key(&n) && (v.is_empty() || v.iter().any(|s| s.matches(d, n)) || *far && { let mut x = d.up(n); let mut hit = false; while let Some(p) = x { if v.iter().any(|s| s.matches(d, p)) { hit = true; break; } x = d.up(p); } hit }),
             Pseudo::Never => false, Pseudo::Scope => { let s = SCOPE.with(|s| s.get()); if s == NONE || s == 0 { d.parent(n) == Some(0) } else { s == n } }
             Pseudo::Not(v) => !v.iter().any(|s| s.matches(d, n)),
             Pseudo::Is(v) => v.iter().any(|s| s.matches(d, n)),
-            Pseudo::Has(v) => v.iter().any(|(c, s)| match c {
+            Pseudo::Has(v) => v.iter().any(|(c, s)| match c { Comb::Slot | Comb::Part => false,
                 Comb::Desc => d.descendants(n).iter().any(|&x| s.matches(d, x)),
                 Comb::Child => d.children(n).iter().any(|&x| s.matches(d, x)),
                 Comb::Next | Comb::Sibling => {
@@ -370,16 +384,30 @@ impl Compound {
     }
 }
 
+impl Compound {
+    /// Составные селекторы, зависящие от наведения (0), нажатия (1) или фокуса (2)
+    /// Относится к хозяину теневого дерева
+    pub fn host(&self) -> bool { self.pseudo.iter().any(|p| matches!(p, Pseudo::Host(..))) }
+    pub fn live(&self, k: u8, o: &mut Vec<Compound>) {
+        let own = self.pseudo.iter().any(|p| matches!(p, Pseudo::State(x, _) if *x == k) || k == 2 && matches!(p, Pseudo::FocusText));
+        if own { let mut c = self.clone(); c.pseudo.retain(|p| !matches!(p, Pseudo::Not(_) | Pseudo::Is(_) | Pseudo::Has(_))); o.push(c); }
+        for p in &self.pseudo { match p { Pseudo::Not(v) | Pseudo::Is(v) | Pseudo::Host(v, _) => for s in v { s.live(k, o); }, Pseudo::Has(v) => for (_, s) in v { s.live(k, o); }, _ => {} } }
+    }
+}
+
 impl Selector {
+    pub fn live(&self, k: u8, o: &mut Vec<Compound>) { for (_, c) in &self.parts { c.live(k, o); } }
     pub fn matches(&self, d: &Dom, n: Id) -> bool { self.parts[0].1.matches(d, n) && self.rest(d, n, 0) }
     fn rest(&self, d: &Dom, n: Id, i: usize) -> bool {
         if i + 1 >= self.parts.len() { return true; }
         // parts[i+1].0 — комбинатор между parts[i+1] и parts[i]
         let (comb, cp) = &self.parts[i + 1];
         match comb {
-            Comb::Child => d.parent(n).map(|p| cp.matches(d, p) && self.rest(d, p, i + 1)).unwrap_or(false),
+            Comb::Child => over(d, n, cp).map(|p| cp.matches(d, p) && self.rest(d, p, i + 1)).unwrap_or(false),
             Comb::Next => prev_el(d, n).map(|p| cp.matches(d, p) && self.rest(d, p, i + 1)).unwrap_or(false),
-            Comb::Desc => { let mut x = d.parent(n); while let Some(p) = x { if cp.matches(d, p) && self.rest(d, p, i + 1) { return true; } x = d.parent(p); } false }
+            Comb::Slot => d.slot_of(n).is_some_and(|s| cp.matches(d, s) && self.rest(d, s, i + 1)),
+            Comb::Part => d.hosts.get(&d.root_of(n)).is_some_and(|&h| cp.matches(d, h) && self.rest(d, h, i + 1)),
+            Comb::Desc => { let mut x = over(d, n, cp); while let Some(p) = x { if cp.matches(d, p) && self.rest(d, p, i + 1) { return true; } x = over(d, p, cp); } false }
             Comb::Sibling => { let mut x = prev_el(d, n); while let Some(p) = x { if cp.matches(d, p) && self.rest(d, p, i + 1) { return true; } x = prev_el(d, p); } false }
         }
     }
@@ -399,7 +427,8 @@ pub struct Sheet {
     pub rules: Vec<Rule>,
     /// Условие и родительское условие
     pub media: Vec<(String, Option<usize>)>,
-    pub imports: Vec<String>,
+    pub imports: Vec<String>, pub faces: Vec<crate::webfont::Rule>, /// @keyframes: имя, условие media, кадры
+    pub frames: Vec<(Rc<str>, Option<usize>, Rc<crate::anim::Frames>)>,
     pub layers: Vec<String>,
 }
 
@@ -515,6 +544,8 @@ impl Sheet {
                         let m = self.media.len() - 1;
                         self.block(body, Some(m), layer, parent, depth + 1);
                     }
+                    "font-face" => { if self.faces.len() < 4000 { self.faces.extend(crate::webfont::rule(body)); } }
+                    "keyframes" | "-webkit-keyframes" => { if self.frames.len() < 4000 { let n = rest.trim().trim_matches(['"', '\'']); let l = frames(body); if !(name.starts_with('-') && self.frames.iter().any(|f| &*f.0 == n)) { self.frames.push((n.into(), media, Rc::new(l))); } } }
                     "scope" | "starting-style" => {}
                     _ => {}
                 }
@@ -541,6 +572,13 @@ impl Sheet {
     }
 }
 
+/// Кадры @keyframes по порядку: доля и правила
+fn frames(s: &str) -> crate::anim::Frames {
+    let (b, mut i, mut o) = (s.as_bytes(), 0, vec![]); while let Some(k) = s[i..].find('{') { let e = block_end(b, i + k + 1); let l: Rc<[Decl]> = parse_decls(&s[i + k + 1..e.max(i + k + 1)]).into(); for p in s[i..i + k].split(',') { let p = p.trim(); let p = match p.to_ascii_lowercase().as_str() { "from" => 0.0, "to" => 1.0, p => match p.strip_suffix('%').and_then(|p| p.trim().parse::<f32>().ok()) { Some(p) if (0.0..=100.0).contains(&p) => p / 100.0, _ => continue } }; o.push((p, l.clone())); } i = (e + 1).min(s.len()); if !s.is_char_boundary(i) || o.len() > 1000 { break; } }
+    o.sort_by(|a, b| a.0.total_cmp(&b.0)); o
+}
+/// «Показывать анимацию» выключено в настройках Windows
+fn still() -> bool { static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *S.get_or_init(|| { let mut on = windows::Win32::Foundation::BOOL(1); unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(windows::Win32::UI::WindowsAndMessaging::SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), Default::default()); } !on.as_bool() }) }
 pub fn supports(q: &str) -> bool {
     let l = q.to_ascii_lowercase();
     if let Some(r) = l.strip_prefix("not ") { return !supports(r.trim()); }
@@ -596,7 +634,7 @@ fn feature(x: &str, env: &Env) -> bool {
         "width" => v.is_empty() || mlen(v) == Some(env.vw),
         "orientation" => (v == "landscape") == (env.vw >= env.vh),
         "prefers-color-scheme" => v == if env.dark { "dark" } else { "light" },
-        "prefers-reduced-motion" => v != "no-preference", "prefers-contrast" => v == "no-preference", "prefers-reduced-transparency" => v == "no-preference",
+        "prefers-reduced-motion" => (v != "no-preference") == still(), "prefers-contrast" => v == "no-preference", "prefers-reduced-transparency" => v == "no-preference",
         "hover" | "any-hover" => v != "none", "pointer" | "any-pointer" => v != "coarse" && v != "none",
         "color" | "grid" => n == "color", "scripting" => v == if env.js { "enabled" } else { "none" }, "update" => v == "fast", "forced-colors" => v == "none", "display-mode" => v == "browser",
         "min-resolution" | "-webkit-min-device-pixel-ratio" | "min--moz-device-pixel-ratio" => mlen(v).map(|l| l <= 1.0).unwrap_or(false),

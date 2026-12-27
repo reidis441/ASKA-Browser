@@ -2,7 +2,8 @@
 use crate::style::Style;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use crate::webfont::{self, Web};
 use windows::core::*;
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -15,11 +16,13 @@ impl FontKey {
     pub fn px(&self) -> f32 { self.size as f32 / 64.0 }
 }
 
-pub fn factory() -> Result<IDWriteFactory> { unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) } }
+/// Одна на процесс: в ней зарегистрирован загрузчик шрифтов из памяти
+pub fn factory() -> Result<IDWriteFactory> { static F: OnceLock<Result<IDWriteFactory>> = OnceLock::new(); F.get_or_init(|| unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }).clone() }
 
 pub fn make_format(dw: &IDWriteFactory, k: &FontKey) -> Result<IDWriteTextFormat> {
     unsafe {
-        let f = dw.CreateTextFormat(&HSTRING::from(&*k.family), None, DWRITE_FONT_WEIGHT(k.weight as i32), if k.italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL }, DWRITE_FONT_STRETCH_NORMAL, k.px(), w!("ru-ru"))?;
+        let (w, s) = (DWRITE_FONT_WEIGHT(k.weight as i32), if k.italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL });
+        let f = match webfont::format(dw, k, w, s) { Some(f) => f, None => dw.CreateTextFormat(&HSTRING::from(&*webfont::system(&k.family)), None, w, s, DWRITE_FONT_STRETCH_NORMAL, k.px(), w!("ru-ru"))? };
         f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         Ok(f)
     }
@@ -41,6 +44,7 @@ pub struct Fonts {
     ids: HashMap<FontKey, usize>,
     list: Vec<FontData>,
     known: RefCell<HashMap<String, Option<Arc<str>>>>,
+    pub web: Web,
 }
 
 impl Fonts {
@@ -48,14 +52,19 @@ impl Fonts {
         let dw = factory()?;
         let mut c = None;
         unsafe { dw.GetSystemFontCollection(&mut c, false)?; }
-        Ok(Fonts { dw, coll: c.ok_or(Error::empty())?, ids: HashMap::new(), list: vec![], known: Default::default() })
+        Ok(Fonts { dw, coll: c.ok_or(Error::empty())?, ids: HashMap::new(), list: vec![], known: Default::default(), web: Web::default() })
     }
     fn exists(&self, n: &str) -> bool { unsafe { let (mut i, mut e) = (0u32, BOOL(0)); self.coll.FindFamilyName(&HSTRING::from(n), &mut i, &mut e).is_ok() && e.as_bool() } }
     /// Первое доступное в системе семейство из списка CSS.
     pub fn resolve(&self, l: &[String]) -> Arc<str> {
-        for n in l {
+        for (i, n) in l.iter().enumerate() {
             let n = n.trim();
             let low = n.to_ascii_lowercase();
+            if self.web.has(&low) {
+                // Правило из одних local() — просто другое имя системного шрифта
+                let al = self.web.local(&low); if !al.is_empty() { if let Some(n) = al.iter().find(|n| self.exists(n)) { return n.as_str().into(); } continue; }
+                let sys = webfont::system(&self.resolve(&l[i + 1..])); let none = format!("0\u{1}{low}"); return format!("\u{1}{}\u{1}{sys}", self.web.key(&low).unwrap_or(&none)).into();
+            }
             let mapped = match low.as_str() {
                 "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" | "blinkmacsystemfont" | "emoji" => "Segoe UI", "serif" | "ui-serif" | "times" => "Times New Roman", "monospace" | "ui-monospace" | "menlo" | "monaco" | "sfmono-regular" => "Consolas",
                 "helvetica" | "helvetica neue" => "Arial", "cursive" => "Comic Sans MS", "fantasy" => "Impact", "" => continue, _ => n,
@@ -70,12 +79,14 @@ impl Fonts {
     pub fn id(&mut self, s: &Style) -> usize { self.id_key(FontKey::of(s)) }
     pub fn id_key(&mut self, k: FontKey) -> usize {
         if let Some(&i) = self.ids.get(&k) { return i; }
+        let mut coll = self.coll.clone(); let mut name = k.family.to_string();
+        if let Some((key, sys)) = webfont::split(&k.family) { self.web.used.insert((webfont::shown(&k.family).to_string(), k.weight, k.italic)); if let Some(f) = webfont::find(key) { coll = f.coll; name = f.base; } else { name = sys.to_string(); } }
         let format = make_format(&self.dw, &k).or_else(|_| make_format(&self.dw, &FontKey { family: "Segoe UI".into(), ..k.clone() })).expect("системный шрифт недоступен");
         let (mut asc, mut desc, mut gap, mut xh) = (1.079, 0.251, 0.0, 0.5);
         unsafe {
             let (mut i, mut e) = (0u32, BOOL(0));
-            if self.coll.FindFamilyName(&HSTRING::from(&*k.family), &mut i, &mut e).is_ok() && e.as_bool() {
-                if let Ok(f) = self.coll.GetFontFamily(i).and_then(|f| f.GetFirstMatchingFont(DWRITE_FONT_WEIGHT(k.weight as i32), DWRITE_FONT_STRETCH_NORMAL, if k.italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL })) {
+            if coll.FindFamilyName(&HSTRING::from(&*name), &mut i, &mut e).is_ok() && e.as_bool() {
+                if let Ok(f) = coll.GetFontFamily(i).and_then(|f| f.GetFirstMatchingFont(DWRITE_FONT_WEIGHT(k.weight as i32), DWRITE_FONT_STRETCH_NORMAL, if k.italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL })) {
                     let mut m = DWRITE_FONT_METRICS::default();
                     f.GetMetrics(&mut m);
                     let u = m.designUnitsPerEm.max(1) as f32;
@@ -90,6 +101,8 @@ impl Fonts {
         self.list[i].space = self.measure(i, "\u{a0}");
         i
     }
+    /// Веб-шрифты изменились: прежние замеры не годятся
+    pub fn renew(&mut self) { self.ids.clear(); self.list.clear(); self.web.used.clear(); }
     pub fn get(&self, i: usize) -> &FontData { &self.list[i] }
     pub fn width(&mut self, i: usize, t: &str, ls: f32) -> f32 {
         if t.is_empty() { return 0.0; }

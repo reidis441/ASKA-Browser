@@ -19,10 +19,15 @@ fn data(u: &str) -> Option<String> { let (h, b) = u.split_once(',')?; let b = b.
 /// Есть ли на странице что выполнять
 pub fn needed(d: &Dom) -> bool { (1..d.nodes.len() as Id).any(|n| match &d.node(n).data { Data::Element { tag, attrs, .. } => (**tag == *"script" && matches!(bind::kind(d, n), 1 | 2)) || attrs.iter().any(|a| a.0.len() > 4 && a.0.starts_with("on")), _ => false }) }
 impl Page {
-    pub fn new(dom: Dom, view: Rc<RefCell<View>>, url: Url, base: Url, csp: bind::Csp, referrer: String, stop: Arc<AtomicU8>) -> Page {
-        let mut h = bind::Host::default(); h.page = true; h.dom = dom; h.view = Some(view); h.url = url; h.base = base.clone(); h.csp = csp; h.log = std::env::var_os("ASKA_JS_LOG").is_some();
+    pub fn new(dom: Dom, view: Rc<RefCell<View>>, url: Url, base: Url, csp: bind::Csp, frame: Option<crate::engine::frame::Frame>, referrer: String, stop: Arc<AtomicU8>) -> Page {
+        let mut h = bind::Host::default(); h.page = true; h.dom = dom; h.view = Some(view); h.url = url; h.base = base.clone(); h.csp = csp; h.frame = frame; h.log = std::env::var_os("ASKA_JS_LOG").is_some();
         let mut vm = Vm::new(h); vm.stop = Some(stop); vm.mods.base = base.to_string(); let d = vm.host.dollar.unwrap(); vm.set_s(d, "referrer", Value::s(&referrer));
         Page { vm, stage: 0, asks: vec![], sync: VecDeque::new(), defer: VecDeque::new(), late: vec![], mods: vec![], want: HashMap::new(), seq: 0, born: Instant::now(), loads: vec![], pics: HashMap::new(), scrolled: false, t: Duration::ZERO }
+    }
+    /// Фоновый скрипт: ни документа, ни раскладки
+    pub fn worker(url: Url, csp: bind::Csp, frame: Option<crate::engine::frame::Frame>, stop: Arc<AtomicU8>) -> Page {
+        let mut h = bind::Host::default(); h.page = true; h.worker = true; h.url = url.clone(); h.base = url.clone(); h.csp = csp; h.frame = frame; h.log = std::env::var_os("ASKA_JS_LOG").is_some(); let mut vm = Vm::new(h); vm.stop = Some(stop); vm.mods.base = url.to_string();
+        Page { vm, stage: 3, asks: vec![], sync: VecDeque::new(), defer: VecDeque::new(), late: vec![], mods: vec![], want: HashMap::new(), seq: 0, born: Instant::now(), loads: vec![], pics: HashMap::new(), scrolled: false, t: Duration::ZERO }
     }
     /// Раскладывает скрипты разметки по очередям
     pub fn begin(&mut self) { let mut n = Some(0); let mut v = vec![]; let d = &self.vm.host.dom; while let Some(x) = n { if d.tag(x) == "script" && bind::kind(d, x) > 0 { v.push(x); } n = d.next(x, 0); } // Карты импорта нужны до разбора первого модуля
@@ -53,13 +58,18 @@ impl Page {
     }
     /// Вход в JavaScript: лимит времени, затем микрозадачи и необработанные отказы
     pub fn enter<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
-        let t0 = Instant::now(); self.vm.limit(10_000); let r = f(&mut self.vm); let bad = self.vm.run_jobs(); for e in bad { self.vm.keep.push(e.clone()); let ok = js(&mut self.vm, "rejected", &[e.clone()]); if let Ok(Bool(true)) = ok { let s = self.vm.describe(&e); bind::log(&self.vm, &format!("Необработанный отказ: {s}")); } self.vm.keep.pop(); } let _ = self.vm.run_jobs(); self.collect(); self.t += t0.elapsed(); r
+        let t0 = Instant::now(); self.vm.limit(if self.vm.host.worker { 3_600_000 } else { 10_000 }); let r = f(&mut self.vm); let bad = self.vm.run_jobs(); for e in bad { self.vm.keep.push(e.clone()); let ok = js(&mut self.vm, "rejected", &[e.clone()]); if let Ok(Bool(true)) = ok { let s = self.vm.describe(&e); bind::log(&self.vm, &format!("Необработанный отказ: {s}")); } self.vm.keep.pop(); } let _ = self.vm.run_jobs(); self.collect(); self.t += t0.elapsed(); r
     }
     pub fn js(&mut self, name: &str, a: &[Value]) -> Value { self.enter(|vm| match js(vm, name, a) { Ok(v) => v, Err(e) => { report(vm, e); Undef } }) }
     pub fn node(&mut self, n: Option<Id>) -> Value { match n { Some(n) => wrap(&mut self.vm, n), None => Null } }
     pub fn fire(&mut self, n: Id, ty: &str) { let t = self.node(Some(n)); self.js("fire", &[t, Value::s(ty)]); }
     pub fn fire_up(&mut self, n: Id, ty: &str) { let t = self.node(Some(n)); let o = self.vm.object(); self.vm.keep.push(Obj(o)); self.vm.set_s(o, "bubbles", Bool(true)); self.js("fire", &[t, Value::s(ty), Obj(o)]); self.vm.keep.pop(); }
     pub fn focus_from(&mut self, n: Option<Id>, old: Option<Id>) { let (a, b) = (self.node(n), self.node(old)); self.js("focusFrom", &[a, b]); }
+    pub fn told(&mut self, n: u32, s: &str) { self.js("heard", &[Value::s(s), Num(n as f64)]); }
+    pub fn sock(&mut self, n: u32, s: crate::ws::Say) {
+        use crate::ws::Say; self.enter(|vm| { let k = vm.keep.len(); let a = match s { Say::Open(p) => vec![Num(0.0), Value::s(&p)], Say::Text(t) => vec![Num(1.0), Value::s(&t)], Say::Bin(b) => { let b = u8a(vm, b); vm.keep.push(b.clone()); vec![Num(2.0), b] } Say::Close(c, w, ok) => vec![Num(3.0), Num(c as f64), Value::s(&w), Bool(ok)] };
+            let mut v = vec![Num(n as f64)]; v.extend(a); let r = js(vm, "socked", &v); vm.keep.truncate(k); if let Err(e) = r { report(vm, e); } });
+    }
     pub fn input(&mut self, n: Id, data: Option<&str>, ty: &str) { let t = self.node(Some(n)); self.js("input", &[t, data.map(Value::s).unwrap_or(Null), Value::s(ty)]); }
     /// Есть ли наблюдатели видимости и размеров
     pub fn watching(&self) -> bool { self.vm.host.eyes }
@@ -106,7 +116,10 @@ impl Page {
     }
     pub fn next_timer(&self) -> Option<Instant> { self.vm.host.timers.keys().next().map(|k| k.0) }
     pub fn frame(&mut self) { let l = std::mem::take(&mut self.vm.host.raf); let t = Num(self.vm.host.t0.map(|t| t.elapsed().as_micros() as f64 / 1000.0).unwrap_or(0.0)); let k = self.vm.keep.len(); self.vm.keep.extend(l.iter().map(|x| x.1.clone())); for (_, f) in l { self.enter(|vm| { if let Err(e) = vm.call(&f, Undef, &[t.clone()]) { report(vm, e); } }); if self.vm.killed { break; } } self.vm.keep.truncate(k); }
-    pub fn mouse(&mut self, kind: &str, x: f32, y: f32, b: u8, m: u8) { if kind == "up" { self.vm.host.active = Some(Instant::now()); } self.js("mouse", &[Value::s(kind), Num(x as f64), Num(y as f64), Num(b as f64), Num(m as f64)]); }
+    /// false — страница обработала колесо сама
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, m: u8) -> bool { !matches!(self.js("wheel", &[Num(x as f64), Num(y as f64), Num(dx as f64), Num(dy as f64), Num(m as f64)]), Bool(false)) }
+    /// false — страница отменила нажатие: ни выделения, ни перетаскивания
+    pub fn mouse(&mut self, kind: &str, x: f32, y: f32, b: u8, m: u8) -> bool { if kind == "up" { self.vm.host.active = Some(Instant::now()); } let r = self.js("mouse", &[Value::s(kind), Num(x as f64), Num(y as f64), Num(b as f64), Num(m as f64)]); !matches!(r, Bool(false)) }
     /// true — страница не отменила действие по умолчанию
     pub fn key(&mut self, ty: &str, key: &str, code: &str, vk: u32, m: u8, rep: bool) -> bool { self.vm.host.active = Some(Instant::now()); !matches!(self.js("key", &[Value::s(ty), Value::s(key), Value::s(code), Num(vk as f64), Num(m as f64), Bool(rep)]), Bool(false)) }
     pub fn hears(&self, l: &[&str]) -> bool { l.iter().any(|x| self.vm.host.listen.contains(*x)) }
