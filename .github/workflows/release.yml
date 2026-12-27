@@ -1,0 +1,26 @@
+# Отправка тега vX.Y.Z собирает и публикует выпуск с aska.exe и ASKA-Setup.exe
+name: Выпуск
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Версия тега совпадает с Cargo.toml
+        shell: bash
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Тесты
+        run: cargo test --profile fast --lib
+      - name: Сборка
+        shell: pwsh
+        run: ./tools/release.ps1
+      - name: Публикация
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/aska.exe dist/ASKA-Setup.exe --verify-tag --title "ASKA ${GITHUB_REF_NAME#v}" --notes "Для установки скачайте и запустите ASKA-Setup.exe. Файл aska.exe — сам браузер, он работает и без установки. Нужна 64-разрядная Windows 10 или 11."
