@@ -1,0 +1,140 @@
+//! Данные пользователя в %LOCALAPPDATA%\ASKA. История, закладки, заметки и сессия шифруются DPAPI (ключ — учётная запись Windows).
+use crate::url::Url;
+use std::path::PathBuf;
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Security::Cryptography::*;
+use windows::Win32::UI::Shell::*;
+
+pub fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+pub fn known(f: &GUID) -> PathBuf { unsafe { SHGetKnownFolderPath(f, KF_FLAG_DEFAULT, HANDLE::default()).ok().and_then(|p| { let s = p.to_string().ok(); windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _)); s }).map(PathBuf::from).unwrap_or_default() } }
+pub fn dir() -> PathBuf { match std::env::var_os("ASKA_DATA") { Some(d) => d.into(), None => known(&FOLDERID_LocalAppData).join("ASKA") } }
+
+fn crypt(b: &[u8], enc: bool) -> Option<Vec<u8>> {
+    unsafe {
+        let i = CRYPT_INTEGER_BLOB { cbData: b.len() as u32, pbData: b.as_ptr() as *mut u8 };
+        let mut o = CRYPT_INTEGER_BLOB::default();
+        if enc { CryptProtectData(&i, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut o).ok()? } else { CryptUnprotectData(&i, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut o).ok()? }
+        let v = std::slice::from_raw_parts(o.pbData, o.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(o.pbData as _));
+        Some(v)
+    }
+}
+fn write(name: &str, b: &[u8]) { let d = dir(); let _ = std::fs::create_dir_all(&d); let t = d.join(format!("{name}~")); if std::fs::write(&t, b).is_ok() { let _ = std::fs::rename(&t, d.join(name)); } }
+fn secret(name: &str) -> String { std::fs::read(dir().join(name)).ok().and_then(|b| crypt(&b, false)).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default() }
+fn keep(name: &str, s: &str) { if let Some(b) = crypt(s.as_bytes(), true) { write(name, &b); } }
+fn flat(s: &str) -> String { s.replace(['\t', '\n', '\r'], " ") }
+
+pub const ENGINES: [(&str, &str, &str); 4] = [
+    ("DuckDuckGo", "https://html.duckduckgo.com/html/?q=", "Без слежки, работает быстрее всего"),
+    ("Brave Search", "https://search.brave.com/search?q=", "Собственный независимый индекс"),
+    ("Bing", "https://www.bing.com/search?q=", "Поиск Microsoft"),
+    ("Википедия", "https://ru.wikipedia.org/w/index.php?search=", "Поиск по статьям"),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cfg { pub engine: usize, pub dark: bool, pub block: bool, pub images: bool, pub history: bool, pub session: bool, pub art: bool, pub clock: bool, pub tiles: bool, pub updates: bool, pub dir: PathBuf, pub win: Option<(i32, i32, i32, i32, bool)> }
+impl Default for Cfg { fn default() -> Self { Cfg { engine: 0, dark: true, block: true, images: true, history: true, session: false, art: true, clock: true, tiles: true, updates: true, dir: known(&FOLDERID_Downloads), win: None } } }
+impl Cfg {
+    pub fn load() -> Cfg {
+        let mut c = Cfg::default();
+        for l in std::fs::read_to_string(dir().join("settings.txt")).unwrap_or_default().lines() {
+            let Some((k, v)) = l.split_once('=') else { continue };
+            if k == "engine" { c.engine = v.parse().ok().filter(|&n: &usize| n < ENGINES.len()).unwrap_or(0); }
+            else if k == "dir" { let p = PathBuf::from(v); if p.is_absolute() { c.dir = p; } }
+            else if k == "win" { let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect(); if n.len() == 5 && n[2] > 200 && n[3] > 200 { c.win = Some((n[0], n[1], n[2], n[3], n[4] == 1)); } }
+            else if let Some(b) = c.flag(k) { *b = v == "1"; }
+        }
+        c
+    }
+    pub fn flag(&mut self, k: &str) -> Option<&mut bool> { Some(match k { "dark" => &mut self.dark, "block" => &mut self.block, "images" => &mut self.images, "history" => &mut self.history, "session" => &mut self.session, "art" => &mut self.art, "clock" => &mut self.clock, "tiles" => &mut self.tiles, "updates" => &mut self.updates, _ => return None }) }
+    pub fn save(&self) {
+        let mut c = self.clone();
+        let mut o = format!("engine={}\ndir={}\n", self.engine, self.dir.display());
+        for k in ["dark", "block", "images", "history", "session", "art", "clock", "tiles", "updates"] { o += &format!("{k}={}\n", *c.flag(k).unwrap() as u8); }
+        if let Some(w) = self.win { o += &format!("win={},{},{},{},{}\n", w.0, w.1, w.2, w.3, w.4 as u8); }
+        write("settings.txt", o.as_bytes());
+    }
+    pub fn search(&self, q: &str) -> Url { Url::parse(&format!("{}{}", ENGINES[self.engine].1, crate::url::form_encode(q))).unwrap_or_default() }
+}
+
+#[derive(Clone, Debug)]
+pub struct Rec { pub url: String, pub title: String, pub time: u64 }
+fn recs(s: &str) -> Vec<Rec> { s.lines().filter_map(|l| { let mut p = l.splitn(3, '\t'); let time = p.next()?.parse().ok()?; let url = p.next()?.to_string(); Url::parse(&url).filter(|u| u.is_web())?; Some(Rec { time, url, title: p.next()?.to_string() }) }).collect() }
+fn dump(v: &[Rec]) -> String { v.iter().map(|r| format!("{}\t{}\t{}\n", r.time, flat(&r.url), flat(&r.title))).collect() }
+
+pub struct Store { pub hist: Vec<Rec>, pub marks: Vec<Rec>, pub tiles: Vec<Rec>, pub notes: String, dirty: bool }
+impl Store {
+    pub fn load() -> Store {
+        let t = secret("tiles.dat");
+        let tiles = if t.is_empty() { [("YouTube", "https://www.youtube.com/"), ("Telegram", "https://web.telegram.org/"), ("VK", "https://vk.com/"), ("GitHub", "https://github.com/")].map(|(t, u)| Rec { url: u.into(), title: t.into(), time: 0 }).to_vec() } else { recs(&t) };
+        Store { hist: recs(&secret("history.dat")), marks: recs(&secret("bookmarks.dat")), notes: secret("notes.dat"), tiles, dirty: false }
+    }
+    #[cfg(test)] pub fn load_empty() -> Store { Store { hist: vec![], marks: vec![], tiles: vec![], notes: String::new(), dirty: false } }
+    pub fn visit(&mut self, url: &Url, title: &str) {
+        let u = url.without_fragment().to_string();
+        if u.len() > 2000 { return; }
+        // Повтор той же страницы за последние полчаса не дублируется
+        let t = now();
+        if let Some(i) = self.hist.iter().rposition(|r| r.url == u).filter(|&i| t - self.hist[i].time < 1800) { self.hist.remove(i); }
+        self.hist.push(Rec { url: u, title: title.to_string(), time: t });
+        if self.hist.len() > 6000 { self.hist.drain(..500); }
+        self.dirty = true;
+    }
+    pub fn flush(&mut self) { if std::mem::take(&mut self.dirty) { keep("history.dat", &dump(&self.hist)); } }
+    pub fn clear_history(&mut self) { self.hist.clear(); self.dirty = false; let _ = std::fs::remove_file(dir().join("history.dat")); }
+    pub fn forget(&mut self, url: &str, time: u64) { self.hist.retain(|r| !(r.url == url && r.time == time)); self.dirty = true; }
+    pub fn marked(&self, u: &Url) -> bool { let s = u.without_fragment().to_string(); self.marks.iter().any(|r| r.url == s) }
+    /// true — добавлена, false — убрана
+    pub fn toggle_mark(&mut self, u: &Url, title: &str) -> bool {
+        let s = u.without_fragment().to_string();
+        let had = self.marks.iter().any(|r| r.url == s);
+        if had { self.marks.retain(|r| r.url != s); } else { self.marks.push(Rec { title: if title.is_empty() { u.display() } else { title.into() }, url: s, time: now() }); }
+        keep("bookmarks.dat", &dump(&self.marks));
+        !had
+    }
+    pub fn save_tiles(&self) { keep("tiles.dat", &if self.tiles.is_empty() { "\n".into() } else { dump(&self.tiles) }); }
+    pub fn save_notes(&mut self, s: &str) { self.notes = s.into(); keep("notes.dat", s); }
+    pub fn suggest(&self, q: &str) -> Vec<(String, String, bool)> {
+        let q = q.trim().to_lowercase();
+        if q.is_empty() { return vec![]; }
+        let words: Vec<&str> = q.split_whitespace().collect();
+        let mut o: Vec<(i64, String, String, bool)> = vec![];
+        let t = now();
+        let mut add = |r: &Rec, mark: bool| {
+            let u = Url::parse(&r.url).map(|u| u.display()).unwrap_or_default();
+            let (l, tl) = (u.to_lowercase(), r.title.to_lowercase());
+            if !words.iter().all(|w| l.contains(w) || tl.contains(w)) { return; }
+            let host = l.trim_start_matches("www.");
+            let mut s = if host.starts_with(&q) { 600 - host.len().min(300) as i64 } else if tl.starts_with(&q) { 200 } else { 0 };
+            s += if mark { 150 } else { 0 } + (100 - ((t - r.time.min(t)) / 86400).min(100) as i64);
+            if let Some(x) = o.iter_mut().find(|x| x.1 == r.url) { x.0 = x.0.max(s) + 12; x.3 |= mark; } else { o.push((s, r.url.clone(), r.title.clone(), mark)); }
+        };
+        for r in &self.marks { add(r, true); }
+        for r in self.hist.iter().rev().take(4000) { add(r, false); }
+        o.sort_by(|a, b| b.0.cmp(&a.0));
+        o.into_iter().take(6).map(|x| (x.1, x.2, x.3)).collect()
+    }
+}
+pub fn save_session(v: &[String]) { if v.is_empty() { let _ = std::fs::remove_file(dir().join("session.dat")); } else { keep("session.dat", &v.join("\n")); } }
+pub fn session() -> Vec<Url> { secret("session.dat").lines().filter_map(Url::parse).filter(|u| u.is_web()).take(60).collect() }
+/// Адреса восстановленных загрузок и отметка «уже спрашивали» не хранятся: загрузчик помнит их сам в файлах .aska.
+pub fn local_time(t: u64) -> (u32, u32, u32, u32, u32, u32) {
+    use windows::Win32::System::{SystemInformation::*, Time::*};
+    unsafe { let v = t * 10_000_000 + 116_444_736_000_000_000; let f = FILETIME { dwLowDateTime: v as u32, dwHighDateTime: (v >> 32) as u32 }; let mut u = SYSTEMTIME::default(); let mut l = SYSTEMTIME::default(); let _ = FileTimeToSystemTime(&f, &mut u); let _ = SystemTimeToTzSpecificLocalTime(None, &u, &mut l); let _ = GetLocalTime; (l.wYear as u32, l.wMonth as u32, l.wDay as u32, l.wDayOfWeek as u32, l.wHour as u32, l.wMinute as u32) }
+}
+pub fn date(t: u64) -> String { let l = local_time(t); let m = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"][(l.1.clamp(1, 12) - 1) as usize]; let d = ["Воскресенье", "Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота"][(l.3 % 7) as usize]; format!("{d}, {} {m}", l.2) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn crypt_round() { let e = crypt("секрет".as_bytes(), true).unwrap(); assert!(!e.windows(4).any(|w| w == &"секрет".as_bytes()[..4])); assert_eq!(crypt(&e, false).unwrap(), "секрет".as_bytes()); }
+    #[test] fn suggest_and_records() {
+        let r = |u: &str, t: &str| Rec { url: u.into(), title: t.into(), time: now() };
+        let v = vec![r("https://github.com/rust", "Rust\tна GitHub\n"), r("https://ru.wikipedia.org/", "Википедия")];
+        let b = recs(&dump(&v)); assert_eq!(b.len(), 2); assert_eq!(b[0].title, "Rust на GitHub ");
+        assert!(recs("1\tjavascript:alert(1)\tx\n1\taska://do/x\ty").is_empty());
+        let s = Store { hist: b, marks: vec![], tiles: vec![], notes: String::new(), dirty: false };
+        assert_eq!(s.suggest("git")[0].0, "https://github.com/rust"); assert_eq!(s.suggest("вики").len(), 1); assert!(s.suggest("нет такого").is_empty());
+    }
+}

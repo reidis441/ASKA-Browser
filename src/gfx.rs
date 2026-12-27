@@ -1,0 +1,373 @@
+//! Рисование через Direct2D: примитивы, текст, контуры, display list страниц.
+use crate::img::{Img, Pixels};
+use crate::paint::*;
+use crate::style::{BStyle, Color};
+use crate::svg::M;
+use crate::text::*;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use windows::core::*;
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::{Direct2D::Common::*, Direct2D::*, Direct3D::*, Direct3D11::*, DirectWrite::*, Dxgi::Common::*, Dxgi::*};
+
+pub fn col(c: Color, a: f32) -> D2D1_COLOR_F { D2D1_COLOR_F { r: (c >> 24) as f32 / 255.0, g: ((c >> 16) & 255) as f32 / 255.0, b: ((c >> 8) & 255) as f32 / 255.0, a: (c & 255) as f32 / 255.0 * a } }
+pub fn pt(x: f32, y: f32) -> D2D_POINT_2F { D2D_POINT_2F { x, y } }
+fn rf(r: R) -> D2D_RECT_F { D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h } }
+fn rr(r: R, a: f32) -> D2D1_ROUNDED_RECT { D2D1_ROUNDED_RECT { rect: rf(r), radiusX: a, radiusY: a } }
+pub fn mat(m: M) -> Matrix3x2 { Matrix3x2 { M11: m[0], M12: m[1], M21: m[2], M22: m[3], M31: m[4], M32: m[5] } }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Al { L, C, R }
+
+struct Bmp { b: ID2D1Bitmap1, size: usize, used: u64, w: u32 }
+
+pub struct Gfx {
+    pub dc: ID2D1DeviceContext, pub d2: ID2D1Factory1, pub dw: IDWriteFactory, pub dev: ID3D11Device, swap: Option<IDXGISwapChain1>, target: Option<ID2D1Bitmap1>,
+    pub brush: ID2D1SolidColorBrush, round: ID2D1StrokeStyle, dash: ID2D1StrokeStyle, dot: ID2D1StrokeStyle,
+    formats: HashMap<FontKey, IDWriteTextFormat>, texts: HashMap<u64, (IDWriteTextLayout, u64)>, geoms: HashMap<(usize, bool), (Arc<str>, ID2D1PathGeometry, u64)>, bmps: HashMap<u64, Bmp>,
+    pub want: Vec<(Arc<Img>, u32, u32)>, asked: HashMap<u64, u32>, pub frame: u64, pub scale: f32, pub base: M, /// кадр на каждое N-е обновление экрана
+    pub interval: u32,
+}
+
+/// Построитель контура
+pub struct Pb { pub s: ID2D1GeometrySink, open: bool }
+impl Pb {
+    pub fn mv(&mut self, x: f32, y: f32) { self.fin(false); unsafe { self.s.BeginFigure(pt(x, y), D2D1_FIGURE_BEGIN_FILLED); } self.open = true; }
+    pub fn ln(&mut self, x: f32, y: f32) { unsafe { self.s.AddLine(pt(x, y)); } }
+    pub fn cb(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) { unsafe { self.s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(a, b), point2: pt(c, d), point3: pt(x, y) }); } }
+    pub fn qd(&mut self, a: f32, b: f32, x: f32, y: f32) { unsafe { self.s.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: pt(a, b), point2: pt(x, y) }); } }
+    pub fn arc(&mut self, rx: f32, ry: f32, rot: f32, large: bool, cw: bool, x: f32, y: f32) { unsafe { self.s.AddArc(&D2D1_ARC_SEGMENT { point: pt(x, y), size: D2D_SIZE_F { width: rx.abs(), height: ry.abs() }, rotationAngle: rot, sweepDirection: if cw { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE }, arcSize: if large { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } }); } }
+    pub fn rrect(&mut self, r: R, z: f32) { let (x1, y1) = (r.x + r.w, r.y + r.h); self.mv(r.x + z, r.y); self.ln(x1 - z, r.y); if z > 0.0 { self.arc(z, z, 0.0, false, true, x1, r.y + z); } self.ln(x1, y1 - z); if z > 0.0 { self.arc(z, z, 0.0, false, true, x1 - z, y1); } self.ln(r.x + z, y1); if z > 0.0 { self.arc(z, z, 0.0, false, true, r.x, y1 - z); } self.ln(r.x, r.y + z); if z > 0.0 { self.arc(z, z, 0.0, false, true, r.x + z, r.y); } self.fin(true); }
+    pub fn fin(&mut self, close: bool) { if self.open { unsafe { self.s.EndFigure(if close { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN }); } self.open = false; } }
+    /// Синтаксис атрибута d из SVG
+    pub fn svg(&mut self, d: &str) {
+        let b = d.as_bytes();
+        let mut i = 0;
+        let (mut x, mut y, mut sx, mut sy) = (0.0f32, 0.0, 0.0, 0.0);
+        let (mut cx, mut cy) = (0.0f32, 0.0f32);
+        let mut cmd = b'M';
+        let mut prev = b' ';
+        fn num(b: &[u8], i: &mut usize) -> Option<f32> {
+            while *i < b.len() && (b[*i].is_ascii_whitespace() || b[*i] == b',') { *i += 1; }
+            let s = *i; let mut dot = false; let mut dig = false;
+            if *i < b.len() && matches!(b[*i], b'-' | b'+') { *i += 1; }
+            while *i < b.len() { match b[*i] { b'0'..=b'9' => { dig = true; *i += 1; } b'.' if !dot => { dot = true; *i += 1; } b'e' | b'E' if dig => { *i += 1; if *i < b.len() && matches!(b[*i], b'-' | b'+') { *i += 1; } dot = true; } _ => break } }
+            if !dig { *i = s; return None; }
+            std::str::from_utf8(&b[s..*i]).ok()?.parse().ok().filter(|v: &f32| v.is_finite())
+        }
+        fn flag(b: &[u8], i: &mut usize) -> Option<bool> { while *i < b.len() && (b[*i].is_ascii_whitespace() || b[*i] == b',') { *i += 1; } let c = *b.get(*i)?; *i += 1; Some(c == b'1') }
+        loop {
+            while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') { i += 1; }
+            if i >= b.len() { break; }
+            if b[i].is_ascii_alphabetic() { cmd = b[i]; i += 1; } else if matches!(cmd, b'z' | b'Z') { break; }
+            let rel = cmd.is_ascii_lowercase();
+            let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
+            let c = cmd.to_ascii_uppercase();
+            if c != b'M' && c != b'Z' && !self.open { self.mv(x, y); }
+            let ok: Option<()> = (|| {
+                macro_rules! n { () => { num(b, &mut i)? } }
+                match c {
+                    b'M' => { x = ox + n!(); y = oy + n!(); self.mv(x, y); sx = x; sy = y; cmd = if rel { b'l' } else { b'L' }; }
+                    b'L' => { x = ox + n!(); y = oy + n!(); self.ln(x, y); }
+                    b'H' => { x = ox + n!(); self.ln(x, y); }
+                    b'V' => { y = oy + n!(); self.ln(x, y); }
+                    b'C' => { let (a, d) = (ox + n!(), oy + n!()); cx = ox + n!(); cy = oy + n!(); x = ox + n!(); y = oy + n!(); self.cb(a, d, cx, cy, x, y); }
+                    b'S' => { let (a, d) = if matches!(prev, b'C' | b'S') { (2.0 * x - cx, 2.0 * y - cy) } else { (x, y) }; cx = ox + n!(); cy = oy + n!(); x = ox + n!(); y = oy + n!(); self.cb(a, d, cx, cy, x, y); }
+                    b'Q' => { cx = ox + n!(); cy = oy + n!(); x = ox + n!(); y = oy + n!(); self.qd(cx, cy, x, y); }
+                    b'T' => { if matches!(prev, b'Q' | b'T') { cx = 2.0 * x - cx; cy = 2.0 * y - cy; } else { cx = x; cy = y; } x = ox + n!(); y = oy + n!(); self.qd(cx, cy, x, y); }
+                    b'A' => { let (rx, ry, r) = (n!(), n!(), n!()); let (l, s) = (flag(b, &mut i)?, flag(b, &mut i)?); x = ox + n!(); y = oy + n!(); if rx == 0.0 || ry == 0.0 { self.ln(x, y) } else { self.arc(rx, ry, r, l, s, x, y) } }
+                    b'Z' => { self.fin(true); x = sx; y = sy; }
+                    _ => return None,
+                }
+                Some(())
+            })();
+            prev = c;
+            if ok.is_none() { break; }
+        }
+        self.fin(false);
+    }
+}
+
+impl Gfx {
+    pub fn new(hwnd: Option<HWND>, w: u32, h: u32, scale: f32) -> Result<Gfx> {
+        unsafe {
+            let mut dev = None;
+            let fl = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+            for t in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] { if D3D11CreateDevice(None, t, HMODULE::default(), fl, None, D3D11_SDK_VERSION, Some(&mut dev), None, None).is_ok() { break; } }
+            let dev: ID3D11Device = dev.ok_or(Error::from(E_FAIL))?;
+            let dxgi: IDXGIDevice1 = dev.cast()?;
+            let _ = dxgi.SetMaximumFrameLatency(1);
+            let d2: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dd = d2.CreateDevice(&dxgi)?;
+            dd.SetMaximumTextureMemory(48 << 20);
+            let dc = dd.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let swap = match hwnd {
+                Some(hw) => {
+                    let f: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+                    let d = DXGI_SWAP_CHAIN_DESC1 { Width: w.max(1), Height: h.max(1), Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, Scaling: DXGI_SCALING_NONE, SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD, AlphaMode: DXGI_ALPHA_MODE_IGNORE, ..Default::default() };
+                    let s = f.CreateSwapChainForHwnd(&dev, hw, &d, None, None)?;
+                    let _ = f.MakeWindowAssociation(hw, DXGI_MWA_NO_ALT_ENTER);
+                    Some(s)
+                }
+                None => None,
+            };
+            let brush = dc.CreateSolidColorBrush(&col(0xffffffff, 1.0), None)?;
+            let ss = |cap, ds| d2.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES1 { startCap: cap, endCap: cap, dashCap: cap, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 4.0, dashStyle: ds, dashOffset: 0.0, transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL }, None).and_then(|s| s.cast::<ID2D1StrokeStyle>());
+            let mut g = Gfx { round: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID)?, dash: ss(D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_DASH)?, dot: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DOT)?, dc, d2, dw: crate::text::factory()?, dev, swap, target: None, brush, formats: HashMap::new(), texts: HashMap::new(), geoms: HashMap::new(), bmps: HashMap::new(), want: vec![], asked: HashMap::new(), frame: 0, scale, interval: 1, base: crate::svg::ID };
+            if g.swap.is_some() { g.bind()?; } else {
+                let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
+                let b = g.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &p)?;
+                g.dc.SetTarget(&b);
+                g.target = Some(b);
+            }
+            Ok(g)
+        }
+    }
+    unsafe fn bind(&mut self) -> Result<()> {
+        let s: IDXGISurface = self.swap.as_ref().unwrap().GetBuffer(0)?;
+        let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, ..Default::default() };
+        let b = self.dc.CreateBitmapFromDxgiSurface(&s, Some(&p))?;
+        self.dc.SetTarget(&b);
+        self.target = Some(b);
+        Ok(())
+    }
+    pub fn resize(&mut self, w: u32, h: u32) -> Result<()> {
+        unsafe { self.dc.SetTarget(None); self.target = None; if let Some(s) = &self.swap { s.ResizeBuffers(0, w.max(1), h.max(1), DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?; } self.bind() }
+    }
+    pub fn begin(&mut self) { self.frame += 1; self.base = [self.scale, 0.0, 0.0, self.scale, 0.0, 0.0]; unsafe { self.dc.BeginDraw(); self.dc.SetTransform(&mat(self.base)); } }
+    pub fn end(&mut self, vsync: bool) -> Result<()> {
+        unsafe { self.dc.EndDraw(None, None)?; if let Some(s) = &self.swap { s.Present(if vsync { self.interval } else { 0 }, DXGI_PRESENT(0)).ok()?; } }
+        // Чистка кэшей: всё, что не рисовалось последние кадры
+        if self.frame % 64 == 0 { let f = self.frame; if self.texts.len() > 1200 { self.texts.retain(|_, v| f - v.1 < 32); } if self.geoms.len() > 600 { self.geoms.retain(|_, v| f - v.2 < 32); } }
+        let mut tot: usize = self.bmps.values().map(|b| b.size).sum();
+        while tot > 96 << 20 { let Some((&k, b)) = self.bmps.iter().min_by_key(|b| b.1.used) else { break }; if b.used == self.frame { break; } tot -= b.size; self.bmps.remove(&k); self.asked.remove(&k); }
+        Ok(())
+    }
+    /// Освобождает всё, что можно пересоздать (окно свёрнуто).
+    pub fn trim(&mut self) { self.texts.clear(); self.geoms.clear(); self.bmps.clear(); self.asked.clear(); unsafe { if let Ok(d) = self.dev.cast::<IDXGIDevice3>() { d.Trim(); } } }
+    pub fn set(&mut self, m: M) { self.base = m; unsafe { self.dc.SetTransform(&mat(m)); } }
+    pub fn color(&self, c: Color, a: f32) -> &ID2D1SolidColorBrush { unsafe { self.brush.SetColor(&col(c, a)); } &self.brush }
+    pub fn clear(&self, c: Color) { unsafe { self.dc.Clear(Some(&col(c, 1.0))); } }
+    pub fn fill(&self, r: R, rad: f32, c: Color, a: f32) { unsafe { let b = self.color(c, a); if rad <= 0.0 { self.dc.FillRectangle(&rf(r), b) } else { self.dc.FillRoundedRectangle(&rr(r, rad), b) } } }
+    pub fn stroke(&self, r: R, rad: f32, w: f32, c: Color, a: f32) { unsafe { self.dc.DrawRoundedRectangle(&rr(r.inset(w / 2.0), (rad - w / 2.0).max(0.0)), self.color(c, a), w, None); } }
+    pub fn circle(&self, x: f32, y: f32, r: f32, c: Color, a: f32) { unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: pt(x, y), radiusX: r, radiusY: r }, self.color(c, a)); } }
+    pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: Color, a: f32) { unsafe { self.dc.DrawLine(pt(x0, y0), pt(x1, y1), self.color(c, a), w, &self.round); } }
+    pub fn clip(&self, r: R) { unsafe { self.dc.PushAxisAlignedClip(&rf(r), D2D1_ANTIALIAS_MODE_ALIASED); } }
+    /// Маска произвольной формы (для редких мелких деталей: слой дороже прямоугольного клипа)
+    pub fn mask(&self, g: &ID2D1PathGeometry) { unsafe { let g: ID2D1Geometry = g.cast().unwrap(); let p = D2D1_LAYER_PARAMETERS1 { contentBounds: D2D_RECT_F { left: -1e6, top: -1e6, right: 1e6, bottom: 1e6 }, geometricMask: std::mem::ManuallyDrop::new(Some(g)), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2::identity(), opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS1_NONE }; self.dc.PushLayer(&p, None); drop(std::mem::ManuallyDrop::into_inner(p.geometricMask)); } }
+    pub fn unmask(&self) { unsafe { self.dc.PopLayer(); } }
+    pub fn unclip(&self) { unsafe { self.dc.PopAxisAlignedClip(); } }
+    pub fn path(&self, evenodd: bool, f: impl FnOnce(&mut Pb)) -> Option<ID2D1PathGeometry> {
+        unsafe { let g: ID2D1PathGeometry = self.d2.CreatePathGeometry().ok()?.cast().ok()?; let s = g.Open().ok()?; s.SetFillMode(if evenodd { D2D1_FILL_MODE_ALTERNATE } else { D2D1_FILL_MODE_WINDING }); let mut p = Pb { s, open: false }; f(&mut p); p.fin(false); p.s.Close().ok()?; Some(g) }
+    }
+    pub fn fill_path(&self, g: &ID2D1PathGeometry, c: Color, a: f32) { unsafe { self.dc.FillGeometry(g, self.color(c, a), None); } }
+    pub fn stroke_path(&self, g: &ID2D1PathGeometry, w: f32, c: Color, a: f32) { unsafe { self.dc.DrawGeometry(g, self.color(c, a), w, &self.round); } }
+    /// Контур из строки SVG с кэшированием
+    pub fn geom(&mut self, d: &Arc<str>, eo: bool) -> Option<ID2D1PathGeometry> {
+        let k = (Arc::as_ptr(d) as *const u8 as usize, eo);
+        let f = self.frame;
+        if let Some(g) = self.geoms.get_mut(&k) { g.2 = f; return Some(g.1.clone()); }
+        let g = self.path(eo, |p| p.svg(d))?;
+        self.geoms.insert(k, (d.clone(), g.clone(), f));
+        Some(g)
+    }
+    pub fn linear(&self, a: (f32, f32), b: (f32, f32), stops: &[(f32, Color)], al: f32) -> Option<ID2D1LinearGradientBrush> {
+        unsafe { let s: Vec<_> = stops.iter().map(|s| D2D1_GRADIENT_STOP { position: s.0, color: col(s.1, al) }).collect(); let c: ID2D1GradientStopCollection = self.dc.cast::<ID2D1RenderTarget>().ok()?.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?; self.dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(a.0, a.1), endPoint: pt(b.0, b.1) }, None, &c).ok() }
+    }
+    pub fn radial(&self, c: (f32, f32), r: (f32, f32), stops: &[(f32, Color)], al: f32) -> Option<ID2D1RadialGradientBrush> {
+        unsafe { let s: Vec<_> = stops.iter().map(|s| D2D1_GRADIENT_STOP { position: s.0, color: col(s.1, al) }).collect(); let k: ID2D1GradientStopCollection = self.dc.cast::<ID2D1RenderTarget>().ok()?.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?; self.dc.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: pt(c.0, c.1), gradientOriginOffset: pt(0.0, 0.0), radiusX: r.0.max(0.01), radiusY: r.1.max(0.01) }, None, &k).ok() }
+    }
+    pub fn fill_with(&self, r: R, rad: f32, b: &ID2D1Brush) { unsafe { if rad > 0.0 { self.dc.FillRoundedRectangle(&rr(r, rad), b) } else { self.dc.FillRectangle(&rf(r), b) } } }
+
+    pub fn stroke_with(&self, r: R, rad: f32, w: f32, b: &ID2D1Brush) { unsafe { self.dc.DrawRoundedRectangle(&rr(r.inset(w / 2.0), (rad - w / 2.0).max(0.0)), b, w, None); } }
+
+    // ---------- Текст ----------
+
+    pub fn layout(&mut self, t: &str, k: &FontKey, ls: f32) -> Option<IDWriteTextLayout> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (t, k, ls.to_bits()).hash(&mut h);
+        let h = h.finish();
+        let f = self.frame;
+        if let Some(l) = self.texts.get_mut(&h) { l.1 = f; return Some(l.0.clone()); }
+        if !self.formats.contains_key(k) { let m = make_format(&self.dw, k).ok()?; if self.formats.len() > 300 { self.formats.clear(); } self.formats.insert(k.clone(), m); }
+        let l = make_layout(&self.dw, &self.formats[k], t, ls).ok()?;
+        self.texts.insert(h, (l.clone(), f));
+        Some(l)
+    }
+    pub fn measure(&mut self, t: &str, k: &FontKey) -> (f32, f32) { self.layout(t, k, 0.0).map(|l| unsafe { let mut m = DWRITE_TEXT_METRICS::default(); let _ = l.GetMetrics(&mut m); (m.widthIncludingTrailingWhitespace, m.height) }).unwrap_or((0.0, 0.0)) }
+    pub fn draw_layout(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: Color, a: f32) { unsafe { self.dc.DrawTextLayout(pt(x, y), l, self.color(c, a), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT); } }
+    /// Однострочная надпись, по вертикали центрированная в прямоугольнике; лишнее скрывается плавным затуханием справа.
+    pub fn label(&mut self, t: &str, r: R, k: &FontKey, c: Color, a: f32, al: Al) -> f32 {
+        let (w, h) = self.measure(t, k);
+        let Some(l) = self.layout(t, k, 0.0) else { return 0.0 };
+        let y = r.y + (r.h - h) / 2.0;
+        if w <= r.w + 0.5 { let x = match al { Al::L => r.x, Al::C => r.x + (r.w - w) / 2.0, Al::R => r.x + r.w - w }; self.draw_layout(&l, x, y, c, a); return w; }
+        if r.w < 2.0 { return 0.0; }
+        let f = 22f32.min(r.w * 0.5);
+        if let Some(b) = self.linear((r.x + r.w - f, 0.0), (r.x + r.w, 0.0), &[(0.0, c), (1.0, c & 0xffffff00)], a) { self.clip(R::new(r.x, r.y - 4.0, r.w, r.h + 8.0)); unsafe { self.dc.DrawTextLayout(pt(r.x, y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE); } self.unclip(); }
+        r.w
+    }
+    /// Смещение символа по x внутри строки
+    pub fn caret_x(&mut self, t: &str, k: &FontKey, at: usize) -> f32 { let s: String = t.chars().take(at).collect(); if s.is_empty() { 0.0 } else { self.measure(&s, k).0 } }
+    pub fn hit_text(&mut self, t: &str, k: &FontKey, ls: f32, x: f32) -> usize {
+        let Some(l) = self.layout(t, k, ls) else { return 0 };
+        unsafe { let (mut tr, mut ins) = (BOOL(0), BOOL(0)); let mut m = DWRITE_HIT_TEST_METRICS::default(); if l.HitTestPoint(x, 2.0, &mut tr, &mut ins, &mut m).is_err() { return 0; } let u = m.textPosition as usize + if tr.as_bool() { m.length as usize } else { 0 }; let mut n = 0; for (i, c) in t.chars().enumerate() { if n >= u { return i; } n += c.len_utf16(); } t.chars().count() }
+    }
+
+    // ---------- Картинки ----------
+
+    pub fn upload(&mut self, id: u64, p: &Pixels) {
+        unsafe { let pr = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, ..Default::default() }; if let Ok(b) = self.dc.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.data.as_ptr() as *const _), p.w * 4, &pr) { self.bmps.insert(id, Bmp { b, size: p.data.len(), used: self.frame, w: p.w }); } }
+    }
+    fn bitmap(&mut self, i: &Arc<Img>, w: f32, h: f32) -> Option<ID2D1Bitmap1> {
+        let (tw, th) = ((w * self.scale).ceil().max(1.0) as u32, (h * self.scale).ceil().max(1.0) as u32);
+        let f = self.frame;
+        let have = self.bmps.get_mut(&i.id).map(|b| { b.used = f; (b.b.clone(), b.w) });
+        let need = match &have { None => true, Some((_, bw)) => *bw < i.w && tw > bw + bw / 4 };
+        if need && self.asked.get(&i.id).copied().unwrap_or(0) < tw { self.asked.insert(i.id, tw); self.want.push((i.clone(), tw, th)); }
+        have.map(|h| h.0)
+    }
+
+    pub fn image(&mut self, i: &Arc<Img>, r: R, rad: f32) { self.item(&Item::Image { r, dest: r, img: i.clone(), rad: [rad; 4], tile: (false, false) }, 1.0, false); }
+
+    // ---------- Страница ----------
+
+    /// Рисует видимую часть display list. view — область окна, sy — прокрутка.
+    pub fn list(&mut self, l: &List, view: R, sy: f32, caret: bool) {
+        let root = self.base;
+        let tr = |m: M, x: f32, y: f32| crate::svg::mul(m, [1.0, 0.0, 0.0, 1.0, x, y]);
+        self.clip(view);
+        self.fill(view, 0.0, l.bg, 1.0);
+        let scroll = tr(root, view.x, view.y - sy);
+        let fixed = tr(root, view.x, view.y);
+        let mut cur: (u32, bool, u8) = (0, false, 0); // клип, fixed, вид (0 нет, 1 прямоугольник, 2 слой)
+        self.set(scroll);
+        for it in &l.items {
+            let (a, b) = if it.fixed { (0.0, view.h) } else { (sy, sy + view.h) };
+            if it.y1 < a || it.y0 > b { continue; }
+            let cr = l.clips[it.clip as usize];
+            if cr.0.w <= 0.0 || cr.0.h <= 0.0 { continue; }
+            if (it.clip, it.fixed) != (cur.0, cur.1) {
+                match cur.2 { 1 => self.unclip(), 2 => unsafe { self.dc.PopLayer() }, _ => {} }
+                cur = (it.clip, it.fixed, 0);
+                self.set(if it.fixed { fixed } else { scroll });
+                if it.clip != 0 {
+                    if cr.1 > 3.0 && cr.0.w < 1e5 && cr.0.h < 1e6 {
+                        unsafe { if let Ok(g) = self.d2.CreateRoundedRectangleGeometry(&rr(cr.0, cr.1)) { let g: ID2D1Geometry = g.cast().unwrap(); let p = D2D1_LAYER_PARAMETERS1 { contentBounds: rf(cr.0), geometricMask: std::mem::ManuallyDrop::new(Some(g)), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2::identity(), opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS1_NONE }; self.dc.PushLayer(&p, None); drop(std::mem::ManuallyDrop::into_inner(p.geometricMask)); cur.2 = 2; } }
+                    }
+                    if cur.2 == 0 { self.clip(cr.0); cur.2 = 1; }
+                }
+            }
+            self.item(&it.it, it.alpha, caret);
+        }
+        match cur.2 { 1 => self.unclip(), 2 => unsafe { self.dc.PopLayer() }, _ => {} }
+        self.set(root);
+        self.unclip();
+    }
+    fn round(&self, r: R, rad: &[f32; 4]) -> Option<ID2D1PathGeometry> {
+        let [a, b, c, d] = *rad;
+        self.path(false, |p| { p.mv(r.x + a, r.y); p.ln(r.x + r.w - b, r.y); if b > 0.0 { p.arc(b, b, 0.0, false, true, r.x + r.w, r.y + b); } p.ln(r.x + r.w, r.y + r.h - c); if c > 0.0 { p.arc(c, c, 0.0, false, true, r.x + r.w - c, r.y + r.h); } p.ln(r.x + d, r.y + r.h); if d > 0.0 { p.arc(d, d, 0.0, false, true, r.x, r.y + r.h - d); } p.ln(r.x, r.y + a); if a > 0.0 { p.arc(a, a, 0.0, false, true, r.x + a, r.y); } p.fin(true); })
+    }
+    fn item(&mut self, i: &Item, a: f32, caret: bool) {
+        match i {
+            Item::Rect { r, c, rad } => if rad.iter().all(|x| x == &rad[0]) { self.fill(*r, rad[0], *c, a) } else if let Some(g) = self.round(*r, rad) { self.fill_path(&g, *c, a) },
+            Item::Shadow { r, cut, c, rad, blur } => {
+                let n = (blur / 2.0).ceil().clamp(1.0, 10.0);
+                for k in 0..n as i32 { let t = (k as f32 + 0.5) / n; let d = blur * 0.5 * (1.0 - 2.0 * t); let q = r.inset(-d); if q.w > 0.0 && q.h > 0.0 { let i = q.intersect(cut); let z = (rad + d).clamp(0.0, q.w.min(q.h) / 2.0); let y = rad.clamp(0.0, i.w.min(i.h) / 2.0);
+                    // По спецификации тень не видна под самим блоком
+                    if let Some(g) = self.path(true, |p| { for (q, z) in [(q, z), (i, y)] { if q.w > 0.0 && q.h > 0.0 { p.rrect(q, z); } } }) { self.fill_path(&g, *c, a / n); } } }
+            }
+            Item::Border { r, w, c, s, rad } => {
+                let same = w.iter().all(|x| x == &w[0]) && c.iter().all(|x| x == &c[0]) && s.iter().all(|x| x == &s[0]);
+                if same && (rad.iter().all(|x| x == &rad[0])) {
+                    let st = match s[0] { BStyle::Dashed => Some(self.dash.clone()), BStyle::Dotted => Some(self.dot.clone()), _ => None };
+                    let q = r.inset(w[0] / 2.0);
+                    unsafe { let b = self.color(c[0], a); if rad[0] > 0.0 { self.dc.DrawRoundedRectangle(&rr(q, (rad[0] - w[0] / 2.0).max(0.0)), b, w[0], st.as_ref()) } else { self.dc.DrawRectangle(&rf(q), b, w[0], st.as_ref()) } }
+                    return;
+                }
+                // Разные стороны: трапеции, чтобы работали «треугольники на рамках»
+                let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
+                let (ix0, iy0, ix1, iy1) = (x0 + w[3], y0 + w[0], x1 - w[1], y1 - w[2]);
+                let q = [[(x0, y0), (x1, y0), (ix1, iy0), (ix0, iy0)], [(x1, y0), (x1, y1), (ix1, iy1), (ix1, iy0)], [(x1, y1), (x0, y1), (ix0, iy1), (ix1, iy1)], [(x0, y1), (x0, y0), (ix0, iy0), (ix0, iy1)]];
+                for k in 0..4 {
+                    if w[k] <= 0.0 || c[k] & 255 == 0 || s[k] == BStyle::None { continue; }
+                    let one = (0..4).filter(|&j| w[j] > 0.0).count() == 1;
+                    if one || (w[k] <= 1.5) { let z = match k { 0 => R::new(x0, y0, r.w, w[0]), 1 => R::new(ix1, y0, w[1], r.h), 2 => R::new(x0, iy1, r.w, w[2]), _ => R::new(x0, y0, w[3], r.h) }; if matches!(s[k], BStyle::Dashed | BStyle::Dotted) { unsafe { let (p, e) = if k % 2 == 0 { (pt(z.x, z.y + z.h / 2.0), pt(z.x + z.w, z.y + z.h / 2.0)) } else { (pt(z.x + z.w / 2.0, z.y), pt(z.x + z.w / 2.0, z.y + z.h)) }; self.dc.DrawLine(p, e, self.color(c[k], a), w[k], if s[k] == BStyle::Dashed { &self.dash } else { &self.dot }); } } else { self.fill(z, 0.0, c[k], a); } continue; }
+                    if let Some(g) = self.path(false, |p| { p.mv(q[k][0].0, q[k][0].1); for v in &q[k][1..] { p.ln(v.0, v.1); } p.fin(true); }) { self.fill_path(&g, c[k], a); }
+                }
+            }
+            Item::Gradient { r, rad, angle, stops } => {
+                let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                let b: Option<ID2D1Brush> = match angle {
+                    Some(an) => { let t = an.to_radians(); let l = ((r.w * t.sin()).abs() + (r.h * t.cos()).abs()) / 2.0; let (dx, dy) = (t.sin() * l, -t.cos() * l); self.linear((cx - dx, cy - dy), (cx + dx, cy + dy), stops, a).and_then(|b| b.cast().ok()) }
+                    None => self.radial((cx, cy), (r.w * std::f32::consts::FRAC_1_SQRT_2, r.h * std::f32::consts::FRAC_1_SQRT_2), stops, a).and_then(|b| b.cast().ok()),
+                };
+                if let Some(b) = b { if rad.iter().all(|x| x == &rad[0]) { self.fill_with(*r, rad[0], &b) } else if let Some(g) = self.round(*r, rad) { unsafe { self.dc.FillGeometry(&g, &b, None) } } }
+            }
+            Item::Text { r, text, font, ls, c, deco, dc } => {
+                if let Some(l) = self.layout(text, font, *ls) { self.draw_layout(&l, r.x, r.y, *c, a); }
+                if *deco != 0 { let z = font.px(); let t = (z / 15.0).max(1.0).round(); let base = r.y + r.h * 0.8; for (bit, y) in [(1, base + z * 0.12), (2, base - z * 0.27), (4, r.y)] { if deco & bit != 0 { self.fill(R::new(r.x, y.round(), r.w, t), 0.0, *dc, a); } } }
+            }
+            Item::Image { r, dest, img, rad, tile } => {
+                let Some(b) = self.bitmap(img, dest.w, dest.h) else { return };
+                let s = unsafe { b.GetSize() };
+                let whole = (dest.w - r.w).abs() < 0.6 && (dest.h - r.h).abs() < 0.6;
+                if rad[0] <= 0.0 && !tile.0 && !tile.1 {
+                    unsafe { if !whole { self.clip(*r); } self.dc.DrawBitmap(&b, Some(&rf(*dest)), a, D2D1_INTERPOLATION_MODE_LINEAR, None, None); if !whole { self.unclip(); } }
+                } else {
+                    unsafe {
+                        let e = |t: bool| if t { D2D1_EXTEND_MODE_WRAP } else { D2D1_EXTEND_MODE_CLAMP };
+                        let m = Matrix3x2 { M11: dest.w / s.width, M12: 0.0, M21: 0.0, M22: dest.h / s.height, M31: dest.x, M32: dest.y };
+                        let area = R { x: if tile.0 { r.x } else { r.x.max(dest.x) }, y: if tile.1 { r.y } else { r.y.max(dest.y) }, w: if tile.0 { r.w } else { (r.x + r.w).min(dest.x + dest.w) - r.x.max(dest.x) }, h: if tile.1 { r.h } else { (r.y + r.h).min(dest.y + dest.h) - r.y.max(dest.y) } };
+                        if area.w <= 0.0 || area.h <= 0.0 { return; }
+                        if let Ok(br) = self.dc.CreateBitmapBrush(&b, Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: e(tile.0), extendModeY: e(tile.1), interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR }), Some(&D2D1_BRUSH_PROPERTIES { opacity: a, transform: m })) { self.fill_with(area, rad[0], &br.cast().unwrap()); }
+                    }
+                }
+            }
+            Item::Path { d, m, fill, stroke, sw, evenodd } => {
+                let Some(g) = self.geom(d, *evenodd) else { return };
+                let b = self.base;
+                self.set(crate::svg::mul(b, *m));
+                if let Some(c) = fill { self.fill_path(&g, *c, a); }
+                if let Some(c) = stroke { if *sw > 0.0 { self.stroke_path(&g, *sw, *c, a); } }
+                self.set(b);
+            }
+            Item::Caret { r, c } => if caret { self.fill(*r, 0.0, *c, a) },
+        }
+    }
+
+    /// Снимок цели рисования в PNG (для тестов).
+    pub fn save_png(&mut self, path: &str) -> Result<()> {
+        use windows::Win32::{Graphics::Imaging::*, System::Com::*};
+        unsafe {
+            let sz = self.target.as_ref().unwrap().GetPixelSize();
+            let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, ..Default::default() };
+            let b = self.dc.CreateBitmap(sz, None, 0, &p)?;
+            b.CopyFromBitmap(None, self.target.as_ref().unwrap(), None)?;
+            let m = b.Map(D2D1_MAP_OPTIONS_READ)?;
+            let mut px = vec![0u8; (sz.width * sz.height * 4) as usize];
+            for y in 0..sz.height as usize { let s = std::slice::from_raw_parts(m.bits.add(y * m.pitch as usize), sz.width as usize * 4); px[y * sz.width as usize * 4..][..s.len()].copy_from_slice(s); }
+            b.Unmap()?;
+            for p in px.chunks_exact_mut(4) { p[3] = 255; }
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let s = f.CreateStream()?;
+            s.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
+            let e = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            e.Initialize(&s, WICBitmapEncoderNoCache)?;
+            let mut fr = None; let mut bag = None;
+            e.CreateNewFrame(&mut fr, &mut bag)?;
+            let fr = fr.unwrap();
+            fr.Initialize(None)?;
+            fr.SetSize(sz.width, sz.height)?;
+            let mut pf = GUID_WICPixelFormat32bppBGRA;
+            fr.SetPixelFormat(&mut pf)?;
+            fr.WritePixels(sz.height, sz.width * 4, &px)?;
+            fr.Commit()?; e.Commit()?;
+            Ok(())
+        }
+    }
+}
+const PF: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
