@@ -9,7 +9,8 @@ const MAX: usize = 12; const DEEP: usize = 4;
 pub struct Frame { /// путь от главной страницы: "/3/7"
     pub path: String, /// страницы, в которые она вложена, от ближайшей к главной
     pub anc: Vec<Url>, /// песочница без своего источника
-    pub opaque: bool, pub deny: u8, pub name: String }
+    pub opaque: bool, /// не разрешён полный экран
+    pub nofull: bool, pub deny: u8, pub name: String }
 impl Frame {
     pub fn top(&self) -> Option<&Url> { self.anc.last() }
     /// Чужая для главной страницы: её cookies и хранилище отделены
@@ -70,7 +71,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
             let d = self.doc.as_ref().unwrap(); if d.kids.len() >= MAX { return; } let me = self.frame.clone().unwrap_or_default(); if me.anc.len() >= DEEP { return; }
             let id = d.page.as_ref().and_then(|p| p.vm.host.kids.get(&n).copied()).unwrap_or_else(next_id);
             let (deny, opaque) = d.dom.attr(n, "sandbox").map(denied).unwrap_or((0, false)); let mut anc = vec![if me.opaque { Url::parse("https://opaque.invalid/").unwrap() } else { d.url.clone() }]; anc.extend(me.anc.iter().cloned());
-            let f = Frame { path: format!("{}/{id}", me.path), anc, opaque: opaque || me.opaque, deny: deny | me.deny, name: d.dom.attr(n, "name").unwrap_or("").into() }; let still = d.dom.attr(n, "scrolling").is_some_and(|s| s.eq_ignore_ascii_case("no"));
+            let f = Frame { path: format!("{}/{id}", me.path), anc, opaque: opaque || me.opaque, nofull: me.nofull || d.dom.attr(n, "allowfullscreen").is_none() && !d.dom.attr(n, "allow").is_some_and(|a| a.contains("fullscreen")), deny: deny | me.deny, name: d.dom.attr(n, "name").unwrap_or("").into() }; let still = d.dom.attr(n, "scrolling").is_some_and(|s| s.eq_ignore_ascii_case("no"));
             let size = d.list.as_ref().and_then(|l| l.frames.iter().find(|x| x.0 == n)).map(|x| (x.1.w, x.1.h)).unwrap_or((300.0, 150.0)); let eng = spawn(self.o.clone(), size.0, size.1, f, g, id, tx); if self.veil { eng.send(Cmd::Show(false)); }
             let now = Instant::now(); let d = self.doc.as_mut().unwrap(); if let Some(p) = &mut d.page { p.vm.host.kids.insert(n, id); } d.kids.push(Kid { node: n, id, eng, src: String::new(), url: Url::default(), list: None, sy: 0.0, goal: None, size, far: false, counted: false, loading: false, blocked: 0, born: now, touch: None, still, last: now }); d.kids.len() - 1
         } };
@@ -110,6 +111,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
             }
             Ev::Scroll(y, smooth) => if smooth { let m = k.max(); k.goal = Some(y.clamp(0.0, m)); d.dirty = true; } else { self.slide(i, y); },
             Ev::Menu { node, items, sel } => { self.menu = Some(id); (self.ev)(Ev::Menu { node, items, sel }); }
+            Ev::Sign(_) => {}
             Ev::Focus(on) => if self.key == Some(id) { (self.ev)(Ev::Focus(on)); },
             Ev::Held => if self.grab == Some(id) { (self.ev)(ev); },
             Ev::Roll(_, dy) => { let m = k.max(); if m > 0.0 { k.goal = Some((k.goal.unwrap_or(k.sy) + dy).clamp(0.0, m)); d.dirty = true; } else { (self.ev)(ev); } }
@@ -119,7 +121,8 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
             Ev::Top(url, post) => if touched { if self.frame.is_some() { (self.ev)(Ev::Top(url, post)); } else { (self.ev)(Ev::Navigate { url, post, replace: false }); } },
             Ev::Post(p) => self.route(p),
             Ev::Crashed => { self.loaded(i); if let Some(d) = &mut self.doc { if i < d.kids.len() { d.kids[i].list = None; d.dirty = true; } } }
-            Ev::Loading(_) | Ev::Title(_) | Ev::Go(_) | Ev::Icon(..) | Ev::Pix(..) => {}
+            Ev::Loading(_) | Ev::Title(_) | Ev::Go(_) | Ev::Icon(..) | Ev::Pix(..) => {} Ev::Film(..) => (self.ev)(ev),
+            Ev::Full(on) => { let n = k.node; if on && !touched { k.eng.send(Cmd::Full(false)); return; } self.js(|p| { let x = p.node(Some(n)); p.js("kidFull", &[x, crate::js::vm::Value::Bool(on)]) }); self.now(); }
         }
     }
     fn loaded(&mut self, i: usize) { let d = self.doc.as_mut().unwrap(); let k = &mut d.kids[i]; let n = k.node; if std::mem::take(&mut k.counted) { d.wait_img = d.wait_img.saturating_sub(1); } if std::mem::take(&mut k.loading) { self.js(|p| p.fire(n, "load")); } }

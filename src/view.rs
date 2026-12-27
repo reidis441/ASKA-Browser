@@ -23,21 +23,29 @@ impl Css {
     pub fn pending(&self) -> usize { self.files.values().filter(|f| f.is_none()).count() }
     fn put(&mut self, s: &Rc<Sheet>, l: &mut Vec<Rc<Sheet>>, deep: u32) { if deep < 6 { for u in &s.imports { match self.files.get(u) { Some(Some(Some(x))) => { let x = x.clone(); self.put(&x, l, deep + 1); } Some(_) => {} None => self.need.extend(Url::parse(u)) } } } l.push(s.clone()); }
 }
+/// Проигрыватели страницы и то, что нужно их панелям управления
+pub struct Show { pub core: Arc<crate::player::Core>, pub m: crate::player::Media, pub play: bool, pub started: bool, pub hover: bool, pub full: bool, /// был в документе при прошлом кадре
+    pub live: bool }
+pub type Media = HashMap<Id, Show>;
+/// Полоса времени на панели: начало и длина
+pub fn bar(r: R, video: bool) -> (f32, f32) { let a = if r.w >= 220.0 { 150.0 } else { 48.0 }; (r.x + a, (r.w - a - if video { 88.0 } else { 52.0 }).max(10.0)) }
 pub struct View {
     pub fonts: Fonts, pub env: Env, pub show: bool, pub base: Url, pub images: HashMap<String, Option<ImgInfo>>, pub data: HashMap<String, Arc<Img>>,
     /// Адреса картинок, которые понадобились вёрстке
-    pub want: Vec<String>, pub css: Css, sheets: Vec<Rc<Sheet>>, ver: u64, styler: Option<Vec<Styler>>, styles: Option<((u64, u64), Styles)>, boxes: Option<((u64, u64), Option<LBox>, f32)>, rects: HashMap<Id, R>, sizes: HashMap<Id, [f32; 4]>, fixed: std::collections::HashSet<Id>,
+    pub want: Vec<String>, pub css: Css, sheets: Vec<Rc<Sheet>>, ver: u64, sver: u64, styler: Option<Vec<Styler>>, styles: Option<((u64, u64), Styles)>, boxes: Option<((u64, u64), Option<LBox>, f32)>, rects: HashMap<Id, R>, sizes: HashMap<Id, [f32; 4]>, fixed: std::collections::HashSet<Id>,
     /// Прямоугольники узлов в порядке отрисовки — для поиска элемента под курсором
     pub hits: Vec<(R, R, u16, Id)>, sticks: Vec<Stick>,
     /// Прокрутка вложенных блоков
     pub motions: Motions, anew: bool, /// таблицы теневых деревьев и какой набор у какого корня
-    sets: Vec<Vec<Rc<Sheet>>>, of: HashMap<Id, usize>, pub scrolls: HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, crate::canvas::Canvas>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>,
+    sets: Vec<Vec<Rc<Sheet>>>, of: HashMap<Id, usize>, pub scrolls: HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, crate::canvas::Canvas>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>, pub media: Media,
 }
 impl View {
-    pub fn new(fonts: Fonts, env: Env) -> View { View { fonts, env, show: true, base: Url::default(), images: HashMap::new(), data: HashMap::new(), want: vec![], css: Css::default(), sheets: vec![], ver: 1, styler: None, styles: None, boxes: None, rects: HashMap::new(), sizes: HashMap::new(), fixed: Default::default(), hits: vec![], sticks: vec![], motions: Motions::default(), anew: true, sets: vec![], of: HashMap::new(), scrolls: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new() } }
-    pub fn reset(&mut self, base: Url) { self.base = base; self.images.clear(); self.data.clear(); self.scrolls.clear(); self.canvas.clear(); self.frames.clear(); self.want.clear(); self.sheets.clear(); self.motions.clear(); self.sets.clear(); self.of.clear(); self.fonts.web = Default::default(); self.fonts.renew(); self.css = Css { again: true, ..Default::default() }; self.styler = None; self.touch(); }
+    pub fn new(fonts: Fonts, env: Env) -> View { View { fonts, env, show: true, base: Url::default(), images: HashMap::new(), data: HashMap::new(), want: vec![], css: Css::default(), sheets: vec![], ver: 1, sver: 1, styler: None, styles: None, boxes: None, rects: HashMap::new(), sizes: HashMap::new(), fixed: Default::default(), hits: vec![], sticks: vec![], motions: Motions::default(), anew: true, sets: vec![], of: HashMap::new(), scrolls: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), media: HashMap::new() } }
+    pub fn reset(&mut self, base: Url) { self.base = base; self.images.clear(); self.data.clear(); self.scrolls.clear(); self.canvas.clear(); self.media.clear(); self.frames.clear(); self.want.clear(); self.sheets.clear(); self.motions.clear(); self.sets.clear(); self.of.clear(); self.fonts.web = Default::default(); self.fonts.renew(); self.css = Css { again: true, ..Default::default() }; self.styler = None; self.touch(); }
     /// Изменились картинки или размеры — вёрстка устарела
-    pub fn touch(&mut self) { self.ver += 1; self.styles = None; self.boxes = None; self.hits.clear(); }
+    pub fn touch(&mut self) { self.sver += 1; self.styles = None; self.relay(); }
+    /// Стили прежние, вёрстка — новая
+    pub fn relay(&mut self) { self.ver += 1; self.boxes = None; self.hits.clear(); }
     pub fn set_env(&mut self, e: Env, show: bool) { if e != self.env || show != self.show { self.env = e; self.show = show; self.styler = None; self.touch(); } }
     pub fn set_sheets(&mut self, s: Vec<Rc<Sheet>>) { self.sheets = s; self.styler = None; self.touch(); let f: Vec<_> = self.sheets.iter().chain(self.sets.iter().flatten()).flat_map(|s| s.faces.iter().cloned()).collect(); self.fonts.web.set(f); self.fonts.renew(); }
     /// Файлы веб-шрифтов, нужные буквам страницы
@@ -83,10 +91,13 @@ impl View {
     pub fn turn(&mut self, d: &mut Dom, k: usize, n: Option<Id>) -> bool { let l = d.line(n); if d.chain[k] == l { return false; } turn(self.styler(), d, k, l) }
     pub fn hovers(&mut self) -> bool { self.styler().iter().any(|s| s.hovers()) }
     pub fn styles(&mut self, d: &Dom) -> &Styles {
-        let v = (d.ver, self.ver);
+        let v = (d.ver, self.sver);
         if self.styles.as_ref().map(|s| s.0) != Some(v) {
             self.styler();
-            let f = &self.fonts; let mut s = compute(self.styler.as_ref().unwrap(), &self.of, d, &|l| f.resolve(l));
+            let all = self.styler.as_ref().unwrap(); if self.anew { let mut s = Sens::default(); for a in all { let b = &a.sens; s.seen.extend(&b.seen); s.far.extend(&b.far); s.has.extend(&b.has); s.empty |= b.empty; s.rules.extend(b.rules.iter().cloned()); } s.loose = s.rules.iter().any(|r| r.loose); *d.sens.borrow_mut() = Arc::new(s); }
+            let f = &self.fonts; let fam = |l: &[String]| f.resolve(l); let part = self.styles.as_ref().filter(|s| !self.anew && s.0.1 == v.1).and_then(|s| Some((s, d.since(s.0.0)?))).and_then(|(s, r)| patch(all, &self.of, d, &fam, self.motions.plain(&s.1), r));
+            let mut s = part.unwrap_or_else(|| compute(all, &self.of, d, &fam));
+           
             // Правила только что сменились (догрузились стили) — это не повод для переходов
             let anew = std::mem::take(&mut self.anew); let old = self.styles.take().filter(|_| !anew); let now = Instant::now(); self.moves(|m, b| { m.begin(d, old.as_ref().map(|o| &o.1), &s, b, now); m.step(d, &mut s, b, now); }); self.styles = Some((v, s));
         }
@@ -177,7 +188,7 @@ impl View {
         let (base, h) = (&self.base, self.boxes.as_ref().unwrap().2);
         let res = |u: &str| if u.starts_with("data:") || u.starts_with("blob:") { Some(u.to_string()) } else { base.join(u).map(|u| u.to_string()) };
         let mut l = match &self.boxes.as_ref().unwrap().1 {
-            Some(root) => { let mut p = Painter::new(d, &mut self.fonts, self.env, &self.images, &self.data, &res, focus, &self.scrolls); p.nodes = nodes; self.canvas.retain(|n, _| (*n as usize) < d.nodes.len() && d.tag(*n) == "canvas"); p.canvas = self.canvas.iter_mut().filter(|c| d.live(*c.0)).filter_map(|(n, c)| Some((*n, c.image()?))).collect(); p.frames = std::mem::take(&mut self.frames); p.run(root, h) }
+            Some(root) => { let mut p = Painter::new(d, &mut self.fonts, self.env, &self.images, &self.data, &res, focus, &self.scrolls); p.nodes = nodes; self.canvas.retain(|n, _| (*n as usize) < d.nodes.len() && d.tag(*n) == "canvas"); p.canvas = self.canvas.iter_mut().filter(|c| d.live(*c.0)).filter_map(|(n, c)| Some((*n, c.image()?))).collect(); p.frames = std::mem::take(&mut self.frames); p.media = Some(&self.media); p.run(root, h) }
             None => List { bg: 0xffffffff, clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() },
         };
         self.hits = std::mem::take(&mut l.boxes).into_iter().map(|(r, c, f, n)| (r, l.clips[c as usize].0, f, n)).collect(); self.sticks = l.sticks.clone();

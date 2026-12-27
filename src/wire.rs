@@ -43,6 +43,7 @@ fn put_str(s: &str, o: &mut Vec<u8>) { (s.len() as u32).put(o); o.extend_from_sl
 fn get_str<'a>(r: &mut Rd<'a>) -> Option<&'a str> { let n = u32::get(r)? as usize; std::str::from_utf8(r.take(n)?).ok() }
 impl Wire for String { fn put(&self, o: &mut Vec<u8>) { put_str(self, o); } fn get(r: &mut Rd) -> Option<String> { get_str(r).map(|s| s.to_string()) } }
 impl Wire for Arc<str> { fn put(&self, o: &mut Vec<u8>) { put_str(self, o); } fn get(r: &mut Rd) -> Option<Arc<str>> { get_str(r).map(|s| s.into()) } }
+impl Wire for Arc<crate::mf::Pic> { fn put(&self, o: &mut Vec<u8>) { (**self).put(o); } fn get(r: &mut Rd) -> Option<Self> { Some(Arc::new(Wire::get(r)?)) } }
 impl<T: Wire> Wire for Option<T> { fn put(&self, o: &mut Vec<u8>) { match self { None => o.push(0), Some(x) => { o.push(1); x.put(o); } } } fn get(r: &mut Rd) -> Option<Option<T>> { match u8::get(r)? { 0 => Some(None), 1 => Some(Some(T::get(r)?)), _ => None } } }
 impl<T: Wire, E: Wire> Wire for Result<T, E> { fn put(&self, o: &mut Vec<u8>) { match self { Ok(x) => { o.push(1); x.put(o); } Err(e) => { o.push(0); e.put(o); } } } fn get(r: &mut Rd) -> Option<Self> { match u8::get(r)? { 1 => Some(Ok(T::get(r)?)), 0 => Some(Err(E::get(r)?)), _ => None } } }
 impl<T: Wire + Copy + Default, const N: usize> Wire for [T; N] { fn put(&self, o: &mut Vec<u8>) { for x in self { x.put(o); } } fn get(r: &mut Rd) -> Option<Self> { let mut a = [T::default(); N]; for x in &mut a { *x = T::get(r)?; } Some(a) } }
@@ -66,9 +67,10 @@ cases! { HitKind { 0 Link(a); 1 Node(a); 2 Text; 3 Frame(a); } }
 cases! { Page { 0 Doc { url, status, ctype, csp, body }; 1 Download { url, name, size }; } }
 cases! { Say { 0 Open(a); 1 Text(a); 2 Bin(a); 3 Close(a, b, c); } }
 // Команды окна вкладке. Load сюда не входит: страницы загружает главный процесс и отдаёт готовыми.
-cases! { Cmd { 0 Html { url, html }; 1 Given { referrer, page }; 2 Resize(a, b); 3 Opts(a); 4 Click(a); 5 Choose(a, b); 6 Key(a); 7 Blur; 8 Stop; 9 Mouse(a, b, c, d, e, f); 10 Press { vk, key, code, m, rep, act }; 11 Release { vk, key, code, m }; 12 Scroll(a); 13 Show(a); 14 Wheel(a, b, c); 15 Roll(a, b, c, d, e); 16 Pop(a, b); 17 Hash(a); 18 Icon(a); } }
+cases! { Cmd { 0 Html { url, html }; 1 Given { referrer, page }; 2 Resize(a, b); 3 Opts(a); 4 Click(a); 5 Choose(a, b); 6 Key(a); 7 Blur; 8 Stop; 9 Mouse(a, b, c, d, e, f); 10 Press { vk, key, code, m, rep, act }; 11 Release { vk, key, code, m }; 12 Scroll(a); 13 Show(a); 14 Wheel(a, b, c); 15 Roll(a, b, c, d, e); 16 Pop(a, b); 17 Hash(a); 18 Icon(a); 19 Full(a); 20 Fill { site, node, user, pass }; } }
 // События вкладки окну. Список рисования ходит отдельно, Load и ошибки загрузки главный процесс знает сам.
-cases! { Ev { 0 Commit { url, title }; 1 Done; 2 Download { url, name, size, referrer }; 3 Navigate { url, post, replace }; 4 Menu { node, items, sel }; 5 Focus(a); 6 Held; 7 Roll(a, b); 8 Blocked(a); 9 Copy(a); 10 Crashed; 11 Title(a); 12 Hist { url, replace, idx }; 13 Go(a); 14 Scroll(a, b); 15 Open(a, b); 16 Say(a); 17 Unkey(a, b); 18 Icon(a, b); 19 Loading(a); } }
+cases! { Ev { 0 Commit { url, title }; 1 Done; 2 Download { url, name, size, referrer }; 3 Navigate { url, post, replace }; 4 Menu { node, items, sel }; 5 Focus(a); 6 Held; 7 Roll(a, b); 8 Blocked(a); 9 Copy(a); 10 Crashed; 11 Title(a); 12 Hist { url, replace, idx }; 13 Go(a); 14 Scroll(a, b); 15 Open(a, b); 16 Say(a); 17 Unkey(a, b); 18 Icon(a, b); 19 Loading(a); 20 Full(a); 21 Sign(a); } }
+cases! { crate::pass::Sign { 0 Field(a); 1 Here(a); 2 Sent(a, b); } }
 impl Wire for NetErr {
     fn put(&self, o: &mut Vec<u8>) { match self { NetErr::Offline => o.push(0), NetErr::Dns => o.push(1), NetErr::Connect => o.push(2), NetErr::Timeout => o.push(3), NetErr::Redirects => o.push(4), NetErr::Insecure(s) => { o.push(5); s.put(o); } NetErr::Blocked => o.push(6), NetErr::TooBig => o.push(7), NetErr::Cancelled => o.push(8), NetErr::Cert(s) => { o.push(9); put_str(s, o); } NetErr::Other(s) => { o.push(9); s.put(o); } } }
     fn get(r: &mut Rd) -> Option<NetErr> { Some(match u8::get(r)? { 0 => NetErr::Offline, 1 => NetErr::Dns, 2 => NetErr::Connect, 3 => NetErr::Timeout, 4 => NetErr::Redirects, 5 => NetErr::Insecure(String::get(r)?), 6 => NetErr::Blocked, 7 => NetErr::TooBig, 8 => NetErr::Cancelled, 9 => NetErr::Other(String::get(r)?), _ => return None }) }
@@ -82,9 +84,13 @@ pub enum Call {
     Fetch { url: Url, method: String, headers: Vec<(String, String)>, body: Option<Vec<u8>>, mode: u8, creds: u8, redirect: u8, page: Url, outer: Option<Url>, max: usize },
     /// страница для <iframe>; anc — в какие страницы она вложена
     Frame { url: Url, post: Option<(String, Vec<u8>)>, referrer: Option<Url>, anc: Vec<Url> },
+    /// кусок видео или звука
+    Part { url: Url, referrer: Option<Url>, top: Url, outer: Option<Url>, from: u64, len: u32 },
     Cookies(Url), Store(String), Idb { origin: String, op: String, name: String, id: u32, k: String, v: String, back: bool, top: usize },
 }
-cases! { Call { 0 Sub { url, referrer, top, outer, accept, max }; 1 Fetch { url, method, headers, body, mode, creds, redirect, page, outer, max }; 2 Frame { url, post, referrer, anc }; 3 Cookies(a); 4 Store(a); 5 Idb { origin, op, name, id, k, v, back, top }; } }
+cases! { Call { 0 Sub { url, referrer, top, outer, accept, max }; 1 Fetch { url, method, headers, body, mode, creds, redirect, page, outer, max }; 2 Frame { url, post, referrer, anc }; 3 Cookies(a); 4 Store(a); 5 Idb { origin, op, name, id, k, v, back, top }; 6 Part { url, referrer, top, outer, from, len }; } }
+rec! { crate::player::Piece { from, total, data, whole } }
+impl Wire for crate::mf::Pic { fn put(&self, o: &mut Vec<u8>) { self.w.put(o); self.h.put(o); self.hd.put(o); self.full.put(o); self.data.put(o); } fn get(r: &mut Rd) -> Option<Self> { let p = crate::mf::Pic { w: u32::get(r)?, h: u32::get(r)?, hd: bool::get(r)?, full: bool::get(r)?, data: Wire::get(r)? }; (p.good()).then_some(p) } }
 /// Часть веб-шрифта: номер файла, переменный ли он, насыщенность, курсив, какие буквы
 #[derive(Clone)]
 pub struct Part { pub file: u32, pub var: bool, pub weight: (u16, u16), pub italic: bool, pub range: Vec<(u32, u32)> }
@@ -94,11 +100,14 @@ rec! { Part { file, var, weight, italic, range } }
 pub enum Up {
     Ev(Ev), Call(u32, Call), SetCookie(Url, String), /// запись в localStorage: источник, действие, ключ, значение
     Write(String, u8, String, String), Sock { n: u32, url: Url, protocols: Vec<String>, origin: String, top: Url, outer: Option<Url> }, Send(u32, Vec<u8>, bool), Took(u32, usize), Close(u32, Option<(u16, String)>),
-    File(u32, Vec<u8>), NoFile(u32), Font(String, Vec<Part>), NoFont(String), Pix(u64, Option<Pixels>),
+    File(u32, Vec<u8>), NoFile(u32), Font(String, Vec<Part>), NoFont(String), Pix(u64, Option<Pixels>), /// видео: готовый кадр, звук, тишина
+    Film(u32, Arc<crate::mf::Pic>), Sound(u32, Vec<u8>), Hush(u32),
 }
-cases! { Up { 0 Ev(a); 1 Call(a, b); 2 SetCookie(a, b); 3 Write(a, b, c, d); 4 Sock { n, url, protocols, origin, top, outer }; 5 Send(a, b, c); 6 Took(a, b); 7 Close(a, b); 8 File(a, b); 9 NoFile(a); 10 Font(a, b); 11 NoFont(a); 12 Pix(a, b); } }
+cases! { Up { 0 Ev(a); 1 Call(a, b); 2 SetCookie(a, b); 3 Write(a, b, c, d); 4 Sock { n, url, protocols, origin, top, outer }; 5 Send(a, b, c); 6 Took(a, b); 7 Close(a, b); 8 File(a, b); 9 NoFile(a); 10 Font(a, b); 11 NoFont(a); 12 Pix(a, b); 13 Film(a, b); 14 Sound(a, b); 15 Hush(a); } }
 /// Первый байт сообщения со списком рисования: он разбирается с таблицами картинок и вложенных страниц
 pub const LIST: u8 = 200;
+/// Первый байт сообщения с кадром видео
+pub const FILM: u8 = 13;
 /// Ответ IndexedDB
 pub enum Ans { Undef, Null, Quota, Str(String), Num(f64), List(Vec<String>), Dbs(Vec<(String, f64)>) }
 cases! { Ans { 0 Undef; 1 Null; 2 Quota; 3 Str(a); 4 Num(a); 5 List(a); 6 Dbs(a); } }
@@ -147,7 +156,7 @@ impl Enc {
                     o.push(5); r.put(o); dest.put(o); rad.put(o); tile.put(o); img.id.put(o);
                     if im.get(&img.id).or_else(|| self.imgs.get(&img.id)).is_some_and(|x| x.1 == img.ver) { o.push(0); } else { o.push(1); img.w.put(o); img.h.put(o); img.raw.put(o); }
                     im.insert(img.id, (img.clone(), img.ver)); }
-                Item::Path { d, m, fill, stroke, sw, evenodd } => { o.push(6); d.put(o); m.put(o); fill.put(o); stroke.put(o); sw.put(o); evenodd.put(o); } Item::Caret { r, c } => { o.push(7); r.put(o); c.put(o); }
+                Item::Path { d, m, fill, stroke, sw, evenodd } => { o.push(6); d.put(o); m.put(o); fill.put(o); stroke.put(o); sw.put(o); evenodd.put(o); } Item::Caret { r, c } => { o.push(7); r.put(o); c.put(o); } Item::Video { r, dest, id, rad } => { o.push(9); r.put(o); dest.put(o); (*id as u32).put(o); rad.put(o); }
                 Item::Frame { r, list, sy } => {
                     o.push(8); r.put(o); sy.put(o); let p = Arc::as_ptr(list) as usize;
                     if deep >= DEEP { o.push(2); } else if let Some(n) = ls.get(&p).map(|x| x.1) { o.push(0); n.put(o); }
@@ -169,7 +178,8 @@ pub struct Dec { imgs: HashMap<u64, Arc<Img>>, lists: Lists, /// контуры:
     paths: HashMap<Arc<str>, u32>, turn: u32 }
 /// Список и номера картинок и списков, на которые он ссылается
 type Lists = HashMap<u32, (Arc<List>, Arc<(Vec<u64>, Vec<u32>)>)>;
-pub struct Make<'a> { pub img: &'a dyn Fn(u64, u32, u32, Option<Pixels>, Option<&Arc<Img>>) -> Img, pub font: &'a dyn Fn(Arc<str>) -> Arc<str> }
+pub struct Make<'a> { /// чей это список: номера проигрывателей разных процессов не должны пересечься
+    pub own: u64, pub img: &'a dyn Fn(u64, u32, u32, Option<Pixels>, Option<&Arc<Img>>) -> Img, pub font: &'a dyn Fn(Arc<str>) -> Arc<str> }
 impl Dec {
     pub fn list(&mut self, b: &[u8], mk: &Make) -> Option<Arc<List>> {
         self.turn = self.turn.wrapping_add(1); let t = self.turn; if self.paths.len() > 2000 { self.paths.retain(|_, x| t.wrapping_sub(*x) < 8); }
@@ -198,7 +208,7 @@ impl Dec {
                     let img = if bool::get(r)? { let (w, h) = (u32::get(r)?, u32::get(r)?); let raw = Option::<Pixels>::get(r)?; if w == 0 || h == 0 || w > 16_384 || h > 16_384 || raw.as_ref().is_some_and(|p| (p.w, p.h) != (w, h)) { return None; } Arc::new((mk.img)(id, w, h, raw, im.get(&id).or_else(|| self.imgs.get(&id)))) } else { im.get(&id).or_else(|| self.imgs.get(&id))?.clone() };
                     own.push(id); im.insert(id, img.clone()); Item::Image { r: q, dest, img, rad, tile }
                 }
-                6 => Item::Path { d: { let s = get_str(r)?; let d = match self.paths.get_key_value(s) { Some(x) => x.0.clone(), None => s.into() }; self.paths.insert(d.clone(), self.turn); d }, m: Wire::get(r)?, fill: Wire::get(r)?, stroke: Wire::get(r)?, sw: Wire::get(r)?, evenodd: Wire::get(r)? }, 7 => Item::Caret { r: Wire::get(r)?, c: Wire::get(r)? },
+                6 => Item::Path { d: { let s = get_str(r)?; let d = match self.paths.get_key_value(s) { Some(x) => x.0.clone(), None => s.into() }; self.paths.insert(d.clone(), self.turn); d }, m: Wire::get(r)?, fill: Wire::get(r)?, stroke: Wire::get(r)?, sw: Wire::get(r)?, evenodd: Wire::get(r)? }, 7 => Item::Caret { r: Wire::get(r)?, c: Wire::get(r)? }, 9 => Item::Video { r: Wire::get(r)?, dest: Wire::get(r)?, id: crate::sound::key(mk.own, u32::get(r)?), rad: Wire::get(r)? },
                 8 => {
                     let (q, sy) = (Wire::get(r)?, Wire::get(r)?);
                     let list = match u8::get(r)? { 0 => { let n = u32::get(r)?; kids.push(n); match ls.get(&n) { Some(l) => l.0.clone(), None => { let l = self.lists.get(&n)?.clone(); self.keep(&l.1, im, ls); ls.insert(n, l.clone()); l.0 } } } 1 => { let n = u32::get(r)?; kids.push(n); let l = self.read(r, mk, im, ls, deep + 1)?; ls.insert(n, l.clone()); l.0 } _ => continue };
@@ -227,7 +237,7 @@ mod tests {
         let top = Arc::new(List { clips: vec![(r, 0.0)], anchors: HashMap::from([("a".to_string(), 5.0)]), hits: vec![Hit { r, clip: 0, layer: 0, kind: HitKind::Link("https://a.de/".into()), edit: true }], items: vec![it(Item::Border { r, w: [1.0; 4], c: [2; 4], s: [BStyle::Dashed; 4], rad: [0.0; 4] }), it(Item::Text { r, text: "Привет".into(), font: f, ls: 0.0, c: 1, deco: 0, dc: 2 }), pic(), it(Item::Frame { r, list: kid.clone(), sy: 7.0 })], ..Default::default() });
         (top, kid, img)
     }
-    fn dec(d: &mut Dec, b: &[u8]) -> Option<Arc<List>> { d.list(b.get(5..)?, &Make { img: &|id, w, h, raw, _| Img { id: id + 1000, bytes: vec![], w, h, raw, ver: 1, far: None }, font: &|f| f }) }
+    fn dec(d: &mut Dec, b: &[u8]) -> Option<Arc<List>> { d.list(b.get(5..)?, &Make { own: 1, img: &|id, w, h, raw, _| Img { id: id + 1000, bytes: vec![], w, h, raw, ver: 1, far: None }, font: &|f| f }) }
     #[test] fn lists_travel_once() {
         let (top, _, _) = sample(); let (mut e, mut d) = (Enc::default(), Dec::default()); let a = e.list(&top); let x = dec(&mut d, &a).unwrap(); assert_eq!(x.items.len(), 4); assert_eq!(x.anchors["a"], 5.0); assert_eq!(x.hits[0].kind, HitKind::Link("https://a.de/".into()));
         // Второй раз картинка и вложенная страница не передаются, но остаются теми же

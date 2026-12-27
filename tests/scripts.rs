@@ -85,3 +85,45 @@ fn wheel_scroll_reaches_window() {
     let l = page(text, 10, |e, v| { match v { Ev::List(_) if !sent => { sent = true; e.send(Cmd::Scroll(700.0)); } Ev::Title(_) => return true, _ => {} } false });
     assert_eq!(l.last().map(|s| s.as_str()), Some("title y700"));
 }
+
+/// Видео с пометкой muted и со сценарием muted = true не издаёт ни звука, а играет
+#[test]
+fn muted_video_is_silent() {
+    std::env::set_var("ASKA_TEST", "1"); let d = aska::js::bind::b64(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/media/c.webm")).unwrap());
+    let s = format!("<video id=a muted autoplay></video><video id=b></video><script>const s='data:video/webm;base64,{d}';a.src=s;b.src=s;b.muted=true;b.play();b.volume=.5;let n=0;b.ontimeupdate=()=>{{if(b.currentTime>1&&a.currentTime>.5&&!n++)document.title='играет '+a.videoWidth+b.muted+b.volume+a.paused}}</script>");
+    let h = || aska::sound::HEARD.load(std::sync::atomic::Ordering::Relaxed); let was = h(); titled(&s, "играет 320true0.5false"); assert_eq!(h(), was);
+}
+
+/// Менеджер паролей: страница получает только вход своего адреса, а отправленный вход замечается
+#[test]
+fn passwords_reach_only_their_site() {
+    use aska::pass::Sign; let form = "<body><input id=q><form id=f><input id=u name=user><input id=p type=password><button id=b style='display:block;width:90px;height:30px'>ок</button></form><script>const w=()=>document.title=q.value+'/'+u.value+'/'+p.value;for(const x of [q,u,p])x.addEventListener('change',w);f.onsubmit=e=>{e.preventDefault();f.remove()}</script>";
+    let fill = |s: &str, p: &str| Cmd::Fill { site: s.into(), node: None, user: "аня".into(), pass: p.into() };
+    let (mut hit, mut shown) = (None, false);
+    let l = page(form, 15, |e, v| { match v {
+        Ev::List(l) => hit = l.hits.iter().find(|h| matches!(h.kind, aska::paint::HitKind::Node(_)) && !h.edit).map(|h| (h.r.x + 5.0, h.r.y + 5.0)),
+        Ev::Sign(Sign::Here(true)) if !shown => { shown = true; for s in ["https://evil.test", "http://test.local", "https://test.local:444", "https://a.test.local"] { e.send(fill(s, "чужой")); } e.send(fill("https://test.local", "тайна")); }
+        Ev::Title(t) if t.ends_with("тайна") => { let (x, y) = hit.unwrap(); e.send(Cmd::Mouse(Mouse::Down, x, y, 0, 0, 1)); e.send(Cmd::Mouse(Mouse::Up, x, y, 0, 0, 1)); }
+        Ev::Sign(Sign::Sent(u, p)) => assert_eq!((u.as_str(), p.as_str()), ("аня", "тайна")),
+        Ev::Sign(Sign::Here(false)) => return true, _ => {} } false });
+    assert!(!l.iter().any(|s| s.contains("чужой")) && l.iter().any(|s| s == "title /аня/тайна"), "{l:?}"); assert!(shown);
+}
+/// Обработчик, добавленный во время события, ждёт следующего; тело запроса переживает копирование
+#[test]
+fn listeners_and_request_bodies() {
+    titled("<script>(async()=>{let l=[];const t=new EventTarget();t.addEventListener('a',()=>{l.push(1);t.addEventListener('a',()=>l.push(2))},{once:true});t.dispatchEvent(new Event('a'));l.push('|');t.dispatchEvent(new Event('a'));const q=new Request('/x',{method:'POST',body:'тело'}),c=q.clone(),d=new Request(c);l.push(c.bodyUsed,q.bodyUsed,await d.text(),await q.text());const s=new Request('/x',{method:'POST',duplex:'half',body:new Blob(['поток']).stream()}),e=s.clone();l.push(await s.text(),await e.text());try{s.clone()}catch(x){l.push(x.name)}document.title=l.join()})()</script>", "1,|,2,true,false,тело,тело,поток,поток,TypeError");
+}
+/// Колонка с max-height сжимает прокручиваемое содержимое; картинка без адреса держит свои размеры; текст кнопки посередине
+#[test]
+fn flex_and_images_keep_size() {
+    titled("<body style=margin:0><div id=d style='display:flex;flex-direction:column;max-height:200px;width:100px'><div style='height:20px;flex:none'></div><div id=c style='overflow:auto'><p style='height:500px;margin:0'></p></div></div><img id=i style='width:50px;height:40px'><img id=j><button id=b style='height:90px;padding:0;border:0'><i id=t>к</i></button><script>const r=t.getBoundingClientRect(),q=b.getBoundingClientRect();document.title=[d.offsetHeight,c.offsetHeight,c.scrollHeight,i.offsetWidth,i.offsetHeight,j.offsetWidth,Math.abs(r.y+r.height/2-q.y-45)<4].join()</script>", "200,180,500,50,40,0,true");
+}
+
+/// На странице без скриптов нажимается и сама надпись на кнопке, а не только её края
+#[test]
+fn button_text_is_the_button() {
+    let mut sent = false; let l = page("<form action='/go'><input type=hidden name=a value=1><p><button style='padding:20px'><b>Отправить</b></button></form>", 10, |e, v| match v {
+        Ev::List(l) if !sent => { sent = true; let i = l.items.iter().find_map(|i| match &i.it { aska::paint::Item::Text { r, .. } => Some((r.x + r.w / 2.0, r.y + r.h / 2.0)), _ => None }).unwrap(); match l.hits.iter().rev().find(|h| h.r.has(i.0, i.1)).unwrap().kind { aska::paint::HitKind::Node(n) => e.send(Cmd::Click(n)), ref k => panic!("{k:?}") } false }
+        Ev::Navigate { .. } => true, _ => false });
+    assert_eq!(l, ["nav https://test.local/go?a=1"]);
+}

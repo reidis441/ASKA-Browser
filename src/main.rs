@@ -29,6 +29,8 @@ fn act(a: WinAct) {
             WinAct::Min => { let _ = ShowWindow(h, SW_MINIMIZE); }
             WinAct::Max => { let _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }); }
             WinAct::Close => { let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)); }
+            WinAct::Theme(dark) => frame(h, dark),
+            WinAct::Full(on) => full(h, on),
             WinAct::Capture(true) => { SetCapture(h); }
             WinAct::Capture(false) => { let _ = ReleaseCapture(); }
             WinAct::Title(t) => { let _ = SetWindowTextW(h, &HSTRING::from(t)); }
@@ -45,6 +47,16 @@ unsafe fn pick_dir(h: HWND) -> Option<std::path::PathBuf> {
     d.Show(h).ok()?;
     let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
     let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as _)); s.map(Into::into)
+}
+/// Окно на весь монитор и обратно
+unsafe fn full(h: HWND, on: bool) {
+    thread_local!(static OLD: std::cell::Cell<Option<(isize, WINDOWPLACEMENT)>> = const { std::cell::Cell::new(None) });
+    let f = SWP_FRAMECHANGED | SWP_NOOWNERZORDER | if test() { SWP_NOACTIVATE } else { SET_WINDOW_POS_FLAGS(0) };
+    if on {
+        let mut p = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() }; let _ = GetWindowPlacement(h, &mut p); let s = GetWindowLongPtrW(h, GWL_STYLE); OLD.set(Some((s, p)));
+        let mut mi = MONITORINFO { cbSize: 40, ..Default::default() }; let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi); let r = mi.rcMonitor;
+        SetWindowLongPtrW(h, GWL_STYLE, s & !((WS_THICKFRAME | WS_CAPTION | WS_MAXIMIZE).0 as isize)); let _ = SetWindowPos(h, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, f);
+    } else if let Some((s, p)) = OLD.take() { SetWindowLongPtrW(h, GWL_STYLE, s); let _ = SetWindowPlacement(h, &p); let _ = SetWindowPos(h, None, 0, 0, 0, 0, f | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER); }
 }
 fn pos(l: LPARAM) -> (i32, i32) { (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32) }
 
@@ -64,7 +76,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_NCHITTEST => {
             let (x, y) = screen(l);
             let mut r = RECT::default(); let _ = GetClientRect(h, &mut r);
-            if !IsZoomed(h).as_bool() {
+            if !IsZoomed(h).as_bool() && !with(|a| a.full).unwrap_or(false) {
                 let b = (6 * GetDpiForWindow(h) / 96) as i32;
                 let (lf, rt, tp, bt) = (x < b, x >= r.right - b, y < b, y >= r.bottom - b);
                 let c = match (lf, rt, tp, bt) { (true, _, true, _) => HTTOPLEFT, (_, true, true, _) => HTTOPRIGHT, (true, _, _, true) => HTBOTTOMLEFT, (_, true, _, true) => HTBOTTOMRIGHT, (true, ..) => HTLEFT, (_, true, ..) => HTRIGHT, (_, _, true, _) => HTTOP, (_, _, _, true) => HTBOTTOM, _ => HTCLIENT };
@@ -119,6 +131,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_APP => { with(|a| a.drain()); return LRESULT(0); }
         WM_CLOSE => {
+            with(|a| a.full.then(|| a.set_full(false, false))); full(h, false);
             // Недокачанное не теряется: загрузки продолжатся при следующем запуске
             let mut p = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() }; let _ = GetWindowPlacement(h, &mut p);
             let r = p.rcNormalPosition; with(|a| a.closing((r.left, r.top, r.right - r.left, r.bottom - r.top, IsZoomed(h).as_bool())));
@@ -176,9 +189,8 @@ fn main() -> Result<()> {
         if let Some(p) = cfg.win { let r = RECT { left: p.0, top: p.1, right: p.0 + p.2, bottom: p.1 + p.3 }; if test() || !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid() { (x, y, ww, hh, max) = p; } }
         let h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, class, w!("ASKA"), WS_OVERLAPPEDWINDOW, x, y, ww, hh, None, None, inst, None)?;
         HW.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
-        let on: i32 = 1; let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4);
         let c = DWMWCP_ROUND; let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &c as *const _ as _, 4);
-        let bc: u32 = 0x00302a26; let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &bc as *const _ as _, 4);
+        frame(h, true);
         let _ = DwmExtendFrameIntoClientArea(h, &windows::Win32::UI::Controls::MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 1 });
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         let mut r = RECT::default(); GetClientRect(h, &mut r)?;
@@ -194,3 +206,6 @@ fn main() -> Result<()> {
         }
     }
 }
+
+/// Рамка окна под цвет темы
+fn frame(h: HWND, dark: bool) { unsafe { let on: i32 = dark as i32; let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, 4); let bc: u32 = if dark { 0x00302a26 } else { 0x00d6cec9 }; let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &bc as *const _ as _, 4); } }

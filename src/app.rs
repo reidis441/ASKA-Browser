@@ -1,5 +1,5 @@
 //! Состояние браузера: вкладки, навигация, события движка, команды встроенных страниц.
-use aska::{art::Art, download::*, engine::*, gfx::*, img::*, net::{self, NetErr}, pages, paint::*, store::*, ui::*, update::{self, Release}, url::*};
+use aska::{art::Art, download::*, engine::*, gfx::*, img::*, net::{self, NetErr}, pages, pass::*, paint::*, store::*, ui::*, update::{self, Release}, url::*};
 use std::collections::HashMap;
 use std::sync::{atomic::{AtomicIsize, Ordering::*}, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,15 +13,15 @@ pub enum Up { Found(Release), Same(String), Progress(u64, u64), Ready(String), F
 pub enum Msg { Ev(u64, u32, Ev), Pix(u64, Option<Pixels>), Dl, Up(Up) }
 pub fn post(m: Msg) { let first = { let mut q = Q.lock().unwrap(); q.push(m); q.len() == 1 }; if first { unsafe { let _ = PostMessageW(HWND(HW.load(Relaxed) as _), WM_APP, WPARAM(0), LPARAM(0)); } } }
 
-pub enum WinAct { Min, Max, Close, Capture(bool), Title(String), PickDir, Restart }
+pub enum WinAct { Theme(bool), Min, Max, Close, Full(bool), Capture(bool), Title(String), PickDir, Restart }
 #[derive(Clone, Copy, Default)]
 pub struct Mods { pub ctrl: bool, pub shift: bool, pub alt: bool }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Hot { None, Tab(u64), TabX(u64), NewTab, Ver, Theme, Gear, Min, Max, Close, Back, Fwd, Reload, Home, Addr, Star, Shield, Dl, Marks, Hist, Menu, Search, Engine, Go, Tile(usize), TileAdd, Pause, MarksB, NotesB, Tune, Item(usize), Sugg(usize), Bar, Page, Shade, Find, FindPrev, FindNext, FindX, Dlg, DlgField, DlgOk }
+pub enum Hot { None, Tab(u64), TabX(u64), NewTab, Ver, Theme, Gear, Min, Max, Close, Back, Fwd, Reload, Home, Addr, Star, Shield, Dl, Marks, Hist, Menu, Search, Engine, Go, Tile(usize), TileAdd, Pause, MarksB, NotesB, Tune, Item(usize), Sugg(usize), Bar, Page, Shade, Find, FindPrev, FindNext, FindX, Dlg, DlgField, DlgOk, Key, Hint(usize), AskYes, AskNo, AskNever, AskBox, Bugs }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Field { Addr, Home, Find, Dlg }
 #[derive(Clone, Debug)]
-pub enum Do { None, New, Reopen, Page(&'static str), Find, Zoom(i32), Quit, Flag(&'static str), Engine(usize), Choose(Id, usize), Bg(Url), Copy(String), Save(Url), Step(i32), Reload, Mark, SelCopy, Paste, Cut, All, CloseTab(u64), CloseOthers(u64), Dup(u64), Update, DelTile(usize), SearchFor(String) }
+pub enum Do { None, New, Reopen, Page(&'static str), Find, Zoom(i32), Quit, Flag(&'static str), Engine(usize), Choose(Id, usize), Bg(Url), Copy(String), Save(Url), Step(i32), Reload, Mark, SelCopy, Paste, Cut, All, CloseTab(u64), CloseOthers(u64), Dup(u64), Update, DelTile(usize), SearchFor(String), Login(u64), Rule(&'static str), Invent, Bugs }
 pub type Id = aska::dom::Id;
 pub struct Mi { pub t: String, pub k: &'static str, pub a: Do, pub on: Option<bool>, pub sep: bool }
 pub fn mi(t: &str, k: &'static str, a: Do) -> Mi { Mi { t: t.into(), k, a, on: None, sep: false } }
@@ -39,7 +39,13 @@ pub struct Tab {
     pub sel: Option<(Spot, Spot)>, pub used: Instant, pub size: (f32, f32), pub err: Option<(Url, NetErr)>, pub asleep: bool,
     /// Нумерация документов вкладки, номер открытого, прокрутка, о которой знает страница, и выполняет ли она скрипты
     pub docs: u32, pub live: u32, pub sent: f32, pub scripted: bool, pub seen: bool,
+    /// Вход на сайт: поле с курсором, видно ли поле пароля, подсказка закрыта, выбранная в ней строка
+    pub field: Option<Id>, pub here: bool, pub shut: bool, pub pick: Option<usize>, /// имя с первого шага входа; отправленный вход; вопрос «сохранить?»
+    pub who: Option<(Url, String)>, pub pend: Option<(Ask, Instant)>, pub ask: Option<Ask>,
 }
+/// Вход, который можно сохранить; change — меняется пароль уже сохранённого
+#[derive(Clone)]
+pub struct Ask { pub site: String, pub user: String, pub pass: String, pub change: bool }
 impl Tab {
     pub fn start(&self) -> bool { self.url.scheme == "aska" && self.url.host == "start" }
     pub fn internal(&self) -> bool { self.url.scheme == "aska" }
@@ -51,12 +57,15 @@ pub enum UpSt { Idle(String), Checking, Found(Release), Loading(u64, u64), Ready
 
 pub struct App {
     pub h: HWND, pub g: Gfx, pub ui: Ui, pub w: f32, pub hh: f32, pub cfg: Cfg, pub st: Store, pub tabs: Vec<Tab>, pub cur: usize, pub ids: u64, pub closed: Vec<Entry>,
-    pub acts: Vec<WinAct>, pub dirty: bool, pub iconic: bool, pub zoomed: bool, pub active: bool, pub last: Instant, pub anim: bool,
+    pub acts: Vec<WinAct>, pub dirty: bool, pub iconic: bool, pub zoomed: bool, /// весь экран; его попросила страница
+    pub full: bool, pub fpage: bool, pub active: bool, pub last: Instant, pub anim: bool,
     pub hots: Vec<(Hot, R)>, pub hover: Hot, pub press: Hot, pub mouse: (f32, f32), pub phit: Option<usize>, pub drag: Drag, /// кнопка нажата над страницей; курсор над ней; автоповтор клавиши
     pub held: bool, pub inside: bool, pub rep: bool,
     pub focus: Option<Field>, pub ed: [Edit; 4], pub blink: Instant, pub sugg: Vec<(String, String, bool)>, pub spick: Option<usize>, pub typed: String,
     pub menu: Option<Menu>, pub find: bool, pub fhits: Vec<(Spot, Spot)>, pub fcur: usize, pub ffrom: f32, pub toast: Option<(String, Instant)>, pub dlg: Option<Instant>,
-    pub art: Art, pub dl: Arc<Manager>, pub up: UpSt, pub next_up: Instant, pub key: String, pub favs: HashMap<String, Option<Arc<Img>>>, pub tick: Instant, pub saved_note: bool, pub hz: f32, pub flush: Instant, pub born: Instant, pub title: String,
+    pub vault: Vault, /// когда убрать пароль из буфера обмена и номер его содержимого
+    pub wipe: Option<(Instant, u32)>, /// страница, с которой открыли отчёт об ошибке
+    pub from: Option<Url>, pub report: String, pub art: Art, pub dl: Arc<Manager>, pub up: UpSt, pub next_up: Instant, pub key: String, pub favs: HashMap<String, Option<Arc<Img>>>, pub tick: Instant, pub saved_note: bool, pub hz: f32, pub flush: Instant, pub born: Instant, pub title: String,
 }
 fn u(s: &str) -> Url { Url::parse(s).unwrap_or_default() }
 fn random() -> String { use std::hash::{BuildHasher, Hasher}; (0..2).map(|_| format!("{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish())).collect() }
@@ -70,7 +79,8 @@ impl App {
         let dl = Manager::new(|| post(Msg::Dl));
         dl.restore(&cfg.dir, true);
         let now = Instant::now();
-        let mut a = App { h, g, ui: Ui::new(), w: w as f32 / scale, hh: hh as f32 / scale, st: Store::load(), tabs: vec![], cur: 0, ids: 0, closed: vec![], acts: vec![], dirty: true, iconic: false, zoomed: false, active: true, last: now, anim: false, hots: vec![], hover: Hot::None, press: Hot::None, mouse: (-9e3, -9e3), phit: None, drag: Drag::None, held: false, inside: false, rep: false, focus: None, ed: Default::default(), blink: now, sugg: vec![], spick: None, typed: String::new(), menu: None, find: false, fhits: vec![], fcur: 0, ffrom: 0.0, toast: None, dlg: None, art: Art::new(), dl, up: UpSt::Idle("Последняя проверка ещё не проводилась".into()), next_up: now + Duration::from_secs(6), key: random(), favs: HashMap::new(), tick: now, saved_note: false, hz, flush: now, born: now, title: String::new(), cfg };
+        let mut a = App { h, g, ui: Ui::new(), w: w as f32 / scale, hh: hh as f32 / scale, st: Store::load(), tabs: vec![], cur: 0, ids: 0, closed: vec![], acts: vec![], dirty: true, iconic: false, zoomed: false, full: false, fpage: false, active: true, last: now, anim: false, hots: vec![], hover: Hot::None, press: Hot::None, mouse: (-9e3, -9e3), phit: None, drag: Drag::None, held: false, inside: false, rep: false, focus: None, ed: Default::default(), blink: now, sugg: vec![], spick: None, typed: String::new(), menu: None, find: false, fhits: vec![], fcur: 0, ffrom: 0.0, toast: None, dlg: None, vault: Vault::load(), wipe: None, from: None, report: String::new(), art: Art::new(), dl, up: UpSt::Idle("Последняя проверка ещё не проводилась".into()), next_up: now + Duration::from_secs(6), key: random(), favs: HashMap::new(), tick: now, saved_note: false, hz, flush: now, born: now, title: String::new(), cfg };
+        a.paint_theme();
         if a.cfg.session || restore { for x in session() { let i = a.add(u("aska://start"), true); a.tabs[i].hist = vec![Entry { url: x.clone(), title: String::new(), sy: 0.0, doc: 0, idx: 0 }]; a.tabs[i].url = x; a.tabs[i].asleep = true; } }
         if let Some(l) = Self::external(link) { let i = a.add(u("aska://start"), false); a.go(i, l, None, None, false, Nav::New); }
         else if a.tabs.is_empty() { a.add(u("aska://start"), false); }
@@ -86,7 +96,7 @@ impl App {
     pub fn tabm(&mut self) -> &mut Tab { &mut self.tabs[self.cur] }
     pub fn add(&mut self, url: Url, bg: bool) -> usize {
         self.ids += 1;
-        let t = Tab { id: self.ids, gen: 0, hist: vec![Entry { url: url.clone(), title: String::new(), sy: 0.0, doc: 0, idx: 0 }], url, title: String::new(), target: None, eng: None, list: None, stale: false, fresh: false, at: 0, nav: Nav::New, sy: 0.0, to: 0.0, loading: false, t0: Instant::now(), blocked: 0, focus: false, typed: false, zoom: 1.0, sel: None, used: Instant::now(), size: (0.0, 0.0), err: None, asleep: false, docs: 1, live: 0, sent: 0.0, scripted: false, seen: true };
+        let t = Tab { id: self.ids, gen: 0, hist: vec![Entry { url: url.clone(), title: String::new(), sy: 0.0, doc: 0, idx: 0 }], url, title: String::new(), target: None, eng: None, list: None, stale: false, fresh: false, at: 0, nav: Nav::New, sy: 0.0, to: 0.0, loading: false, t0: Instant::now(), blocked: 0, focus: false, typed: false, zoom: 1.0, sel: None, used: Instant::now(), size: (0.0, 0.0), err: None, asleep: false, docs: 1, live: 0, sent: 0.0, scripted: false, seen: true, field: None, here: false, shut: false, pick: None, who: None, pend: None, ask: None };
         self.ui.set(("tw", t.id), 0.0);
         let i = if self.tabs.is_empty() { 0 } else if bg { (self.cur + 1..self.tabs.len()).find(|&i| self.tabs[i].hist.len() > 1 || self.tabs[i].start()).unwrap_or(self.tabs.len()) } else { self.tabs.len() };
         self.tabs.insert(i, t);
@@ -96,6 +106,7 @@ impl App {
     }
     pub fn switch(&mut self, i: usize) {
         if i >= self.tabs.len() { return; }
+        if self.fpage && i != self.cur { self.set_full(false, false); }
         self.tabm_blur(); self.cur = i; self.menu = None; self.find = false; self.fhits.clear(); self.phit = None; self.drag = Drag::None;
         self.unfocus(); self.wake(); self.dirty = true;
         if !self.tab().start() { self.art.free(); }
@@ -104,6 +115,7 @@ impl App {
     fn wake(&mut self) { let i = self.cur; self.tabs[i].used = Instant::now(); if self.tabs[i].asleep { self.tabs[i].asleep = false; let (at, x) = (self.tabs[i].at, self.tabs[i].hist[self.tabs[i].at].url.clone()); self.go(i, x, None, None, false, Nav::Pos(at)); } }
     pub fn close(&mut self, id: u64) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        if i == self.cur && self.fpage { self.set_full(false, false); }
         let t = self.tabs.remove(i);
         if t.url.is_web() { self.closed.push(Entry { url: t.url.clone(), title: t.title.clone(), sy: t.sy, doc: 0, idx: 0 }); if self.closed.len() > 30 { self.closed.remove(0); } }
         drop(t);
@@ -112,7 +124,13 @@ impl App {
         let c = self.cur; self.switch(c);
     }
     pub fn reopen(&mut self) { if let Some(e) = self.closed.pop() { let i = self.add(u("aska://start"), false); self.go(i, e.url, None, None, false, Nav::New); } }
-    pub fn view(&self) -> R { R::new(0.0, crate::draw::TOP, self.w, (self.hh - crate::draw::TOP).max(1.0)) }
+    pub fn top(&self) -> f32 { if self.full { 0.0 } else { crate::draw::TOP } }
+    pub fn view(&self) -> R { R::new(0.0, self.top(), self.w, (self.hh - self.top()).max(1.0)) }
+    /// Весь экран: page — по просьбе страницы, иначе клавишей F11
+    pub fn set_full(&mut self, on: bool, page: bool) {
+        if self.full != on { self.full = on; self.acts.push(WinAct::Full(on)); self.menu = None; self.dirty = true; if on { self.say(String::from(if page { "Чтобы выйти из полного экрана, нажмите Esc" } else { "Чтобы вернуть окно, нажмите F11" })); } }
+        if !on && std::mem::take(&mut self.fpage) { if let Some(e) = &self.tab().eng { e.send(Cmd::Full(false)); } } if on { self.fpage = page; }
+    }
     fn opts(&self) -> Opts { Opts { dark: self.cfg.dark, block: self.cfg.block, images: self.cfg.images, js: self.cfg.js } }
     fn engine(&mut self, i: usize) {
         let v = self.view(); let o = self.opts(); let t = &mut self.tabs[i];
@@ -166,6 +184,8 @@ impl App {
         Some(match url.host.as_str() {
             "downloads" => pages::downloads(&self.dl.list.lock().unwrap().clone(), &self.key, &self.cfg.dir.display().to_string()),
             "history" => pages::history(&self.st, &self.key, &q("q")), "bookmarks" => pages::bookmarks(&self.st, &self.key), "notes" => pages::notes(&self.st, &self.key, self.saved_note),
+            "passwords" => pages::passwords(&self.vault, &self.key, &q, self.cfg.passwords),
+            "bugs" => pages::bugs(&self.key, self.from.as_ref(), q("done") == "1", &about()),
             "settings" => pages::settings(&self.cfg, &self.key, &self.up_text()),
             "error" => { let e = self.tabs[i].err.as_ref()?; pages::error(&e.0, &e.1, &self.key) } "crash" => pages::crashed(&self.key),
             _ => return None,
@@ -188,7 +208,7 @@ impl App {
         match t.nav { Nav::Pos(p) if p < t.hist.len() => { t.at = p; t.hist[p].url = real; t.hist[p].title = title.clone(); } _ if same => { t.hist[t.at].title = title.clone(); } _ => { t.hist.truncate(t.at + 1); t.hist.push(Entry { url: real, title: title.clone(), sy: 0.0, doc: 0, idx: 0 }); t.at += 1; if t.hist.len() > 200 { t.hist.remove(0); t.at -= 1; } } }
         if !error { t.err = None; }
         t.docs += 1; t.live = t.docs; t.hist[t.at].doc = t.docs; t.hist[t.at].idx = 0; t.sent = 0.0; t.scripted = false;
-        t.nav = Nav::New; t.title = title.clone(); t.target = None; t.stale = true; t.fresh = true; t.sel = None; t.blocked = 0; t.focus = false; t.typed = false;
+        t.nav = Nav::New; t.title = title.clone(); t.target = None; t.stale = true; t.fresh = true; t.sel = None; t.blocked = 0; t.focus = false; t.typed = false; t.field = None; t.here = false; t.shut = false;
         let web = url.is_web(); t.url = url.clone();
         if web && self.cfg.history { self.st.visit(&url, &title); }
         if i == self.cur { self.phit = None; self.fhits.clear(); if self.focus == Some(Field::Home) || (self.focus == Some(Field::Addr) && !self.tab().start()) { self.unfocus(); } if !self.tab().start() { self.art.free(); } }
@@ -222,7 +242,7 @@ impl App {
     fn event(&mut self, i: usize, e: Ev) {
         match e {
             Ev::Loading(_) => {}
-            Ev::Commit { url, title } => self.commit(i, url, title),
+            Ev::Commit { url, title } => { if i == self.cur && self.fpage { self.fpage = false; self.set_full(false, false); } self.commit(i, url, title) }
             Ev::List(l) => {
                 let v = self.view(); let t = &mut self.tabs[i];
                 t.scripted = l.js; t.list = Some(l); t.stale = false;
@@ -246,15 +266,55 @@ impl App {
             Ev::Roll(_, dy) => if i == self.cur { let z = self.tab().zoom; self.scroll(dy * z); },
             Ev::Unkey(k, m) => if i == self.cur && self.focus.is_none() { self.plain(windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(k), m); },
             Ev::Menu { node, items, sel } => if i == self.cur { let (x, y) = self.mouse; let v = items.into_iter().enumerate().map(|(k, t)| Mi { on: Some(k == sel), ..mi(&t, "", Do::Choose(node, k)) }).collect(); self.open_menu(v, x - 20.0, y + 10.0, false, Hot::Page); if let Some(m) = &mut self.menu { m.skip = sel.saturating_sub(5); } },
-            Ev::Focus(on) => { self.tabs[i].focus = on; self.blink = Instant::now(); if on && i == self.cur { self.focus = None; self.sugg.clear(); } self.dirty = true; }
+            Ev::Sign(s) => self.sign(i, s),
+            Ev::Focus(on) => { self.tabs[i].focus = on; if !on { self.tabs[i].field = None; } self.blink = Instant::now(); if on && i == self.cur { self.focus = None; self.sugg.clear(); } self.dirty = true; }
             Ev::Blocked(n) => { self.tabs[i].blocked = n; self.dirty = true; }
             Ev::Post(_) | Ev::Top(..) => {}
             Ev::Pix(id, p) => { if let Some(p) = p { self.g.upload(id, &p); self.dirty = true; } }
+            Ev::Film(id, p) => { self.g.film(id, p); if i == self.cur { self.dirty = true; } }
+            Ev::Full(on) => if i == self.cur && (on || self.fpage) { if !on { self.fpage = false; } self.set_full(on, on); } else if on { if let Some(e) = &self.tabs[i].eng { e.send(Cmd::Full(false)); } },
             Ev::Icon(h, p) => { self.favs.insert(h, p.map(|p| Arc::new(Img::raw(aska::img::next_id(), p)))); self.dirty = true; }
             Ev::Copy(s) => crate::input::clip_set(self.h, &s),
             Ev::Crashed => { let t = &mut self.tabs[i]; t.eng = None; t.loading = false; t.list = None; t.target = None; let nav = Nav::Pos(t.at); self.engine(i); if let Some(html) = self.html(&u("aska://crash"), i) { let t = &mut self.tabs[i]; t.nav = nav; let real = t.hist[t.at].url.clone(); t.err = Some((real, NetErr::Other("сбой".into()))); t.eng.as_ref().unwrap().send(Cmd::Html { url: u("aska://error"), html }); } }
         }
     }
+    // ---------- Пароли ----------
+    /// Адрес страницы, если на ней действует менеджер паролей
+    pub fn pw_site(&self, i: usize) -> Option<String> { let t = &self.tabs[i]; if t.err.is_some() { return None; } site(&t.url) }
+    fn sign(&mut self, i: usize, s: Sign) {
+        self.dirty = true; let Some(site) = self.pw_site(i) else { return };
+        match s {
+            Sign::Field(n) => { let t = &mut self.tabs[i]; t.field = n; t.shut = false; t.pick = None; }
+            Sign::Here(on) => {
+                let t = &mut self.tabs[i]; let first = !std::mem::replace(&mut t.here, on);
+                // Поле пароля исчезло — вход, видимо, удался. Осталось после перезагрузки — пароль не подошёл.
+                if let Some((a, at)) = t.pend.take() { if !on && at.elapsed() < Duration::from_secs(120) { t.ask = Some(a); } }
+                if on && first && self.cfg.passwords { if let Some(l) = self.vault.auto(&site) { self.login(i, l, false); } }
+            }
+            Sign::Sent(user, pass) => {
+                let url = self.tabs[i].url.clone(); let t = &mut self.tabs[i];
+                if pass.is_empty() { t.who = Some((url, user)); return; }
+                let user = if user.is_empty() { t.who.as_ref().filter(|w| w.0.site() == url.site()).map(|w| w.1.clone()).unwrap_or_default() } else { user };
+                if !self.cfg.passwords || !self.vault.rule(&site).save { return; }
+                t.pend = self.vault.news(&site, &user, &pass).map(|change| (Ask { site, user, pass, change }, Instant::now()));
+            }
+        }
+    }
+    /// Отдать странице выбранный вход; field — в поле с курсором, иначе в первое поле пароля
+    pub fn login(&mut self, i: usize, id: u64, field: bool) {
+        let Some(site) = self.pw_site(i) else { return }; let Some(l) = self.vault.get(id).filter(|l| l.site == site).cloned() else { return };
+        let t = &mut self.tabs[i]; t.shut = true; t.typed = true; if let Some(e) = &t.eng { e.send(Cmd::Fill { site, node: t.field.filter(|_| field), user: l.user, pass: l.pass }); } self.dirty = true;
+    }
+    /// Записи под полем входа; пусто — подсказка не нужна
+    pub fn hints(&self) -> Vec<Login> { let t = self.tab(); if t.field.is_none() || t.shut || !t.focus || !self.cfg.passwords || self.menu.is_some() { return vec![]; } let Some(s) = self.pw_site(self.cur) else { return vec![] }; if !self.vault.rule(&s).hint { return vec![]; } self.vault.of(&s).into_iter().take(5).cloned().collect() }
+    pub fn answer(&mut self, h: Hot) {
+        let Some(a) = self.tabm().ask.take() else { return };
+        let ok = match h { Hot::AskYes => { let ok = self.vault.put(&a.site, &a.user, &a.pass); if ok { self.say("Пароль сохранён"); } ok } Hot::AskNever => { let r = Rule { save: false, ..self.vault.rule(&a.site) }; let ok = self.vault.set_rule(&a.site, r); if ok { self.say("Для этого сайта больше не спрошу"); } ok } _ => true };
+        self.kept(ok); self.refresh("passwords");
+    }
+    pub fn kept(&mut self, ok: bool) { if !ok { self.say(if self.vault.broken { "Файл паролей не читается: он зашифрован другой учётной записью Windows" } else { "Не удалось записать пароли на диск" }); } }
+    /// Пароль в буфере обмена не попадает в журнал Windows и исчезает через минуту
+    pub fn copy_secret(&mut self, s: &str) { let n = crate::input::clip_secret(self.h, s); self.wipe = Some((Instant::now() + Duration::from_secs(60), n)); self.say("Пароль скопирован, через минуту сотру его из буфера обмена"); }
     /// Значок загружает и распаковывает процесс самой страницы
     fn favicon(&mut self, i: usize, x: &Url) {
         if !self.cfg.images || self.favs.contains_key(&x.host) { return; }
@@ -285,12 +345,30 @@ impl App {
             "set" => { let on = !param(q, "v").is_empty(); let k = param(q, "k"); if let Some(b) = self.cfg.flag(&k) { *b = on; } self.applied(&k); }
             "clear-data" => { net::clear_cookies(); net::clear_cache(); aska::js::bind::clear_storage(); aska::host::cleared(); self.say("Данные сайтов очищены"); }
             "pick-dir" => self.acts.push(WinAct::PickDir),
+            "pw-add" => { let (s, n, p) = (param(q, "s"), param(q, "n"), param(q, "p")); match from_user_input(&s).as_ref().and_then(site).filter(|_| !p.is_empty()) { Some(s) => { let ok = self.vault.put(&s, &n, &p); self.kept(ok); if ok { self.say("Пароль сохранён"); } self.internal(i, u("aska://passwords"), Nav::New); } None => self.say("Нужны адрес сайта и пароль") } }
+            "pw-edit" => { let p = param(q, "p"); if p.is_empty() { self.say("Пароль не может быть пустым"); } else { let ok = self.vault.edit(id, &param(q, "n"), &p); self.kept(ok); if ok { self.say("Сохранено"); } self.internal(i, u("aska://passwords"), Nav::New); } }
+            "bug" => {
+                let t = param(q, "t"); if t.trim().is_empty() { self.say("Опишите, что случилось"); return; }
+                let mut s = t.replace("\r\n", "\n").trim().to_string(); if let Some(x) = self.from.as_ref().filter(|_| !param(q, "u").is_empty()) { s += &format!("\n\nСтраница: {x}"); } s += &format!("\n\n{}", about());
+                self.report = s.clone(); let head = t.trim().lines().next().unwrap_or("").chars().take(60).collect::<String>();
+                let (link, whole) = pages::letter(&head, &s); if !whole { crate::input::clip_set(self.h, &s); }
+                if !mail(&link) { crate::input::clip_set(self.h, &s); self.say("Почтовая программа не найдена. Текст отчёта скопирован"); } else if !whole { self.say("Отчёт длинный: вставьте его в письмо через Ctrl+V"); }
+                self.internal(i, u("aska://bugs?done=1"), Nav::New);
+            }
+            "bug-copy" => { crate::input::clip_set(self.h, &self.report.clone()); self.say("Текст отчёта скопирован"); }
+            "bug-addr" => { crate::input::clip_set(self.h, pages::MAIL); self.say("Адрес скопирован"); }
+            "pw-del" => { let ok = self.vault.remove(id); self.kept(ok); self.internal(i, u("aska://passwords"), Nav::Refresh); self.say("Пароль удалён"); }
+            "pw-copy" => if let Some(l) = self.vault.get(id).cloned() { self.copy_secret(&l.pass); },
+            "pw-name" => if let Some(l) = self.vault.get(id) { crate::input::clip_set(self.h, &l.user); self.say("Имя скопировано"); },
+            "pw-open" => if let Some(x) = self.vault.get(id).and_then(|l| Url::parse(&l.site)) { let n = self.add(u("aska://start"), false); self.go(n, x, None, None, false, Nav::New); },
+            "pw-rule" => { let s = param(q, "s"); let mut r = self.vault.rule(&s); if let Some(b) = r.flag(&param(q, "k")) { *b = !param(q, "v").is_empty(); } let ok = Url::parse(&s).as_ref().and_then(site).as_deref() != Some(&s) || self.vault.set_rule(&s, r); self.kept(ok); self.refresh("passwords"); }
             "update" => { self.check(); self.refresh("settings"); }
             _ => {}
         }
         self.dirty = true;
     }
-    pub fn applied(&mut self, k: &str) { self.cfg.save(); if k == "history" && !self.cfg.history { self.st.clear_history(); } let o = self.opts(); for t in &self.tabs { if let Some(e) = &t.eng { e.send(Cmd::Opts(o.clone())); } } self.refresh("settings"); self.dirty = true; }
+    pub fn applied(&mut self, k: &str) { self.cfg.save(); if k == "dark" { self.paint_theme(); } if k == "history" && !self.cfg.history { self.st.clear_history(); } let o = self.opts(); for t in &self.tabs { if let Some(e) = &t.eng { e.send(Cmd::Opts(o.clone())); } } self.refresh("settings"); self.dirty = true; }
+    fn paint_theme(&mut self) { set_light(!self.cfg.dark); self.acts.push(WinAct::Theme(self.cfg.dark)); self.dirty = true; }
     pub fn set_dir(&mut self, d: std::path::PathBuf) { self.cfg.dir = d; self.cfg.save(); self.refresh("settings"); }
 
     // ---------- Обновления ----------
@@ -325,7 +403,7 @@ impl App {
     pub fn activate(&mut self, on: bool) { self.active = on; if !on { self.menu = None; self.press = Hot::None; } self.blink = Instant::now(); self.dirty = true; }
     fn save_tabs(&self, force: bool) { if self.cfg.session || force { save_session(&self.tabs.iter().filter(|t| t.url.is_web()).map(|t| t.url.to_string()).collect::<Vec<_>>()); } }
     pub fn closing(&mut self, r: (i32, i32, i32, i32, bool)) { self.cfg.win = Some(r); self.cfg.save(); self.save_tabs(false); if !self.cfg.session { save_session(&[]); } }
-    pub fn save_all(&mut self) { self.st.flush(); self.dl.pause_all(); }
+    pub fn save_all(&mut self) { if let Some((_, n)) = self.wipe.take() { crate::input::clip_wipe(self.h, n); } self.st.flush(); self.dl.pause_all(); }
 
     /// Один шаг: нужен ли кадр и сколько можно спать (мс). 0 — сразу следующий.
     pub fn pump(&mut self) -> u32 {
@@ -340,6 +418,7 @@ impl App {
         // Сеть вернулась: повторяем открытие страницы
         if self.tab().err.as_ref().is_some_and(|e| e.1 == NetErr::Offline) && !self.tab().loading { wait = wait.min(1500); if net::online() && self.tab().t0.elapsed() > Duration::from_secs(3) { let i = self.cur; self.command(i, "retry", ""); } }
         if self.cfg.updates { wait = wait.min((self.next_up.saturating_duration_since(now)).as_millis().max(50)); }
+        if let Some((t, n)) = self.wipe { if now >= t { self.wipe = None; crate::input::clip_wipe(self.h, n); } else { wait = wait.min((t - now).as_millis() + 5); } }
         if self.iconic { return wait as u32; }
         let since = (now - self.last).as_millis();
         if let Some(t) = &self.toast { let e = t.1.elapsed().as_millis(); if e > 3600 { self.dirty = true; } else { wait = wait.min(3601 - e); } }
@@ -357,4 +436,8 @@ impl App {
 }
 fn now_secs() -> u64 { now() }
 pub fn param(q: &str, k: &str) -> String { q.split('&').filter_map(|p| p.split_once('=')).find(|p| p.0 == k).map(|p| percent_decode(&p.1.replace('+', " "))).unwrap_or_default() }
+/// Что полезно знать разработчику: ни адресов, ни имени пользователя здесь нет
+fn about() -> String { format!("ASKA {}, Windows {}", net::VERSION, aska::install::windows()) }
+/// Открывает готовое письмо в почтовой программе; отправляет его сам пользователь
+fn mail(link: &str) -> bool { if std::env::var_os("ASKA_TEST").is_some() { return std::fs::write(aska::store::dir().join("letter.txt"), link).is_ok(); } unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(link), None, None, SW_SHOWNORMAL).0 as usize > 32 } }
 pub fn shell(verb: &str, file: &str, args: &str) { use windows::Win32::UI::Shell::ShellExecuteW; unsafe { ShellExecuteW(None, &HSTRING::from(verb), &HSTRING::from(file), &HSTRING::from(args), None, SW_SHOWNORMAL); } }

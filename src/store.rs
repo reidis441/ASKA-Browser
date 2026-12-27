@@ -20,9 +20,9 @@ fn crypt(b: &[u8], enc: bool) -> Option<Vec<u8>> {
         Some(v)
     }
 }
-fn write(name: &str, b: &[u8]) { let d = dir(); let _ = std::fs::create_dir_all(&d); let t = d.join(format!("{name}~")); if std::fs::write(&t, b).is_ok() { let _ = std::fs::rename(&t, d.join(name)); } }
-fn secret(name: &str) -> String { std::fs::read(dir().join(name)).ok().and_then(|b| crypt(&b, false)).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default() }
-fn keep(name: &str, s: &str) { if let Some(b) = crypt(s.as_bytes(), true) { write(name, &b); } }
+fn write(name: &str, b: &[u8]) -> bool { let d = dir(); let _ = std::fs::create_dir_all(&d); let t = d.join(format!("{name}~")); std::fs::write(&t, b).is_ok() && std::fs::rename(&t, d.join(name)).is_ok() }
+pub fn secret(name: &str) -> String { std::fs::read(dir().join(name)).ok().and_then(|b| crypt(&b, false)).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default() }
+pub fn keep(name: &str, s: &str) -> bool { crypt(s.as_bytes(), true).is_some_and(|b| write(name, &b)) }
 fn flat(s: &str) -> String { s.replace(['\t', '\n', '\r'], " ") }
 
 pub const ENGINES: [(&str, &str, &str); 4] = [
@@ -33,8 +33,8 @@ pub const ENGINES: [(&str, &str, &str); 4] = [
 ];
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Cfg { pub engine: usize, pub dark: bool, pub block: bool, pub images: bool, pub js: bool, pub history: bool, pub session: bool, pub art: bool, pub clock: bool, pub tiles: bool, pub updates: bool, pub dir: PathBuf, pub win: Option<(i32, i32, i32, i32, bool)> }
-impl Default for Cfg { fn default() -> Self { Cfg { engine: 0, dark: true, block: true, images: true, js: true, history: true, session: false, art: true, clock: true, tiles: true, updates: true, dir: known(&FOLDERID_Downloads), win: None } } }
+pub struct Cfg { pub engine: usize, pub dark: bool, pub block: bool, pub images: bool, pub js: bool, pub history: bool, pub session: bool, pub art: bool, pub clock: bool, pub tiles: bool, pub updates: bool, pub passwords: bool, pub dir: PathBuf, pub win: Option<(i32, i32, i32, i32, bool)> }
+impl Default for Cfg { fn default() -> Self { Cfg { engine: 0, dark: true, block: true, images: true, js: true, history: true, session: false, art: true, clock: true, tiles: true, updates: true, passwords: true, dir: known(&FOLDERID_Downloads), win: None } } }
 impl Cfg {
     pub fn load() -> Cfg {
         let mut c = Cfg::default();
@@ -47,11 +47,11 @@ impl Cfg {
         }
         c
     }
-    pub fn flag(&mut self, k: &str) -> Option<&mut bool> { Some(match k { "dark" => &mut self.dark, "block" => &mut self.block, "images" => &mut self.images, "js" => &mut self.js, "history" => &mut self.history, "session" => &mut self.session, "art" => &mut self.art, "clock" => &mut self.clock, "tiles" => &mut self.tiles, "updates" => &mut self.updates, _ => return None }) }
+    pub fn flag(&mut self, k: &str) -> Option<&mut bool> { Some(match k { "dark" => &mut self.dark, "block" => &mut self.block, "images" => &mut self.images, "js" => &mut self.js, "history" => &mut self.history, "session" => &mut self.session, "art" => &mut self.art, "clock" => &mut self.clock, "tiles" => &mut self.tiles, "passwords" => &mut self.passwords, "updates" => &mut self.updates, _ => return None }) }
     pub fn save(&self) {
         let mut c = self.clone();
         let mut o = format!("engine={}\ndir={}\n", self.engine, self.dir.display());
-        for k in ["dark", "block", "images", "js", "history", "session", "art", "clock", "tiles", "updates"] { o += &format!("{k}={}\n", *c.flag(k).unwrap() as u8); }
+        for k in ["dark", "block", "images", "js", "history", "session", "art", "clock", "tiles", "updates", "passwords"] { o += &format!("{k}={}\n", *c.flag(k).unwrap() as u8); }
         if let Some(w) = self.win { o += &format!("win={},{},{},{},{}\n", w.0, w.1, w.2, w.3, w.4 as u8); }
         write("settings.txt", o.as_bytes());
     }

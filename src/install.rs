@@ -30,6 +30,8 @@ fn known(id: &GUID) -> Option<PathBuf> { unsafe { let p = SHGetKnownFolderPath(i
 fn default_dir() -> PathBuf { known(&FOLDERID_UserProgramFiles).or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Programs"))).unwrap_or_else(|| "C:\\".into()).join(NAME) }
 fn reg(path: &str, name: Option<&str>, v: &str) -> Res<()> { let w: Vec<u16> = v.encode_utf16().chain([0]).collect(); let n = name.map(HSTRING::from); unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(path), n.as_ref().map(|n| PCWSTR(n.as_ptr())).unwrap_or(PCWSTR::null()), REG_SZ.0, Some(w.as_ptr() as _), w.len() as u32 * 2) }.ok().map_err(|e| e.message()) }
 fn reg_num(path: &str, name: &str, v: u32) { unsafe { let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(path), &HSTRING::from(name), REG_DWORD.0, Some(&v as *const _ as _), 4); } }
+/// Номер сборки Windows
+pub fn windows() -> String { let mut b = [0u16; 64]; let mut n = 128u32; unsafe { if RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"), w!("CurrentBuild"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)).is_err() { return "?".into(); } } String::from_utf16_lossy(&b[..(n as usize / 2).saturating_sub(1)]) }
 fn reg_get(path: &str, name: &str) -> Option<String> { let mut b = [0u16; 1024]; let mut n = 2048u32; unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)) }.ok().ok()?; Some(String::from_utf16_lossy(&b[..(n as usize / 2).saturating_sub(1)])) }
 fn un_key() -> String { format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{NAME}") }
 fn links() -> [Option<PathBuf>; 2] { [known(&FOLDERID_Programs), known(&FOLDERID_Desktop)].map(|p| p.map(|p| p.join(format!("{NAME}.lnk")))) }
@@ -128,24 +130,24 @@ impl App {
         self.ui.start(dt, self.mouse); self.hots.clear();
         let art = R::new(0.0, BAR_H, w * 0.49, h - BAR_H);
         let (mx, my) = self.mouse; self.art.step(dt, if mx < -100.0 { (0.0, 0.0) } else { ((mx / w - 0.3) * 1.5, (my / h - 0.45) * 1.6) });
-        self.art.render(&self.g, art, BG);
+        self.art.render(&self.g, art, bg());
         let up = 14.0 * (1.0 - self.ui.from("in", 0.0, 1.0, 6.0)); let a = self.ui.from("in", 0.0, 1.0, 6.0);
-        let g = &mut self.g; g.begin(); g.clear(BG);
+        let g = &mut self.g; g.begin(); g.clear(bg());
         self.art.draw(g, art);
         if let Some(b) = g.linear((0.0, h - 150.0), (0.0, h), &[(0.0, 0x0a0b0f00), (1.0, 0x0a0b0fff)], 0.85) { g.fill_with(R::new(0.0, h - 150.0, art.w, 150.0), 0.0, &b.into()); }
-        wordmark(g, 30.0, h - 66.0, 34.0, WHITE, a);
+        wordmark(g, 30.0, h - 66.0, 34.0, ink(), a);
         // Заголовок
-        g.fill(R::new(0.0, 0.0, w, BAR_H), 0.0, BG, 1.0); g.line(0.0, BAR_H - 0.5, w, BAR_H - 0.5, 1.0, WHITE, 0.055);
-        logo(g, 26.0, BAR_H / 2.0 + 1.0, 17.0, WHITE, 1.0);
-        let q = g.label("ASKA", R::new(46.0, 0.0, 200.0, BAR_H), &k(13.0, 600), FG, 1.0, Al::L); g.label(&format!("•  {} {} / Windows", if del { "Удаление" } else { "Установка" }, net::VERSION), R::new(54.0 + q, 0.0, 300.0, BAR_H), &k(12.5, 400), DIM, 1.0, Al::L);
+        g.fill(R::new(0.0, 0.0, w, BAR_H), 0.0, bg(), 1.0); g.line(0.0, BAR_H - 0.5, w, BAR_H - 0.5, 1.0, ink(), 0.055);
+        logo(g, 26.0, BAR_H / 2.0 + 1.0, 17.0, ink(), 1.0);
+        let q = g.label("ASKA", R::new(46.0, 0.0, 200.0, BAR_H), &k(13.0, 600), fg(), 1.0, Al::L); g.label(&format!("•  {} {} / Windows", if del { "Удаление" } else { "Установка" }, net::VERSION), R::new(54.0 + q, 0.0, 300.0, BAR_H), &k(12.5, 400), dim(), 1.0, Al::L);
         let (mi, cl) = (R::new(w - 92.0, 0.0, 46.0, 36.0), R::new(w - 46.0, 0.0, 46.0, 36.0));
         self.hots.push((Hot::Min, mi)); self.hots.push((Hot::Close, cl));
-        self.ui.glide(g, "win", (self.hover == Hot::Min).then_some(mi), 8.0, self.press == Hot::Min, WHITE, 0.09);
+        self.ui.glide(g, "win", (self.hover == Hot::Min).then_some(mi), 8.0, self.press == Hot::Min, ink(), 0.09);
         let red = self.ui.on("red", self.hover == Hot::Close); g.fill(cl, 0.0, 0xe0394aff, red);
-        for (i, r, o) in [(Ic::Min, mi, self.hover == Hot::Min), (Ic::Cross, cl, self.hover == Hot::Close)] { icon(g, i, r.x + 23.0, 18.0, 17.0, 1.6, if o { WHITE } else { DIM }, 1.0); }
+        for (i, r, o) in [(Ic::Min, mi, self.hover == Hot::Min), (Ic::Cross, cl, self.hover == Hot::Close)] { icon(g, i, r.x + 23.0, 18.0, 17.0, 1.6, if o { ink() } else { dim() }, 1.0); }
         // Правая часть
         let (x, cw) = (w * 0.53, w * 0.47 - 44.0); let mut y = BAR_H + 62.0 + up;
-        g.label("ASKA", R::new(x, y, 80.0, 22.0), &k(13.0, 600), FG, a, Al::L); g.line(x + 46.0, y + 5.0, x + 46.0, y + 18.0, 1.0, WHITE, 0.2 * a); g.label(&format!("Windows x64  /  {}", net::VERSION), R::new(x + 58.0, y, cw, 22.0), &k(12.5, 400), DIM, a, Al::L);
+        g.label("ASKA", R::new(x, y, 80.0, 22.0), &k(13.0, 600), fg(), a, Al::L); g.line(x + 46.0, y + 5.0, x + 46.0, y + 18.0, 1.0, ink(), 0.2 * a); g.label(&format!("Windows x64  /  {}", net::VERSION), R::new(x + 58.0, y, cw, 22.0), &k(12.5, 400), dim(), a, Al::L);
         y += 48.0;
         let (head, text, btn) = match &st {
             St::Ready => ("Установка".to_string(), "Лёгкий браузер с собственным движком. Последняя версия скачается с GitHub, права администратора не нужны.".to_string(), "Установить"),
@@ -158,36 +160,36 @@ impl App {
             St::Deleting => ("Удаляю".into(), "Это займёт пару секунд.".into(), ""),
             St::Deleted => ("ASKA удалён".into(), "Спасибо, что попробовали.".into(), "Закрыть"),
         };
-        g.label(&head, R::new(x, y, cw, 48.0), &k(34.0, 600), FG, a, Al::L); y += 60.0;
+        g.label(&head, R::new(x, y, cw, 48.0), &k(34.0, 600), fg(), a, Al::L); y += 60.0;
         let mut line = String::new(); let f = k(14.0, 400); let mut rows = vec![];
         for t in text.split(' ') { let n = if line.is_empty() { t.to_string() } else { format!("{line} {t}") }; if g.measure(&n, &f).0 > cw && !line.is_empty() { rows.push(std::mem::replace(&mut line, t.to_string())); } else { line = n; } } rows.push(line);
-        for r in rows.iter().take(5) { g.label(r, R::new(x, y, cw + 8.0, 22.0), &f, DIM, a, Al::L); y += 22.0; }
+        for r in rows.iter().take(5) { g.label(r, R::new(x, y, cw + 8.0, 22.0), &f, dim(), a, Al::L); y += 22.0; }
         y = y.max(BAR_H + 62.0 + 48.0 + 60.0 + 44.0 + up) + 22.0;
         match &st {
             St::Load(n, t) => {
                 let p = self.ui.to("p", if *t > 0 { *n as f32 / *t as f32 } else { 0.0 }, 9.0);
-                let b = R::new(x, y + 6.0, cw, 6.0); g.fill(b, 3.0, WHITE, 0.10);
-                if *t == 0 { let s = (self.born.elapsed().as_secs_f32() * 1.1).sin() * 0.5 + 0.5; g.fill(R::new(x + s * cw * 0.7, b.y, cw * 0.3, 6.0), 3.0, WHITE, 0.8); } else { g.fill(R::new(x, b.y, (cw * p).max(6.0), 6.0), 3.0, WHITE, 1.0); g.label(&format!("{:.0}%", p * 100.0), R::new(x, y + 20.0, 80.0, 22.0), &k(13.0, 600), FG, 1.0, Al::L); g.label(&format!("{:.1} из {:.1} МБ", *n as f32 / 1048576.0, *t as f32 / 1048576.0).replace('.', ","), R::new(x, y + 20.0, cw, 22.0), &k(12.5, 400), DIM, 1.0, Al::R); }
+                let b = R::new(x, y + 6.0, cw, 6.0); g.fill(b, 3.0, ink(), 0.10);
+                if *t == 0 { let s = (self.born.elapsed().as_secs_f32() * 1.1).sin() * 0.5 + 0.5; g.fill(R::new(x + s * cw * 0.7, b.y, cw * 0.3, 6.0), 3.0, ink(), 0.8); } else { g.fill(R::new(x, b.y, (cw * p).max(6.0), 6.0), 3.0, ink(), 1.0); g.label(&format!("{:.0}%", p * 100.0), R::new(x, y + 20.0, 80.0, 22.0), &k(13.0, 600), fg(), 1.0, Al::L); g.label(&format!("{:.1} из {:.1} МБ", *n as f32 / 1048576.0, *t as f32 / 1048576.0).replace('.', ","), R::new(x, y + 20.0, cw, 22.0), &k(12.5, 400), dim(), 1.0, Al::R); }
             }
             St::Ready | St::Done(_) | St::Fail(_) if !del => {
                 let r = R::new(x, y, cw, 46.0); let can = !matches!(st, St::Done(_)); if can { self.hots.push((Hot::Dir, r)); }
-                let e = self.ui.on("dir", self.hover == Hot::Dir); g.fill(r, 14.0, FIELD, a); g.fill(r, 14.0, WHITE, 0.03 * e); g.stroke(r, 14.0, 1.0, WHITE, (0.08 + 0.14 * e) * a);
-                icon(g, Ic::Folder, r.x + 24.0, r.y + 23.0, 18.0, 1.5, DIM, a); let s = self.dir.display().to_string(); g.clip(R::new(r.x + 44.0, r.y, r.w - 44.0 - if can { 88.0 } else { 14.0 }, r.h)); g.label(&s, R::new(r.x + 44.0, r.y, 2000.0, r.h), &k(13.0, 400), FG, a, Al::L); g.unclip();
-                if can { g.label("Изменить", R::new(r.x, r.y, r.w - 16.0, r.h), &k(12.5, 400), if e > 0.5 { FG } else { DIM }, a, Al::R); }
+                let e = self.ui.on("dir", self.hover == Hot::Dir); g.fill(r, 14.0, field(), a); g.fill(r, 14.0, ink(), 0.03 * e); g.stroke(r, 14.0, 1.0, ink(), (0.08 + 0.14 * e) * a);
+                icon(g, Ic::Folder, r.x + 24.0, r.y + 23.0, 18.0, 1.5, dim(), a); let s = self.dir.display().to_string(); g.clip(R::new(r.x + 44.0, r.y, r.w - 44.0 - if can { 88.0 } else { 14.0 }, r.h)); g.label(&s, R::new(r.x + 44.0, r.y, 2000.0, r.h), &k(13.0, 400), fg(), a, Al::L); g.unclip();
+                if can { g.label("Изменить", R::new(r.x, r.y, r.w - 16.0, r.h), &k(12.5, 400), if e > 0.5 { fg() } else { dim() }, a, Al::R); }
             }
             _ => {}
         }
         if matches!(st, St::Ready | St::AskDel) {
             let cy = if del { y } else { y + 60.0 }; let r = R::new(x - 6.0, cy, cw, 34.0); self.hots.push((Hot::Check, r)); let e = self.ui.on("chk", self.hover == Hot::Check); let on = self.ui.on("chkon", self.check);
-            let b = R::new(x, cy + 7.0, 20.0, 20.0); g.stroke(b, 6.0, 1.4, WHITE, (0.25 + 0.3 * e) * a); g.fill(b, 6.0, WHITE, on * a); if on > 0.05 { icon(g, Ic::Check, b.x + 10.0, b.y + 10.0, 19.0 * on, 2.0, BG, on); }
-            g.label(if del { "Стереть также историю, закладки и настройки" } else { "Ярлык на рабочем столе" }, R::new(x + 32.0, cy, cw, 34.0), &k(13.5, 400), if e > 0.5 { FG } else { DIM }, a, Al::L);
+            let b = R::new(x, cy + 7.0, 20.0, 20.0); g.stroke(b, 6.0, 1.4, ink(), (0.25 + 0.3 * e) * a); g.fill(b, 6.0, ink(), on * a); if on > 0.05 { icon(g, Ic::Check, b.x + 10.0, b.y + 10.0, 19.0 * on, 2.0, bg(), on); }
+            g.label(if del { "Стереть также историю, закладки и настройки" } else { "Ярлык на рабочем столе" }, R::new(x + 32.0, cy, cw, 34.0), &k(13.5, 400), if e > 0.5 { fg() } else { dim() }, a, Al::L);
         }
         if !btn.is_empty() {
             let r = R::new(x, h - 140.0 + up, cw, 52.0); self.hots.push((Hot::Go, r)); let e = self.ui.on("go", self.hover == Hot::Go); let p = self.ui.to("gop", (self.press == Hot::Go) as u8 as f32, 26.0); let z = r.inset(2.0 * p - 1.5 * e);
-            g.stroke(r.inset(-5.0 * e), 22.0, 4.0, WHITE, 0.13 * e * a); g.fill(z, 17.0, WHITE, a); g.label(btn, z, &k(15.0, 600), BG, a, Al::C);
-            if e > 0.0 { icon(g, Ic::Go, z.x + z.w - 30.0 + 5.0 * e, z.y + z.h / 2.0, 19.0, 1.9, BG, e * a); }
+            g.stroke(r.inset(-5.0 * e), 22.0, 4.0, ink(), 0.13 * e * a); g.fill(z, 17.0, ink(), a); g.label(btn, z, &k(15.0, 600), bg(), a, Al::C);
+            if e > 0.0 { icon(g, Ic::Go, z.x + z.w - 30.0 + 5.0 * e, z.y + z.h / 2.0, 19.0, 1.9, bg(), e * a); }
         }
-        if st != St::Deleted { let r = R::new(x + cw / 2.0 - 60.0, h - 74.0 + up, 120.0, 32.0); self.hots.push((Hot::Exit, r)); self.ui.glide(g, "exit", (self.hover == Hot::Exit).then_some(r), 16.0, self.press == Hot::Exit, WHITE, 0.08); g.label(if matches!(st, St::Load(..)) { "Отменить" } else { "Закрыть" }, r, &k(13.5, 400), if self.hover == Hot::Exit { FG } else { DIM }, a, Al::C); }
+        if st != St::Deleted { let r = R::new(x + cw / 2.0 - 60.0, h - 74.0 + up, 120.0, 32.0); self.hots.push((Hot::Exit, r)); self.ui.glide(g, "exit", (self.hover == Hot::Exit).then_some(r), 16.0, self.press == Hot::Exit, ink(), 0.08); g.label(if matches!(st, St::Load(..)) { "Отменить" } else { "Закрыть" }, r, &k(13.5, 400), if self.hover == Hot::Exit { fg() } else { dim() }, a, Al::C); }
         if g.end(true).is_err() { if let Ok(mut n) = Gfx::new(Some(hwnd()), (w * self.scale) as u32, (h * self.scale) as u32, self.scale) { n.interval = self.g.interval; self.g = n; self.art.free(); } }
         let m = self.mouse; self.hover = self.at(m.0, m.1);
     }

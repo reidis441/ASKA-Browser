@@ -4,6 +4,8 @@ fn main() {
     println!("cargo:rerun-if-changed=assets"); println!("cargo:rerun-if-changed=build.rs"); println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()); let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let ver = std::env::var("CARGO_PKG_VERSION").unwrap(); let n = format!("{},0", ver.split('-').next().unwrap().replace('.', ","));
+    // Media Foundation загружается только там, где играет видео: главный процесс остаётся лёгким, а Windows без неё (выпуск N) всё равно запускает браузер
+    for k in ["bin=aska", "examples", "tests"] { println!("cargo:rustc-link-arg-{k}=/DELAYLOAD:mfplat.dll"); println!("cargo:rustc-link-arg-{k}=delayimp.lib"); }
     let Some(rc) = find() else { println!("cargo:warning=rc.exe не найден: сборка без значка"); return };
     let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
     for (bin, name, file) in [("aska", "ASKA", "aska.exe"), ("aska-setup", "Установка ASKA", "ASKA-Setup.exe")] {

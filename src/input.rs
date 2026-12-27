@@ -1,6 +1,6 @@
 //! Мышь, клавиатура, меню, выделение, поиск по странице.
 use crate::app::*;
-use crate::draw::{STRIP, TOP};
+use crate::draw::STRIP;
 use aska::{engine::{Cmd, Key, Mouse}, paint::*, store::*, ui::*, url::*};
 use std::time::Instant;
 use windows::core::*;
@@ -9,6 +9,13 @@ use windows::Win32::System::{DataExchange::*, Memory::*};
 use windows::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
 pub fn clip_set(h: HWND, s: &str) { unsafe { if OpenClipboard(h).is_err() { return; } let _ = EmptyClipboard(); let v: Vec<u16> = s.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().chain([0]).collect(); if let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, v.len() * 2) { let p = GlobalLock(m) as *mut u16; if !p.is_null() { std::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len()); let _ = GlobalUnlock(m); let _ = SetClipboardData(13, HANDLE(m.0)); } } let _ = CloseClipboard(); } }
+/// То же для пароля: журнал буфера обмена и облако Windows его не запоминают. Возвращает номер содержимого.
+pub fn clip_secret(h: HWND, s: &str) -> u32 {
+    clip_set(h, s);
+    unsafe { if OpenClipboard(h).is_ok() { for n in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("CanIncludeInClipboardHistory"), w!("CanUploadToCloudClipboard")] { let f = RegisterClipboardFormatW(n); if let Ok(m) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4) { let _ = SetClipboardData(f, HANDLE(m.0)); } } let _ = CloseClipboard(); } GetClipboardSequenceNumber() }
+}
+/// Стирает пароль, если пользователь не успел скопировать что-то другое
+pub fn clip_wipe(h: HWND, n: u32) { unsafe { if GetClipboardSequenceNumber() == n && OpenClipboard(h).is_ok() { let _ = EmptyClipboard(); let _ = CloseClipboard(); } } }
 pub fn clip_get(h: HWND) -> String { unsafe { if OpenClipboard(h).is_err() { return String::new(); } let mut o = String::new(); if let Ok(m) = GetClipboardData(13) { let g = HGLOBAL(m.0); let p = GlobalLock(g) as *const u16; if !p.is_null() { let n = GlobalSize(g) / 2; let s = std::slice::from_raw_parts(p, n.min(4 << 20)); o = String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]); let _ = GlobalUnlock(g); } } let _ = CloseClipboard(); o } }
 
 impl App {
@@ -16,7 +23,7 @@ impl App {
     pub fn nc_hit(&mut self, x: i32, y: i32) -> u32 {
         let (x, y) = (x as f32 / self.g.scale, y as f32 / self.g.scale);
         if self.menu.is_some() || self.dlg.is_some() { return HTCLIENT; }
-        if y < STRIP { match self.pick(x, y) { Hot::None => return HTCAPTION, Hot::Max => return HTMAXBUTTON, _ => {} } }
+        if y < STRIP && !self.full { match self.pick(x, y) { Hot::None => return HTCAPTION, Hot::Max => return HTMAXBUTTON, _ => {} } }
         HTCLIENT
     }
     pub fn cursor(&self) -> PCWSTR {
@@ -27,7 +34,7 @@ impl App {
         }
     }
     /// Точка окна → координаты страницы (без прокрутки)
-    fn local(&self, p: (f32, f32)) -> (f32, f32) { let z = self.tab().zoom; (p.0 / z, (p.1 - TOP) / z) }
+    fn local(&self, p: (f32, f32)) -> (f32, f32) { let z = self.tab().zoom; (p.0 / z, (p.1 - self.top()) / z) }
     pub fn hover_page(&mut self, p: (f32, f32)) {
         let old = self.phit;
         self.phit = None;
@@ -78,7 +85,7 @@ impl App {
         if self.menu.is_some() && !matches!(h, Hot::Item(_)) { let o = self.menu.as_ref().unwrap().owner; self.menu = None; self.press = Hot::None; self.hover = self.pick_under(p); if self.hover != o { self.press = self.hover; } else { return; } if self.press == Hot::Page { return; } }
         if self.dlg.is_some() && h == Hot::Shade { self.dlg = None; self.unfocus(); return; }
         let h = self.press;
-        if !matches!(h, Hot::Addr | Hot::Search | Hot::Find | Hot::DlgField | Hot::Sugg(_) | Hot::Dlg | Hot::DlgOk | Hot::Go | Hot::FindNext | Hot::FindPrev | Hot::Item(_)) { self.unfocus(); }
+        if !matches!(h, Hot::Addr | Hot::Search | Hot::Find | Hot::DlgField | Hot::Sugg(_) | Hot::Dlg | Hot::DlgOk | Hot::Go | Hot::Hint(_) | Hot::FindNext | Hot::FindPrev | Hot::Item(_)) { self.unfocus(); }
         let f = match h { Hot::Addr => Some(Field::Addr), Hot::Search => Some(Field::Home), Hot::Find => Some(Field::Find), Hot::DlgField => Some(Field::Dlg), _ => None };
         if let Some(f) = f {
             let had = self.focus == Some(f); self.set_focus(f);
@@ -118,7 +125,7 @@ impl App {
         let r = self.hots.iter().rev().find(|q| q.0 == h).map(|q| q.1).unwrap_or_default();
         match h {
             Hot::TabX(id) => self.close(id), Hot::NewTab => self.run(Do::New), Hot::Ver => self.upgrade(), Hot::Gear => self.page("settings"),
-            Hot::Theme => { self.cfg.dark = !self.cfg.dark; self.applied("dark"); let s = if self.cfg.dark { "Сайты с тёмным оформлением покажут его" } else { "Сайты покажут светлое оформление" }; self.say(s); }
+            Hot::Theme => { self.cfg.dark = !self.cfg.dark; self.applied("dark"); self.say(if self.cfg.dark { "Тёмная тема" } else { "Светлая тема" }); }
             Hot::Min => self.acts.push(WinAct::Min), Hot::Max => self.acts.push(WinAct::Max), Hot::Close => self.acts.push(WinAct::Close),
             Hot::Back => self.hist_step(-1), Hot::Fwd => self.hist_step(1), Hot::Reload => self.reload(), Hot::Home => { let i = self.cur; self.internal(i, Url::parse("aska://start").unwrap(), Nav::New); }
             Hot::Star => self.run(Do::Mark), Hot::Dl => self.page("downloads"), Hot::Marks | Hot::MarksB => self.page("bookmarks"), Hot::Hist => self.page("history"), Hot::NotesB => self.page("notes"),
@@ -129,6 +136,9 @@ impl App {
             Hot::Tile(i) => if let Some(x) = self.st.tiles.get(i).and_then(|t| Url::parse(&t.url)) { if m.ctrl { self.open_bg(x) } else { let c = self.cur; self.go(c, x, None, None, false, Nav::New) } },
             Hot::TileAdd => { self.dlg = Some(Instant::now()); self.ed[3].set(""); self.set_focus(Field::Dlg); }
             Hot::DlgOk => self.add_tile(),
+            Hot::Key => self.key_menu(r), Hot::Bugs => { let x = self.tab().shown().clone(); self.from = x.is_web().then_some(x); self.page("bugs") }
+            Hot::Hint(k) => { match self.hints().get(k).map(|l| l.id) { Some(l) => { let c = self.cur; self.login(c, l, true); } None => { self.tabm().shut = true; self.page("passwords"); } } }
+            Hot::AskYes | Hot::AskNo | Hot::AskNever => self.answer(h),
             Hot::Pause => { self.cfg.art = !self.cfg.art; self.cfg.save(); }
             Hot::Sugg(i) => self.take(i, m.ctrl),
             Hot::Item(i) => { if let Some(mn) = self.menu.take() { if let Some(it) = mn.items.into_iter().nth(i) { self.run(it.a); } } }
@@ -149,13 +159,22 @@ impl App {
     pub fn link(&self) -> Option<Url> { let l = self.tab().list.as_ref()?; match &l.hits.get(self.phit?)?.kind { HitKind::Link(s) => Url::parse(s), _ => None } }
 
     // ---------- Меню ----------
-    pub fn open_menu(&mut self, items: Vec<Mi>, x: f32, y: f32, right: bool, owner: Hot) { if items.is_empty() { return; } let k = self.field_font(Field::Addr); let w = items.iter().map(|i| self.g.measure(&i.t, &k).0 + if i.k.is_empty() { 0.0 } else { self.g.measure(i.k, &k).0 + 30.0 } + if i.on.is_some() { 26.0 } else { 0.0 }).fold(0.0, f32::max) + 40.0; self.menu = Some(Menu { items, x, y, w: w.clamp(170.0, 420.0), right, up: false, skip: 0, t: Instant::now(), owner, key: usize::MAX }); self.sugg.clear(); self.dirty = true; }
+    pub fn open_menu(&mut self, items: Vec<Mi>, x: f32, y: f32, right: bool, owner: Hot) { if items.is_empty() { return; } let k = self.field_font(Field::Addr); let any = items.iter().any(|i| i.on.is_some()); let w = items.iter().map(|i| self.g.measure(&i.t, &k).0 + if i.k.is_empty() { 0.0 } else { self.g.measure(i.k, &k).0 + 30.0 } + if any { 26.0 } else { 0.0 }).fold(0.0, f32::max) + 40.0; self.menu = Some(Menu { items, x, y, w: w.clamp(170.0, 420.0), right, up: false, skip: 0, t: Instant::now(), owner, key: usize::MAX }); self.sugg.clear(); self.dirty = true; }
     fn main_menu(&mut self, r: R) {
         let s = |m: Mi| Mi { sep: true, ..m };
         let z = format!("Масштаб: {:.0}%", self.tab().zoom * 100.0);
-        let mut v = vec![mi("Новая вкладка", "Ctrl+T", Do::New), mi("Вернуть закрытую вкладку", "Ctrl+Shift+T", Do::Reopen), s(mi("Загрузки", "Ctrl+J", Do::Page("downloads"))), mi("История", "Ctrl+H", Do::Page("history")), mi("Закладки", "Ctrl+Shift+O", Do::Page("bookmarks")), mi("Заметки", "", Do::Page("notes")), s(mi("Найти на странице", "Ctrl+F", Do::Find)), mi("Крупнее", "Ctrl +", Do::Zoom(1)), mi("Мельче", "Ctrl −", Do::Zoom(-1)), mi(&z, "Ctrl+0", Do::Zoom(0)), s(mi("Проверить обновления", "", Do::Update)), mi("Настройки", "", Do::Page("settings")), s(mi("Закрыть ASKA", "Alt+F4", Do::Quit))];
+        let mut v = vec![mi("Новая вкладка", "Ctrl+T", Do::New), mi("Вернуть закрытую вкладку", "Ctrl+Shift+T", Do::Reopen), s(mi("Загрузки", "Ctrl+J", Do::Page("downloads"))), mi("История", "Ctrl+H", Do::Page("history")), mi("Закладки", "Ctrl+Shift+O", Do::Page("bookmarks")), mi("Заметки", "", Do::Page("notes")), mi("Пароли", "", Do::Page("passwords")), s(mi("Найти на странице", "Ctrl+F", Do::Find)), mi("Крупнее", "Ctrl +", Do::Zoom(1)), mi("Мельче", "Ctrl −", Do::Zoom(-1)), mi(&z, "Ctrl+0", Do::Zoom(0)), s(mi("Проверить обновления", "", Do::Update)), mi("Настройки", "", Do::Page("settings")), mi("Сообщить об ошибке", "", Do::Bugs), s(mi("Закрыть ASKA", "Alt+F4", Do::Quit))];
         if self.closed.is_empty() { v.remove(1); }
         self.open_menu(v, r.x + r.w, r.y + r.h + 6.0, true, Hot::Menu);
+    }
+    /// Ключ в адресной строке: входы и правила открытого сайта
+    fn key_menu(&mut self, r: R) {
+        let Some(s) = self.pw_site(self.cur) else { return }; let u = self.vault.rule(&s); let sep = |m: Mi| Mi { sep: true, ..m };
+        let mut v: Vec<Mi> = self.vault.of(&s).into_iter().take(8).map(|l| mi(&format!("Войти: {}", if l.user.is_empty() { "без имени" } else { &l.user }), "", Do::Login(l.id))).collect();
+        let on = |t: &str, k: &'static str, on| Mi { on: Some(on), ..mi(t, "", Do::Rule(k)) };
+        v.push(sep(on("Предлагать сохранить пароль", "save", u.save))); v.push(on("Подсказывать под полем входа", "hint", u.hint)); if aska::pass::safe(&s) { v.push(on("Подставлять сразу при открытии", "auto", u.auto)); }
+        v.push(sep(mi("Придумать и скопировать пароль", "", Do::Invent))); v.push(mi("Все пароли", "", Do::Page("passwords"))); v[0].sep = false;
+        self.open_menu(v, r.x + r.w, r.y + r.h + 8.0, true, Hot::Key);
     }
     pub fn context(&mut self, x: i32, y: i32) {
         self.menu = None; self.mouse_move(x, y); let p = self.mouse;
@@ -187,6 +206,9 @@ impl App {
             Do::SelCopy => { self.copy(false); } Do::Cut => { self.copy(true); } Do::Paste => self.paste(), Do::All => { if let Some(f) = self.focus { self.ed[f as usize].all(); } }
             Do::CloseTab(id) => self.close(id), Do::CloseOthers(id) => { let v: Vec<u64> = self.tabs.iter().map(|t| t.id).filter(|&t| t != id).collect(); for x in v { self.close(x); } }
             Do::Dup(id) => if let Some(t) = self.tabs.iter().find(|t| t.id == id) { let x = t.hist[t.at].url.clone(); let i = self.add(home, false); if x.host != "start" { self.go(i, x, None, None, false, Nav::New); } },
+            Do::Login(l) => { let c = self.cur; self.login(c, l, false); } Do::Rule(k) => if let Some(s) = self.pw_site(self.cur) { let mut u = self.vault.rule(&s); if let Some(b) = u.flag(k) { *b = !*b; } let ok = self.vault.set_rule(&s, u); self.kept(ok); if ok { self.say(match k { "save" => "Предложение сохранить: настройка этого сайта изменена", "hint" => "Подсказка: настройка этого сайта изменена", _ => "Подстановка: настройка этого сайта изменена" }); } },
+            Do::Bugs => self.click(Hot::Bugs, Mods::default()),
+            Do::Invent => { let p = aska::pass::invent(18); self.copy_secret(&p); }
             Do::Update => self.upgrade(), Do::DelTile(i) => if i < self.st.tiles.len() { self.st.tiles.remove(i); self.st.save_tiles(); }, Do::SearchFor(q) => { let x = self.cfg.search(&q); let i = self.add(home, false); self.go(i, x, None, None, false, Nav::New); }
         }
         self.dirty = true;
@@ -211,7 +233,7 @@ impl App {
         if c < 32 || c == 127 || self.menu.is_some() { return; }
         self.blink = Instant::now();
         if let Some(f) = self.focus { self.ed[f as usize].insert(&s); self.edited(f); return; }
-        if self.tab().focus { let t = self.tabm(); t.typed = true; if let Some(e) = &t.eng { e.send(Cmd::Key(Key::Char(s))); } return; }
+        if self.tab().focus { let t = self.tabm(); t.typed = true; t.shut = true; if let Some(e) = &t.eng { e.send(Cmd::Key(Key::Char(s))); } return; }
         // На стартовой странице можно сразу печатать запрос
         if self.tab().start() { if c == 32 { return; } self.set_focus(Field::Home); self.ed[1].edge(true, false); self.ed[1].insert(&s); self.edited(Field::Home); }
         else if c == 32 && self.tab().list.as_ref().is_some_and(|l| l.js && l.keys) {}
@@ -243,7 +265,8 @@ impl App {
                 _ => {}
             }
         }
-        match k { VK_F5 => { self.reload(); return true; } VK_F3 => { if self.find { self.step_find(if m.shift { -1 } else { 1 }); } else { self.run(Do::Find); } return true; } VK_F6 => { self.set_focus(Field::Addr); return true; } VK_INSERT if m.shift => { self.paste(); return true; } _ => {} }
+        if k == VK_ESCAPE && self.fpage { self.set_full(false, false); return true; }
+        match k { VK_F11 => { let on = !self.full; self.set_full(on, false); return true; } VK_F5 => { self.reload(); return true; } VK_F3 => { if self.find { self.step_find(if m.shift { -1 } else { 1 }); } else { self.run(Do::Find); } return true; } VK_F6 => { self.set_focus(Field::Addr); return true; } VK_INSERT if m.shift => { self.paste(); return true; } _ => {} }
         if let Some(f) = self.focus {
             self.blink = Instant::now(); let e = &mut self.ed[f as usize];
             match k {
@@ -257,6 +280,11 @@ impl App {
             }
             return true;
         }
+        // Подсказка с паролями: стрелки выбирают, Enter подставляет, Esc закрывает
+        let n = self.hints().len();
+        if n > 0 { let p = self.tab().pick; match k {
+            VK_DOWN => { self.tabm().pick = Some(p.map_or(0, |p| (p + 1) % n)); return true; } VK_UP => { self.tabm().pick = Some(p.map_or(n - 1, |p| (p + n - 1) % n)); return true; }
+            VK_RETURN if p.is_some() => { self.click(Hot::Hint(p.unwrap()), m); return true; } VK_ESCAPE => { self.tabm().shut = true; return true; } _ => {} } }
         let live = self.tab().list.as_ref().is_some_and(|l| l.js && l.keys);
         if self.tab().focus || live {
             self.blink = Instant::now();
@@ -283,7 +311,7 @@ impl App {
     pub fn wheel(&mut self, d: f32, ctrl: bool) {
         if let Some(m) = &mut self.menu { let n = m.items.len().saturating_sub(crate::draw::ROWS); m.skip = (m.skip as i32 - d.signum() as i32 * 2).clamp(0, n as i32) as usize; self.dirty = true; return; }
         if ctrl { self.run(Do::Zoom(if d > 0.0 { 1 } else { -1 })); return; }
-        if self.mouse.1 < STRIP && self.tabs.len() > 1 { return; }
+        if self.mouse.1 < STRIP && !self.full && self.tabs.len() > 1 { return; }
         self.roll(0.0, -d * 120.0);
     }
     /// Прокрутка колесом: блок под курсором, а если ему некуда ехать — вся страница

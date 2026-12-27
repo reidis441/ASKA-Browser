@@ -52,7 +52,8 @@ fn session(dl: bool) -> &'static H {
 #[derive(Clone, Default, Debug)]
 pub struct Req { pub url: Url, pub post: Option<(String, Vec<u8>)>, pub referrer: Option<Url>, /// адрес страницы верхнего уровня; None — это сама страница
     pub top: Option<Url>, /// чужая страница, внутри которой открыта эта (iframe)
-    pub outer: Option<Url>, pub accept: &'static str, pub range: Option<u64>, pub if_range: Option<String>, pub dl: bool, pub allow_http: bool, /// запрос скрипта: свой метод и заголовки
+    pub outer: Option<Url>, pub accept: &'static str, pub range: Option<u64>, /// последний нужный байт
+    pub until: Option<u64>, pub if_range: Option<String>, pub dl: bool, pub allow_http: bool, /// запрос скрипта: свой метод и заголовки
     pub x: Option<Box<Own>> }
 #[derive(Clone, Default, Debug)]
 pub struct Own { pub method: String, pub headers: Vec<(String, String)>, pub body: Vec<u8>, pub origin: Option<String>, pub cookies: bool, /// переход на WebSocket
@@ -145,7 +146,7 @@ fn once(rq: &Req, u: &Url, post: &Option<(String, Vec<u8>)>) -> std::result::Res
         // Сторонние cookies не отправляются; межсайтовый POST идёт без cookies (защита от CSRF).
         let use_cookies = !third && !(post.is_some() && cross) && rq.x.as_ref().map(|x| x.cookies).unwrap_or(true);
         if use_cookies { let c = cookies(u); if !c.is_empty() { h += &format!("Cookie: {c}\r\n"); } }
-        if let Some(p) = rq.range { h += &format!("Range: bytes={p}-\r\n"); if let Some(e) = &rq.if_range { h += &format!("If-Range: {e}\r\n"); } }
+        if let Some(p) = rq.range { h += &format!("Range: bytes={p}-{}\r\n", rq.until.map(|u| u.to_string()).unwrap_or_default()); if let Some(e) = &rq.if_range { h += &format!("If-Range: {e}\r\n"); } }
         if let Some((t, _)) = post { h += &format!("Content-Type: {t}\r\n"); if let Some(rf) = &rq.referrer { if rf.is_web() { h += &format!("Origin: {}://{}\r\n", rf.scheme, rf.host); } } }
         if let Some(x) = &rq.x { if let Some(o) = &x.origin { h += &format!("Origin: {o}\r\n"); } for (k, v) in &x.headers { if k == "accept" { let i = h.find("\r\n").unwrap(); h.replace_range(..i, &format!("Accept: {v}")); } else { h += &format!("{k}: {v}\r\n"); } } let _ = WinHttpSetTimeouts(r.0, 10_000, 10_000, 30_000, 60_000); }
         let hw: Vec<u16> = h.encode_utf16().collect();
@@ -235,6 +236,13 @@ fn cache() -> &'static Mutex<Cache> { static C: OnceLock<Mutex<Cache>> = OnceLoc
 pub fn clear_cache() { let mut c = cache().lock().unwrap(); c.m.clear(); c.size = 0; }
 
 /// Подресурс страницы: CSS или картинка.
+/// Кусок видео или звука. Сервер без Range отдаёт файл целиком — до 64 МБ
+pub fn part(rq: &Req, from: u64, len: u32) -> std::result::Result<crate::player::Piece, NetErr> {
+    if let Some(g) = crate::guest::get() { return g.part(rq, from, len); } let len = len.clamp(1, 4 << 20); let mut q = rq.clone(); q.range = Some(from); q.until = Some(from.saturating_add(len as u64 - 1)); let mut r = open(&q)?;
+    let of = r.header("content-range").and_then(|h| { let (a, t) = h.trim().strip_prefix("bytes")?.trim().split_once('/')?; Some((a.split('-').next().and_then(|a| a.trim().parse::<u64>().ok()), t.trim().parse::<u64>().ok())) });
+    Ok(match r.status { 206 => { let (a, total) = of.unwrap_or((None, None)); if a.is_some_and(|a| a != from) { return Err(NetErr::Other("не тот кусок".into())); } crate::player::Piece { from, total, data: r.read_all(len as usize)?, whole: false } }
+        416 => crate::player::Piece { from, total: Some(of.and_then(|o| o.1).unwrap_or(from)), data: vec![], whole: false }, s if s >= 400 => return Err(NetErr::Other(format!("HTTP {s}"))), _ => crate::player::Piece { from: 0, total: None, data: r.read_all(64 << 20)?, whole: true } })
+}
 pub fn sub(rq: &Req, max: usize) -> std::result::Result<Body, NetErr> {
     if let Some(g) = crate::guest::get() { return g.sub(rq, max); }
     // Ключ включает сайт верхнего уровня: иначе по кэшу можно узнать, где вы были.

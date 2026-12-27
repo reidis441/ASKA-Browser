@@ -6,16 +6,14 @@ use crate::svg::mul;
 use crate::text::FontKey;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, OnceLock};
 
-pub const BG: Color = 0x0a0b0fff;
-pub const BAR: Color = 0x0f1116ff;
-pub const FIELD: Color = 0x171920ff;
-pub const POP: Color = 0x14161cff;
-pub const FG: Color = 0xeceef4ff;
-pub const DIM: Color = 0x9096a5ff;
-pub const FAINT: Color = 0x5c6170ff;
-pub const WHITE: Color = 0xffffffff;
+/// Цвета двух тем: тёмной и светлой. ink — краска для знаков и полупрозрачных плашек.
+static LIGHT: AtomicBool = AtomicBool::new(false);
+pub fn set_light(on: bool) { LIGHT.store(on, Relaxed); }
+pub fn light() -> bool { LIGHT.load(Relaxed) }
+macro_rules! theme { ($($n:ident $d:literal $l:literal;)*) => { $(pub fn $n() -> Color { if light() { $l } else { $d } })* } }
+theme! { bg 0x0a0b0fff 0xf4f5f8ff; field 0x171920ff 0xffffffff; pop 0x14161cff 0xffffffff; fg 0xeceef4ff 0x1b1d24ff; dim 0x9096a5ff 0x5d6372ff; faint 0x5c6170ff 0x8c92a0ff; ink 0xffffffff 0x0e1015ff; active 0x1d2029ff 0xffffffff; card 0x15171eff 0xffffffff; tile 0x1a1d25ff 0xffffffff; warn 0xff9d8aff 0xb3321cff; }
 
 fn id(k: &impl Hash) -> u64 { let mut h = std::collections::hash_map::DefaultHasher::new(); k.hash(&mut h); h.finish() }
 struct An { x: f32, v: f32, used: u64 }
@@ -81,8 +79,8 @@ impl Ui {
         if al < 0.5 {
             let q = (mx.clamp(r.x, r.x + r.w), my.clamp(r.y, r.y + r.h));
             let z = r.h.max(r.w * 0.5).clamp(26.0, 110.0);
-            if let Some(b) = g.radial(q, (z, z), &[(0.0, WHITE & 0xffffff00 | 0x2c), (1.0, 0xffffff00)], e.a) { g.fill_with(r, rad, &b.into()); }
-            if let Some(b) = g.radial(q, (z * 1.25, z * 1.25), &[(0.0, 0xffffff70), (1.0, 0xffffff12)], e.a) { g.stroke_with(r, rad, 1.0, &b.into()); }
+            if let Some(b) = g.radial(q, (z, z), &[(0.0, ink() & 0xffffff00 | if light() { 0x12 } else { 0x2c }), (1.0, ink() & 0xffffff00)], e.a) { g.fill_with(r, rad, &b.into()); }
+            if let Some(b) = g.radial(q, (z * 1.25, z * 1.25), &[(0.0, ink() & 0xffffff00 | if light() { 0x38 } else { 0x70 }), (1.0, ink() & 0xffffff00 | 0x12)], e.a) { g.stroke_with(r, rad, 1.0, &b.into()); }
         }
     }
 }
@@ -103,6 +101,7 @@ icons! {
     Find = "M10.5 4.5a6 6 0 1 0 0 12a6 6 0 1 0 0 -12ZM15 15L19.6 19.6"; Chevron = "M7.5 10L12 14.5L16.5 10"; ChevUp = "M7.5 14.5L12 10L16.5 14.5"; Go = "M5 12H18.5M13 6.5L18.5 12L13 17.5";
     Spark = "M12 4C12.6 9 15 11.4 20 12C15 12.6 12.6 15 12 20C11.4 15 9 12.6 4 12C9 11.4 11.4 9 12 4Z"; Moon = "M19 14.2A7.6 7.6 0 1 1 9.8 5A6.2 6.2 0 0 0 19 14.2Z"; Sun = "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0 -8ZM12 3.5V5M12 19V20.5M3.5 12H5M19 12H20.5M6 6L7 7M17 17L18 18M18 6L17 7M7 17L6 18";
     Pause = "M9 7V17M15 7V17"; Play = "M9 6.5L17.5 12L9 17.5Z"; Note = "M6 4.5H18V19.5H6ZM9 9H15M9 12.5H15M9 16H12.5"; Tune = "M5 8H13M17 8H19M15 5.8a2.2 2.2 0 1 0 0 4.4a2.2 2.2 0 1 0 0 -4.4ZM5 16H7M11 16H19M9 13.8a2.2 2.2 0 1 0 0 4.4a2.2 2.2 0 1 0 0 -4.4Z";
+    Key = "M8 8.2a3.8 3.8 0 1 0 0 7.6a3.8 3.8 0 1 0 0 -7.6ZM11.8 12H20.5V15.2M16.6 12V14.4"; Bug = "M12 7.5C15 7.5 16.6 9.8 16.6 13C16.6 16.6 14.8 19.2 12 19.2C9.2 19.2 7.4 16.6 7.4 13C7.4 9.8 9 7.5 12 7.5ZM12 11.2V19M9.4 7.9A2.7 2.7 0 0 1 14.6 7.9M7.5 11.4L4.6 9.6M16.5 11.4L19.4 9.6M7.4 14.2H4M16.6 14.2H20M8.1 17L5.4 19M15.9 17L18.6 19";
     Gear = "M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0 -6ZM12 3.8V6M12 18V20.2M3.8 12H6M18 12H20.2M6.2 6.2L7.8 7.8M16.2 16.2L17.8 17.8M17.8 6.2L16.2 7.8M7.8 16.2L6.2 17.8"; Copy = "M9 9H19V19H9ZM5 15V5H15"; Trash = "M5.5 7H18.5M9.5 7V4.8H14.5V7M7.2 7L8 19.5H16L16.8 7"; Folder = "M4 7V18.5H20V8.5H12L10 6H4Z";
     Tube = "M3.8 7.5C4 6.5 4.8 6 6 5.9C10 5.6 14 5.6 18 5.9C19.2 6 20 6.5 20.2 7.5C20.6 10.5 20.6 13.5 20.2 16.5C20 17.5 19.2 18 18 18.1C14 18.4 10 18.4 6 18.1C4.8 18 4 17.5 3.8 16.5C3.4 13.5 3.4 10.5 3.8 7.5ZM10 9L15 12L10 15Z"; Plane = "M20.5 4.5L3.5 11.2L9 13.3L11.2 19.5L14.2 15.6L18.2 18.4ZM9 13.3L16.5 8.2L11.2 14.2"; Git = "M9 19.5C5 20.7 5 17.5 3.5 17M15 21V17.6C15.1 16.6 14.7 15.9 14.2 15.4C17.2 15 20 14 20 9.6C20 8.4 19.6 7.3 18.8 6.5C19.1 5.6 19 4.6 18.6 3.6C18.6 3.6 17.5 3.3 15 5C13 4.5 11 4.5 9 5C6.5 3.3 5.4 3.6 5.4 3.6C5 4.6 4.9 5.6 5.2 6.5C4.4 7.3 4 8.4 4 9.6C4 14 6.8 15 9.8 15.4C9.3 15.9 8.9 16.6 9 17.6V21";
 }
@@ -130,8 +129,8 @@ pub fn wordmark(g: &mut Gfx, x: f32, y: f32, h: f32, c: Color, a: f32) -> f32 {
     px - h * 0.16 - x
 }
 /// Мягкая тень под всплывающими элементами
-pub fn shadow(g: &Gfx, r: R, rad: f32, a: f32) { for i in 1..15 { let d = i as f32 * 1.9; let k = 1.0 - i as f32 / 15.0; g.fill(R::new(r.x - d, r.y - d + 6.0, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, 0x000000ff, 0.052 * k * a); } }
-pub fn popup(g: &Gfx, r: R, rad: f32, a: f32) { shadow(g, r, rad, a); g.fill(r, rad, POP, a); g.stroke(r, rad, 1.0, WHITE, 0.09 * a); }
+pub fn shadow(g: &Gfx, r: R, rad: f32, a: f32) { for i in 1..15 { let d = i as f32 * 1.9; let k = 1.0 - i as f32 / 15.0; g.fill(R::new(r.x - d, r.y - d + 6.0, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, 0x000000ff, if light() { 0.018 } else { 0.052 } * k * a); } }
+pub fn popup(g: &Gfx, r: R, rad: f32, a: f32) { shadow(g, r, rad, a); g.fill(r, rad, pop(), a); g.stroke(r, rad, 1.0, ink(), 0.09 * a); }
 
 // ---------- Поле ввода ----------
 #[derive(Default, Clone)]
@@ -157,14 +156,14 @@ impl Edit {
     pub fn at(&self, g: &mut Gfx, k: &FontKey, r: R, x: f32) -> usize { g.hit_text(&self.text(), k, 0.0, x - r.x + self.sx) }
     pub fn draw(&mut self, g: &mut Gfx, k: &FontKey, r: R, hint: &str, focus: bool, caret: bool, a: f32) {
         let s = self.text();
-        if s.is_empty() { g.label(hint, r, k, FAINT, a, Al::L); }
+        if s.is_empty() { g.label(hint, r, k, faint(), a, Al::L); }
         let cx = g.caret_x(&s, k, self.caret);
         if focus { if cx - self.sx > r.w - 2.0 { self.sx = cx - r.w + 2.0; } if cx < self.sx { self.sx = cx; } let w = g.measure(&s, k).0; self.sx = self.sx.min((w - r.w + 2.0).max(0.0)); } else { self.sx = 0.0; }
         g.clip(r);
         let (p, q) = self.range();
-        if focus && p != q { let (x0, x1) = (g.caret_x(&s, k, p), g.caret_x(&s, k, q)); let h = k.px() * 1.5; g.fill(R::new(r.x + x0 - self.sx, r.y + (r.h - h) / 2.0, x1 - x0, h), 4.0, WHITE, 0.22 * a); }
-        if !s.is_empty() { let h = g.measure(&s, k).1; if let Some(l) = g.layout(&s, k, 0.0) { g.draw_layout(&l, r.x - self.sx, r.y + (r.h - h) / 2.0, FG, a); } }
-        if focus && caret { let h = k.px() * 1.3; g.fill(R::new((r.x + cx - self.sx).min(r.x + r.w - 1.5), r.y + (r.h - h) / 2.0, 1.5, h), 0.0, WHITE, a); }
+        if focus && p != q { let (x0, x1) = (g.caret_x(&s, k, p), g.caret_x(&s, k, q)); let h = k.px() * 1.5; g.fill(R::new(r.x + x0 - self.sx, r.y + (r.h - h) / 2.0, x1 - x0, h), 4.0, ink(), 0.22 * a); }
+        if !s.is_empty() { let h = g.measure(&s, k).1; if let Some(l) = g.layout(&s, k, 0.0) { g.draw_layout(&l, r.x - self.sx, r.y + (r.h - h) / 2.0, fg(), a); } }
+        if focus && caret { let h = k.px() * 1.3; g.fill(R::new((r.x + cx - self.sx).min(r.x + r.w - 1.5), r.y + (r.h - h) / 2.0, 1.5, h), 0.0, ink(), a); }
         g.unclip();
     }
 }

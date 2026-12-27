@@ -26,6 +26,11 @@ impl Guest {
         let n = self.next.fetch_add(1, Relaxed); let (tx, rx) = channel(); self.wait.lock().unwrap().insert(n, tx); self.send(Up::Call(n, c)); read(&rx.recv().ok()?)
     }
     pub fn sub(&self, r: &Req, max: usize) -> Result<Body, NetErr> { let Some(top) = r.top.clone() else { return Err(NetErr::Blocked) }; self.ask(Call::Sub { url: r.url.clone(), referrer: r.referrer.clone(), top, outer: r.outer.clone(), accept: r.accept.into(), max }).unwrap_or(Err(NetErr::Cancelled)) }
+    pub fn part(&self, r: &Req, from: u64, len: u32) -> Result<crate::player::Piece, NetErr> { let Some(top) = r.top.clone() else { return Err(NetErr::Blocked) }; self.ask(Call::Part { url: r.url.clone(), referrer: r.referrer.clone(), top, outer: r.outer.clone(), from, len }).unwrap_or(Err(NetErr::Cancelled)) }
+    /// Кадры и звук идут мимо движка: занятый скрипт им не мешает. Кадр, который ещё не ушёл, считается
+    pub fn film(&self, id: u32, p: Arc<crate::mf::Pic>) { crate::player::QUEUE.fetch_add(1, Relaxed); self.send(Up::Film(id, p)); }
+    pub fn sound(&self, id: u32, b: Vec<u8>) { self.send(Up::Sound(id, b)); }
+    pub fn hush(&self, id: u32) { self.send(Up::Hush(id)); }
     pub fn fetch(&self, f: &Fetch, max: usize) -> Result<Fetched, NetErr> {
         let c = Call::Fetch { url: f.url.clone(), method: f.method.clone(), headers: f.headers.clone(), body: f.body.clone(), mode: f.mode, creds: f.creds, redirect: f.redirect, page: f.page.clone(), outer: f.outer.clone(), max }; self.ask(c).unwrap_or(Err(NetErr::Cancelled))
     }
@@ -74,7 +79,7 @@ pub fn next(rx: &Hd) -> Option<Vec<u8>> { let mut n = [0u8; 4]; if !rx.read(&mut
 pub fn run(a: &str, b: &str) {
     // Без клетки чужие страницы не открываем
     if !jail::inside() { return; } let Some((rx, tx)) = jail::inherited(a, b) else { return };
-    let (out, q) = channel::<Vec<u8>>(); let _ = std::thread::Builder::new().name("out".into()).stack_size(128 << 10).spawn(move || { while let Ok(b) = q.recv() { if !tx.write(&b) { std::process::exit(0); } } });
+    let (out, q) = channel::<Vec<u8>>(); let _ = std::thread::Builder::new().name("out".into()).stack_size(128 << 10).spawn(move || { while let Ok(b) = q.recv() { if !tx.write(&b) { std::process::exit(0); } if b.get(4) == Some(&FILM) { crate::player::QUEUE.fetch_sub(1, Relaxed); } } });
     let Some(Down::Init(o, w, h)) = next(&rx).and_then(|b| read(&b)) else { return };
     let g = G.get_or_init(|| Guest { tx: Mutex::new(out), next: AtomicU32::new(1), wait: Default::default(), socks: Default::default(), store: Default::default(), enc: Default::default() });
     let eng = Engine::start(o, w, h, move |e| g.event(e));

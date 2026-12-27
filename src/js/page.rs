@@ -17,7 +17,7 @@ pub struct Page {
 /// Текст из адреса data:
 fn data(u: &str) -> Option<String> { let (h, b) = u.split_once(',')?; let b = b.split('#').next()?; if h.ends_with(";base64") { crate::engine::base64(&crate::url::percent_decode(b)).map(|b| String::from_utf8_lossy(&b).into_owned()) } else { Some(crate::url::percent_decode(b)) } }
 /// Есть ли на странице что выполнять
-pub fn needed(d: &Dom) -> bool { (1..d.nodes.len() as Id).any(|n| match &d.node(n).data { Data::Element { tag, attrs, .. } => (**tag == *"script" && matches!(bind::kind(d, n), 1 | 2)) || attrs.iter().any(|a| a.0.len() > 4 && a.0.starts_with("on")), _ => false }) }
+pub fn needed(d: &Dom) -> bool { (1..d.nodes.len() as Id).any(|n| match &d.node(n).data { Data::Element { tag, attrs, .. } => matches!(&**tag, "video" | "audio") || (**tag == *"script" && matches!(bind::kind(d, n), 1 | 2)) || attrs.iter().any(|a| a.0.len() > 4 && a.0.starts_with("on")), _ => false }) }
 impl Page {
     pub fn new(dom: Dom, view: Rc<RefCell<View>>, url: Url, base: Url, csp: bind::Csp, frame: Option<crate::engine::frame::Frame>, referrer: String, stop: Arc<AtomicU8>) -> Page {
         let mut h = bind::Host::default(); h.page = true; h.dom = dom; h.view = Some(view); h.url = url; h.base = base.clone(); h.csp = csp; h.frame = frame; h.log = std::env::var_os("ASKA_JS_LOG").is_some();
@@ -30,7 +30,7 @@ impl Page {
         Page { vm, stage: 3, asks: vec![], sync: VecDeque::new(), defer: VecDeque::new(), late: vec![], mods: vec![], want: HashMap::new(), seq: 0, born: Instant::now(), loads: vec![], pics: HashMap::new(), scrolled: false, t: Duration::ZERO }
     }
     /// Раскладывает скрипты разметки по очередям
-    pub fn begin(&mut self) { let mut n = Some(0); let mut v = vec![]; let d = &self.vm.host.dom; while let Some(x) = n { if d.tag(x) == "script" && bind::kind(d, x) > 0 { v.push(x); } n = d.next(x, 0); } // Карты импорта нужны до разбора первого модуля
+    pub fn begin(&mut self) { let av: Vec<Id> = { let d = &self.vm.host.dom; d.descendants(0).into_iter().filter(|n| matches!(d.tag(*n), "video" | "audio")).collect() }; for n in av { let x = self.node(Some(n)); self.js("avIn", &[x]); } let mut n = Some(0); let mut v = vec![]; let d = &self.vm.host.dom; while let Some(x) = n { if d.tag(x) == "script" && bind::kind(d, x) > 0 { v.push(x); } n = d.next(x, 0); } // Карты импорта нужны до разбора первого модуля
         for &n in &v { if bind::kind(&self.vm.host.dom, n) == 3 && self.vm.host.dom.attr(n, "src").is_none() { self.vm.host.started.insert(n); let t = self.vm.host.dom.text_of(n); self.enter(|vm| bind::run_inline(vm, n, &t)); } } for n in v { if self.vm.host.started.insert(n) { self.queue(n, true); } } self.collect(); }
     fn queue(&mut self, n: Id, parser: bool) {
         let d = &self.vm.host.dom; let kind = bind::kind(d, n); let src = d.attr(n, "src").map(|s| s.trim().to_string()); let (asy, def) = (d.attr(n, "async").is_some(), d.attr(n, "defer").is_some()); let url = src.as_ref().and_then(|s| self.vm.host.base.join(s)); let bad = src.is_some() && (kind == 3 || url.as_ref().is_none_or(|u| !u.is_web() && u.scheme != "data"));
@@ -119,7 +119,7 @@ impl Page {
     /// false — страница обработала колесо сама
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, m: u8) -> bool { !matches!(self.js("wheel", &[Num(x as f64), Num(y as f64), Num(dx as f64), Num(dy as f64), Num(m as f64)]), Bool(false)) }
     /// false — страница отменила нажатие: ни выделения, ни перетаскивания
-    pub fn mouse(&mut self, kind: &str, x: f32, y: f32, b: u8, m: u8) -> bool { if kind == "up" { self.vm.host.active = Some(Instant::now()); } let r = self.js("mouse", &[Value::s(kind), Num(x as f64), Num(y as f64), Num(b as f64), Num(m as f64)]); !matches!(r, Bool(false)) }
+    pub fn mouse(&mut self, kind: &str, x: f32, y: f32, b: u8, m: u8) -> bool { if kind == "up" || kind == "down" { self.vm.host.active = Some(Instant::now()); self.vm.host.touched = true; } let r = self.js("mouse", &[Value::s(kind), Num(x as f64), Num(y as f64), Num(b as f64), Num(m as f64)]); !matches!(r, Bool(false)) }
     /// true — страница не отменила действие по умолчанию
     pub fn key(&mut self, ty: &str, key: &str, code: &str, vk: u32, m: u8, rep: bool) -> bool { self.vm.host.active = Some(Instant::now()); !matches!(self.js("key", &[Value::s(ty), Value::s(key), Value::s(code), Num(vk as f64), Num(m as f64), Bool(rep)]), Bool(false)) }
     pub fn hears(&self, l: &[&str]) -> bool { l.iter().any(|x| self.vm.host.listen.contains(*x)) }

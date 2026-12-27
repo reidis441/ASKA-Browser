@@ -14,12 +14,17 @@ fn main() {
     let e = start(Opts { dark: !a.iter().any(|x| x == "light"), block: true, images: true, js: !a.iter().any(|x| x == "nojs") }, w, h, Box::new(move |v| { let _ = tx.lock().unwrap().send(v); }));
     if std::path::Path::new(&a[1]).exists() { e.send(Cmd::Html { url: Url::parse(&std::env::var("ASKA_BASE").unwrap_or("https://test.local/".into())).unwrap(), html: std::fs::read_to_string(&a[1]).unwrap() }); }
     else { e.send(Cmd::Load { url: Url::parse(&a[1]).unwrap(), post: None, referrer: None, allow_http: false }); }
-    let mut last: Option<Arc<List>> = None;
+    let mut last: Option<Arc<List>> = None; let mut films = std::collections::HashMap::new(); let mut nf = 0;
     let (mut first, mut n) = (None, 0);
+    let mut ask = std::env::var("ASKA_EVAL").ok().map(|f| (std::fs::read_to_string(f).unwrap(), Instant::now()));
     let mut end: Option<Instant> = None; let linger: u64 = std::env::var("ASKA_LINGER").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
-    while t0.elapsed() < Duration::from_millis(20_000 + linger) && end.is_none_or(|e| Instant::now() < e) {
+    while t0.elapsed() < Duration::from_millis(if ask.is_some() { 45_000 } else { 20_000 } + linger) && end.is_none_or(|e| Instant::now() < e) {
+        if let Some((s, t)) = &mut ask { if t.elapsed() > Duration::from_secs(2) { *t = Instant::now(); let _ = e.tx.send(Cmd::Eval(s.clone())); } }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(Ev::List(l)) => { n += 1; first.get_or_insert(t0.elapsed()); last = Some(l); }
+            // ASKA_EVAL — файл со скриптом: спрашивает страницу каждые 2 секунды, пока не ответит, затем снимок
+            Ok(Ev::Say(t)) if ask.is_some() => if t.len() > 40 { println!("{t}"); ask = None; end = Some(Instant::now() + Duration::from_millis(linger)); },
+            Ok(Ev::Done) if ask.is_some() => {}
             Ok(Ev::Done) => { end.get_or_insert(Instant::now() + Duration::from_millis(linger)); } // последние рисунки встроенных страниц
             Ok(Ev::Commit { url, title }) => println!("commit {url} «{title}» {:?}", t0.elapsed()),
             Ok(Ev::Failed { err, .. }) => { println!("FAILED {err}"); return; }
@@ -27,13 +32,16 @@ fn main() {
             Ok(Ev::Crashed) => { println!("CRASHED"); std::process::exit(2); }
             Ok(Ev::Title(t)) => println!("title «{t}» {:?}", t0.elapsed()), Ok(Ev::Say(t)) => println!("say {t}"), Ok(Ev::Hist { url, .. }) => println!("hist {url}"),
             Ok(Ev::Download { url, .. }) => { println!("download {url}"); return; }
+            Ok(Ev::Film(i, p)) => { nf += 1; films.insert(i, p); }
+            Ok(Ev::Full(on)) => println!("весь экран {on}"),
             _ => {}
         }
     }
+    if nf > 0 { println!("кадров видео {nf}"); }
     println!("память {} МБ", aska::js::vm::memory() >> 20);
     let Some(l) = last else { println!("no list"); return };
     println!("первый кадр {:?}, всего {:?}, перерисовок {n}, элементов {}, высота {}", first.unwrap(), t0.elapsed(), l.items.len(), l.h);
-    let mut g = Gfx::new(None, w as u32, h as u32, 1.0).unwrap();
+    let mut g = Gfx::new(None, w as u32, h as u32, 1.0).unwrap(); for (i, p) in films { g.film(i, p); }
     for _ in 0..2 { g.begin(); g.list(&l, R::new(0.0, 0.0, w, h), sy, false); g.end(false).unwrap(); for (i, tw, th) in std::mem::take(&mut g.want) { if let Some(f) = &i.far { (f.0)(tw, th); let t = Instant::now(); while let Ok(v) = rx.recv_timeout(Duration::from_secs(5).saturating_sub(t.elapsed())) { if let Ev::Pix(id, p) = v { if let Some(p) = p { g.upload(id, &p); } if id == i.id { break; } } } continue; } if let Some(p) = i.decode(tw, th) { g.upload(i.id, &p); } } }
     g.save_png(&a[2]).unwrap();
 }

@@ -1,5 +1,6 @@
 //! Рисование через Direct2D: примитивы, текст, контуры, display list страниц.
 use crate::img::{Img, Pixels};
+use crate::mf::Pic;
 use crate::paint::*;
 use crate::style::{BStyle, Color};
 use crate::svg::M;
@@ -23,10 +24,12 @@ pub enum Al { L, C, R }
 
 struct Bmp { b: ID2D1Bitmap1, size: usize, used: u64, w: u32, ver: u64 }
 
+/// Последний кадр видео: яркость и цвет лежат в видеопамяти отдельно, в RGB их переводит видеокарта
+struct Film { pic: Arc<Pic>, fresh: bool, y: Option<ID2D1Bitmap1>, c: Option<ID2D1Bitmap1>, used: std::time::Instant }
 pub struct Gfx {
     pub dc: ID2D1DeviceContext, pub d2: ID2D1Factory1, pub dw: IDWriteFactory, pub dev: ID3D11Device, swap: Option<IDXGISwapChain1>, target: Option<ID2D1Bitmap1>,
     pub brush: ID2D1SolidColorBrush, round: ID2D1StrokeStyle, dash: ID2D1StrokeStyle, dot: ID2D1StrokeStyle,
-    formats: HashMap<FontKey, IDWriteTextFormat>, texts: HashMap<u64, (IDWriteTextLayout, u64)>, geoms: HashMap<(usize, bool), (Arc<str>, ID2D1PathGeometry, u64)>, bmps: HashMap<u64, Bmp>,
+    formats: HashMap<FontKey, IDWriteTextFormat>, texts: HashMap<u64, (IDWriteTextLayout, u64)>, geoms: HashMap<(usize, bool), (Arc<str>, ID2D1PathGeometry, u64)>, bmps: HashMap<u64, Bmp>, films: HashMap<u64, Film>, yuv: Option<ID2D1Effect>,
     pub want: Vec<(Arc<Img>, u32, u32)>, asked: HashMap<u64, u32>, pub frame: u64, pub scale: f32, nest: u32, pub base: M, /// кадр на каждое N-е обновление экрана
     pub interval: u32,
 }
@@ -98,6 +101,8 @@ impl Pen for Pb {
     fn fin(&mut self, close: bool) { if self.open { unsafe { self.s.EndFigure(if close { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN }); } self.open = false; } }
 }
 
+/// Контур прямоугольника с разными скруглениями углов
+fn corners(p: &mut Pb, r: R, rad: &[f32; 4]) { let [a, b, c, d] = *rad; p.mv(r.x + a, r.y); p.ln(r.x + r.w - b, r.y); if b > 0.0 { p.arc(b, b, 0.0, false, true, r.x + r.w, r.y + b); } p.ln(r.x + r.w, r.y + r.h - c); if c > 0.0 { p.arc(c, c, 0.0, false, true, r.x + r.w - c, r.y + r.h); } p.ln(r.x + d, r.y + r.h); if d > 0.0 { p.arc(d, d, 0.0, false, true, r.x, r.y + r.h - d); } p.ln(r.x, r.y + a); if a > 0.0 { p.arc(a, a, 0.0, false, true, r.x + a, r.y); } p.fin(true); }
 impl Gfx {
     pub fn new(hwnd: Option<HWND>, w: u32, h: u32, scale: f32) -> Result<Gfx> {
         unsafe {
@@ -123,7 +128,7 @@ impl Gfx {
             };
             let brush = dc.CreateSolidColorBrush(&col(0xffffffff, 1.0), None)?;
             let ss = |cap, ds| d2.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES1 { startCap: cap, endCap: cap, dashCap: cap, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 4.0, dashStyle: ds, dashOffset: 0.0, transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL }, None).and_then(|s| s.cast::<ID2D1StrokeStyle>());
-            let mut g = Gfx { nest: 0, round: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID)?, dash: ss(D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_DASH)?, dot: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DOT)?, dc, d2, dw: crate::text::factory()?, dev, swap, target: None, brush, formats: HashMap::new(), texts: HashMap::new(), geoms: HashMap::new(), bmps: HashMap::new(), want: vec![], asked: HashMap::new(), frame: 0, scale, interval: 1, base: crate::svg::ID };
+            let mut g = Gfx { nest: 0, round: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID)?, dash: ss(D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_DASH)?, dot: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DOT)?, dc, d2, dw: crate::text::factory()?, dev, swap, target: None, brush, formats: HashMap::new(), texts: HashMap::new(), geoms: HashMap::new(), bmps: HashMap::new(), films: HashMap::new(), yuv: None, want: vec![], asked: HashMap::new(), frame: 0, scale, interval: 1, base: crate::svg::ID };
             if g.swap.is_some() { g.bind()?; } else {
                 let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
                 let b = g.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &p)?;
@@ -154,7 +159,7 @@ impl Gfx {
         Ok(())
     }
     /// Освобождает всё, что можно пересоздать (окно свёрнуто).
-    pub fn trim(&mut self) { self.texts.clear(); self.geoms.clear(); self.bmps.clear(); self.asked.clear(); unsafe { if let Ok(d) = self.dev.cast::<IDXGIDevice3>() { d.Trim(); } } }
+    pub fn trim(&mut self) { self.texts.clear(); self.geoms.clear(); self.bmps.clear(); for f in self.films.values_mut() { f.y = None; f.c = None; } self.asked.clear(); unsafe { if let Ok(d) = self.dev.cast::<IDXGIDevice3>() { d.Trim(); } } }
     pub fn set(&mut self, m: M) { self.base = m; unsafe { self.dc.SetTransform(&mat(m)); } }
     pub fn color(&self, c: Color, a: f32) -> &ID2D1SolidColorBrush { unsafe { self.brush.SetColor(&col(c, a)); } &self.brush }
     pub fn clear(&self, c: Color) { unsafe { self.dc.Clear(Some(&col(c, 1.0))); } }
@@ -240,6 +245,27 @@ impl Gfx {
         have.map(|h| h.0)
     }
 
+    /// Новый кадр видео
+    pub fn film(&mut self, id: u64, pic: Arc<Pic>) {
+        let now = std::time::Instant::now(); if self.films.len() > 3 { self.films.retain(|k, f| *k == id || f.used.elapsed().as_secs() < 10); }
+        match self.films.get_mut(&id) { Some(f) => { if (f.pic.w, f.pic.h) != (pic.w, pic.h) { f.y = None; f.c = None; } f.pic = pic; f.fresh = true; } None => { if self.films.len() < 64 { self.films.insert(id, Film { pic, fresh: true, y: None, c: None, used: now }); } } }
+    }
+    unsafe fn draw_film(&mut self, id: u64, dest: R) -> Option<()> {
+        let f = self.films.get_mut(&id)?; f.used = std::time::Instant::now(); let p = f.pic.clone(); let (w, h) = (p.w, p.h); let n = (w * h) as usize;
+        if f.fresh || f.y.is_none() {
+            let mk = |w, h, fmt, d: &[u8], z: u32| self.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(d.as_ptr() as *const _), z, &D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: fmt, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0, ..Default::default() }).ok();
+            match (&f.y, &f.c) { (Some(y), Some(c)) => { let _ = y.CopyFromMemory(None, p.data.as_ptr() as *const _, w); let _ = c.CopyFromMemory(None, p.data[n..].as_ptr() as *const _, w); } _ => { f.y = mk(w, h, DXGI_FORMAT_R8_UNORM, &p.data, w); f.c = mk(w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM, &p.data[n..], w); } } f.fresh = false;
+        }
+        let (y, c) = (f.y.clone()?, f.c.clone()?); if self.yuv.is_none() { self.yuv = self.dc.CreateEffect(&CLSID_D2D1YCbCr).ok(); } let e = self.yuv.clone()?; e.SetInput(0, &y, true); e.SetInput(1, &c, true);
+        // Эффект переводит цвет как в JPEG (BT.601, полный диапазон); вторая матрица исправляет результат под стандарт самого видео
+        let (kr, kb) = if p.hd { (0.2126f32, 0.0722f32) } else { (0.299, 0.114) }; let kg = 1.0 - kr - kb; let (sy, sc, o) = if p.full { (1.0, 1.0, 0.0) } else { (255.0 / 219.0, 255.0 / 224.0, 16.0 / 255.0) }; let (rv, bu) = (2.0 * (1.0 - kr) * sc, 2.0 * (1.0 - kb) * sc); let (gu, gv) = (-bu * kb / kg, -rv * kr / kg);
+        let inv = |r: [f32; 3]| -> [f32; 3] { let (a, b, c) = (r[0], r[1], r[2]); [a * 0.299 + b * -0.168736 + c * 0.5, a * 0.587 + b * -0.331264 + c * -0.418688, a * 0.114 + b * 0.5 + c * -0.081312] };
+        let (rr, gg, bb) = (inv([sy, 0.0, rv]), inv([sy, gu, gv]), inv([sy, bu, 0.0])); let off = -o * sy; let m = [rr[0], gg[0], bb[0], 0.0, rr[1], gg[1], bb[1], 0.0, rr[2], gg[2], bb[2], 0.0, 0.0, 0.0, 0.0, 1.0, off, off, off, 0.0f32];
+        e.SetValue(D2D1_YCBCR_PROP_INTERPOLATION_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &D2D1_YCBCR_INTERPOLATION_MODE_LINEAR.0.to_ne_bytes()).ok()?;
+        let cm = self.dc.CreateEffect(&CLSID_D2D1ColorMatrix).ok()?; cm.SetInput(0, &e.GetOutput().ok()?, true); cm.SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32, D2D1_PROPERTY_TYPE_MATRIX_5X4, std::slice::from_raw_parts(m.as_ptr() as *const u8, 80)).ok()?; cm.SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32, D2D1_PROPERTY_TYPE_BOOL, &1i32.to_ne_bytes()).ok()?;
+        let old = self.base; self.set(crate::svg::mul(old, [dest.w / w as f32, 0.0, 0.0, dest.h / h as f32, dest.x, dest.y])); let img: ID2D1Image = cm.GetOutput().ok()?; let shrink = dest.w * self.scale * 1.5 < w as f32; self.dc.DrawImage(&img, None, None, if shrink { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC } else { D2D1_INTERPOLATION_MODE_LINEAR }, D2D1_COMPOSITE_MODE_SOURCE_OVER); self.set(old); Some(())
+    }
+
     pub fn image(&mut self, i: &Arc<Img>, r: R, rad: f32) { self.item(&Item::Image { r, dest: r, img: i.clone(), rad: [rad; 4], tile: (false, false) }, 1.0, false); }
 
     // ---------- Страница ----------
@@ -277,8 +303,7 @@ impl Gfx {
         self.unclip();
     }
     fn round(&self, r: R, rad: &[f32; 4]) -> Option<ID2D1PathGeometry> {
-        let [a, b, c, d] = *rad;
-        self.path(false, |p| { p.mv(r.x + a, r.y); p.ln(r.x + r.w - b, r.y); if b > 0.0 { p.arc(b, b, 0.0, false, true, r.x + r.w, r.y + b); } p.ln(r.x + r.w, r.y + r.h - c); if c > 0.0 { p.arc(c, c, 0.0, false, true, r.x + r.w - c, r.y + r.h); } p.ln(r.x + d, r.y + r.h); if d > 0.0 { p.arc(d, d, 0.0, false, true, r.x, r.y + r.h - d); } p.ln(r.x, r.y + a); if a > 0.0 { p.arc(a, a, 0.0, false, true, r.x + a, r.y); } p.fin(true); })
+        self.path(false, |p| corners(p, r, rad))
     }
     fn item(&mut self, i: &Item, a: f32, caret: bool) {
         match i {
@@ -296,6 +321,13 @@ impl Gfx {
                     let st = match s[0] { BStyle::Dashed => Some(self.dash.clone()), BStyle::Dotted => Some(self.dot.clone()), _ => None };
                     let q = r.inset(w[0] / 2.0);
                     unsafe { let b = self.color(c[0], a); if rad[0] > 0.0 { self.dc.DrawRoundedRectangle(&rr(q, (rad[0] - w[0] / 2.0).max(0.0)), b, w[0], st.as_ref()) } else { self.dc.DrawRectangle(&rf(q), b, w[0], st.as_ref()) } }
+                    return;
+                }
+                // Скругление без одной из сторон или с разной толщиной: кольцо между двумя контурами
+                let on = (0..4).find(|&j| w[j] > 0.0 && c[j] & 255 > 0).unwrap_or(0);
+                if rad.iter().any(|x| *x > 0.0) && (0..4).all(|j| w[j] == 0.0 || c[j] == c[on] && !matches!(s[j], BStyle::None | BStyle::Dashed | BStyle::Dotted)) {
+                    let n = R::new(r.x + w[3], r.y + w[0], (r.w - w[1] - w[3]).max(0.0), (r.h - w[0] - w[2]).max(0.0)); let k = |i: usize, a: usize, b: usize| (rad[i] - w[a].max(w[b])).max(0.0);
+                    if let Some(g) = self.path(true, |p| { corners(p, *r, rad); if n.w > 0.0 && n.h > 0.0 { corners(p, n, &[k(0, 0, 3), k(1, 0, 1), k(2, 2, 1), k(3, 2, 3)]); } }) { self.fill_path(&g, c[on], a); }
                     return;
                 }
                 // Разные стороны: трапеции, чтобы работали «треугольники на рамках»
@@ -344,6 +376,11 @@ impl Gfx {
                 if let Some(c) = fill { self.fill_path(&g, *c, a); }
                 if let Some(c) = stroke { if *sw > 0.0 { self.stroke_path(&g, *sw, *c, a); } }
                 self.set(b);
+            }
+            Item::Video { r, dest, id, rad } => {
+                self.clip(*r); let g = if rad.iter().any(|x| *x > 0.0) { self.round(*r, rad) } else { None };
+                if let Some(g) = &g { self.mask(g); } unsafe { self.draw_film(*id, *dest); if g.is_some() { self.dc.PopLayer(); } }
+                self.unclip();
             }
             Item::Caret { r, c } => if caret { self.fill(*r, 0.0, *c, a) },
         }

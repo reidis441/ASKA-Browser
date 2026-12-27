@@ -151,7 +151,7 @@ pub enum Pseudo {
     Nth(i32, i32, bool, bool),
     OnlyChild(bool),
     Root, Empty, Link, Checked, Disabled, Enabled, PlaceholderShown,
-    Never, Scope, /// :hover, :active, :focus-within (номер цепочки); true — только сам элемент
+    Never, Defined, Scope, /// :hover, :active, :focus-within (номер цепочки); true — только сам элемент
     State(u8, bool), FocusText, Attr(&'static str, bool),
     Not(Vec<Selector>), Is(Vec<Selector>), Has(Vec<(Comb, Selector)>),
     Lang(String), /// :host, :host(…), :host-context(…)
@@ -272,7 +272,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
                         Pseudo::Nth(p, q, n.contains("last"), n.contains("type"))
                     }
                     "host" | "host-context" => { let v = if arg.trim().is_empty() { vec![] } else { parse_selector_list(arg)? }; b += (maxspec(&v) >> 8) & 255; Pseudo::Host(v, n == "host-context") }
-                    "root" => Pseudo::Root, "scope" => Pseudo::Scope, "empty" => Pseudo::Empty, "link" | "any-link" => Pseudo::Link,
+                    "root" => Pseudo::Root, "defined" => Pseudo::Defined, "scope" => Pseudo::Scope, "empty" => Pseudo::Empty, "link" | "any-link" => Pseudo::Link,
                     "checked" => Pseudo::Checked, "disabled" => Pseudo::Disabled, "enabled" => Pseudo::Enabled, "placeholder-shown" => Pseudo::PlaceholderShown,
                     "lang" => Pseudo::Lang(arg.trim_matches(|c| c == '"' || c == '\'' || c == ' ').to_ascii_lowercase()),
                     "not" => { let v = parse_selector_list(arg)?; let m = maxspec(&v); a += m >> 16; b += (m >> 8) & 255; c += m & 255; cur.pseudo.push(Pseudo::Not(v)); continue; }
@@ -288,8 +288,8 @@ fn parse_selector(s: &str) -> Option<Selector> {
                         Pseudo::Has(v)
                     }
                     "hover" => Pseudo::State(0, false), "active" => Pseudo::State(1, false), "focus-within" => Pseudo::State(2, false), "focus" => Pseudo::State(2, true), "focus-visible" => Pseudo::FocusText,
-                    "required" => Pseudo::Attr("required", true), "optional" => Pseudo::Attr("required", false), "open" => Pseudo::Attr("open", true), "read-only" => Pseudo::Attr("readonly", true),
-                    "visited" | "target" | "invalid" | "valid" | "indeterminate" | "autofill" | "-webkit-autofill" | "fullscreen" | "popover-open" | "modal" | "user-invalid" | "default" | "out-of-range" => Pseudo::Never,
+                    "required" => Pseudo::Attr("required", true), "optional" => Pseudo::Attr("required", false), "open" => Pseudo::Attr("open", true), "popover-open" => Pseudo::Attr("popover-open", true), "modal" => Pseudo::Attr("modal-open", true), "fullscreen" | "-webkit-full-screen" => Pseudo::Attr("full-open", true), "read-only" => Pseudo::Attr("readonly", true),
+                    "visited" | "target" | "invalid" | "valid" | "indeterminate" | "autofill" | "-webkit-autofill" | "user-invalid" | "user-valid" | "in-range" | "target-within" | "local-link" | "blank" | "current" | "past" | "future" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted" | "volume-locked" | "picture-in-picture" | "state" | "default" | "out-of-range" => Pseudo::Never,
                     _ => return None,
                 };
                 cur.pseudo.push(p);
@@ -343,12 +343,12 @@ impl Compound {
         if !self.classes.iter().all(|c| classes.contains(c)) { return false; }
         for a in &self.attrs {
             let Some((_, v)) = attrs.iter().find(|x| x.0 == a.name) else { return false };
-            let (v, w) = if a.ci { (v.to_ascii_lowercase(), a.val.to_ascii_lowercase()) } else { (v.to_string(), a.val.to_string()) };
+            let (v, w): (std::borrow::Cow<str>, std::borrow::Cow<str>) = if a.ci { (v.to_ascii_lowercase().into(), a.val.to_ascii_lowercase().into()) } else { ((&**v).into(), (&*a.val).into()) };
             let ok = match a.op {
                 0 => true, b'=' => v == w,
                 b'~' => v.split_ascii_whitespace().any(|x| x == w),
-                b'|' => v == w || v.strip_prefix(w.as_str()).map(|r| r.starts_with('-')).unwrap_or(false),
-                b'^' => !w.is_empty() && v.starts_with(&w), b'$' => !w.is_empty() && v.ends_with(&w), b'*' => !w.is_empty() && v.contains(&w),
+                b'|' => v == w || v.strip_prefix(&*w).map(|r| r.starts_with('-')).unwrap_or(false),
+                b'^' => !w.is_empty() && v.starts_with(&*w), b'$' => !w.is_empty() && v.ends_with(&*w), b'*' => !w.is_empty() && v.contains(&*w),
                 _ => false,
             };
             if !ok { return false; }
@@ -367,7 +367,7 @@ impl Compound {
             Pseudo::FocusText => d.chain[2].first() == Some(&n) && matches!(&**tag, "input" | "textarea" | "select"),
             Pseudo::Attr(a, on) => d.attr(n, a).is_some() == *on && (*on || matches!(&**tag, "input" | "select" | "textarea")),
             Pseudo::Host(v, far) => d.shadow.contains_key(&n) && (v.is_empty() || v.iter().any(|s| s.matches(d, n)) || *far && { let mut x = d.up(n); let mut hit = false; while let Some(p) = x { if v.iter().any(|s| s.matches(d, p)) { hit = true; break; } x = d.up(p); } hit }),
-            Pseudo::Never => false, Pseudo::Scope => { let s = SCOPE.with(|s| s.get()); if s == NONE || s == 0 { d.parent(n) == Some(0) } else { s == n } }
+            Pseudo::Never => false, Pseudo::Defined => { let t = d.tag(n); !t.contains('-') || d.defined.contains(t) } Pseudo::Scope => { let s = SCOPE.with(|s| s.get()); if s == NONE || s == 0 { d.parent(n) == Some(0) } else { s == n } }
             Pseudo::Not(v) => !v.iter().any(|s| s.matches(d, n)),
             Pseudo::Is(v) => v.iter().any(|s| s.matches(d, n)),
             Pseudo::Has(v) => v.iter().any(|(c, s)| match c { Comb::Slot | Comb::Part => false,
@@ -388,6 +388,32 @@ impl Compound {
     /// Составные селекторы, зависящие от наведения (0), нажатия (1) или фокуса (2)
     /// Относится к хозяину теневого дерева
     pub fn host(&self) -> bool { self.pseudo.iter().any(|p| matches!(p, Pseudo::Host(..))) }
+    /// Имена составного селектора: zone 1 — слева от + и ~, 2 — внутри :has
+    fn names(&self, zone: u8, s: &mut Sens) {
+        let mut l: Vec<u32> = self.id.iter().map(|x| mark(1, x)).chain(self.classes.iter().map(|x| mark(2, x))).chain(self.attrs.iter().map(|x| mark(3, &x.name))).collect(); let mut own = !l.is_empty();
+        if zone == 2 { if let Some(t) = &self.tag { l.push(mark(0, t)); own = true; } }
+        for p in &self.pseudo {
+            match p {
+                Pseudo::Checked => l.extend([mark(3, "checked"), mark(3, "selected")]), Pseudo::Disabled | Pseudo::Enabled => l.push(mark(3, "disabled")), Pseudo::Link => l.push(mark(3, "href")),
+                Pseudo::PlaceholderShown => l.extend([mark(3, "placeholder"), mark(3, "value")]), Pseudo::Attr(a, _) => l.push(mark(3, a)), Pseudo::Lang(_) => l.push(mark(3, "lang")), Pseudo::Defined => l.push(mark(4, "defined")),
+                Pseudo::State(..) | Pseudo::FocusText => l.push(mark(4, "state")),
+                Pseudo::Nth(..) | Pseudo::OnlyChild(_) => { s.loose |= zone == 2; continue; } Pseudo::Empty => { s.loose |= zone == 2; s.empty |= zone == 1; continue; }
+                Pseudo::Not(v) | Pseudo::Is(v) | Pseudo::Host(v, _) => {
+                    let k = s.rules.len(); for x in v { x.names(zone, s); }
+                    // .a:not(:has(…)) — :has стоит на том же элементе .a
+                    if !matches!(p, Pseudo::Host(..)) { for h in s.rules[k..].iter_mut().filter(|h| h.own) { let c = &mut h.host; c.classes.extend(self.classes.iter().cloned()); c.attrs.extend(self.attrs.iter().cloned()); c.tag = c.tag.take().or(self.tag.clone()); c.id = c.id.take().or(self.id.clone()); } } continue;
+                }
+                Pseudo::Has(v) => { let mut t = Sens::default(); for (_, x) in v { x.names(2, &mut t); } let mut host = self.clone(); let plain = |v: &Vec<Selector>| { let mut t = Sens::default(); for x in v { x.names(2, &mut t); } !t.loose && t.rules.is_empty() };
+                    host.pseudo.retain(|p| match p { Pseudo::Is(v) | Pseudo::Not(v) => plain(v), Pseudo::Has(_) | Pseudo::Nth(..) | Pseudo::OnlyChild(_) | Pseudo::Empty | Pseudo::Scope => false, _ => true }); s.seen.extend(&t.seen); s.has.extend(&t.has); s.rules.extend(t.rules.into_iter().map(|mut h| { h.own = false; h })); s.rules.push(HasRule { own: true, host, side: v.iter().any(|x| matches!(x.0, Comb::Next | Comb::Sibling)), loose: t.loose, names: t.has }); continue; }
+                Pseudo::Root | Pseudo::Scope | Pseudo::Never => continue,
+            }
+            own = true;
+        }
+        s.loose |= zone == 2 && !own; s.seen.extend(&l); if zone == 1 { s.far.extend(&l); } if zone == 2 { s.has.extend(&l); }
+    }
+    /// Чего требует селектор от предков (отпечаток имён)
+    fn above(&self, m: &mut Bloom) { if self.host() { return; } for x in self.tag.iter().map(|t| mark(0, t)).chain(self.id.iter().map(|x| mark(1, x))).chain(self.classes.iter().map(|x| mark(2, x))) { put(m, x); } }
+    pub fn needs(&self) -> Option<&str> { self.attrs.first().map(|a| &*a.name) }
     pub fn live(&self, k: u8, o: &mut Vec<Compound>) {
         let own = self.pseudo.iter().any(|p| matches!(p, Pseudo::State(x, _) if *x == k) || k == 2 && matches!(p, Pseudo::FocusText));
         if own { let mut c = self.clone(); c.pseudo.retain(|p| !matches!(p, Pseudo::Not(_) | Pseudo::Is(_) | Pseudo::Has(_))); o.push(c); }
@@ -395,7 +421,14 @@ impl Compound {
     }
 }
 
+/// Отпечаток набора имён: «точно нет» или «может быть»
+pub type Bloom = [u64; 4];
+fn put(m: &mut Bloom, x: u32) { let b = (x ^ x >> 15) & 255; m[b as usize >> 6] |= 1 << (b & 63); }
+/// Добавляет имена элемента
+pub fn stamp(d: &Dom, n: Id, m: &mut Bloom) { if let Data::Element { tag, id, classes, .. } = &d.node(n).data { put(m, mark(0, tag)); if !id.is_empty() { put(m, mark(1, id)); } for c in classes { put(m, mark(2, c)); } } }
 impl Selector {
+    pub fn names(&self, zone: u8, s: &mut Sens) { for (i, (k, c)) in self.parts.iter().enumerate() { let side = i > 0 && matches!(k, Comb::Next | Comb::Sibling); s.loose |= side && zone == 2; let n = s.rules.len(); c.names(zone.max(side as u8), s); if i > 0 { for h in &mut s.rules[n..] { h.own = false; } } } }
+    pub fn above(&self) -> Bloom { let mut m = [0; 4]; for (k, c) in self.parts.iter().skip(1) { if matches!(k, Comb::Desc | Comb::Child) { c.above(&mut m); } } m }
     pub fn live(&self, k: u8, o: &mut Vec<Compound>) { for (_, c) in self.parts.iter() { c.live(k, o); } }
     pub fn matches(&self, d: &Dom, n: Id) -> bool { self.parts[0].1.matches(d, n) && self.rest(d, n, 0) }
     fn rest(&self, d: &Dom, n: Id, i: usize) -> bool {

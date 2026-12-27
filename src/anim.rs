@@ -112,6 +112,8 @@ fn secs(a: Instant, b: Instant) -> f32 { b.saturating_duration_since(a).as_secs_
 const MANY: usize = 4000;
 
 impl Motions {
+    /// Настоящие стили вместо промежуточных
+    pub fn plain(&self, s: &Styles) -> Styles { let mut s = s.clone(); for (k, v) in &self.over { if slot(&s, *k).is_some() { put(&mut s, *k, v.clone()); } } s }
     pub fn idle(&self) -> bool { self.runs.is_empty() }
     pub fn clear(&mut self) { *self = Motions::default(); }
     fn target<'a>(&'a self, s: &'a Styles, k: Key) -> Option<&'a Rc<Style>> { self.over.get(&k).or_else(|| slot(s, k)) }

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub enum Ctl { Text { value: String, placeholder: bool, password: bool, cols: f32, rows: f32 }, Check(bool), Radio(bool), Select(String, f32) }
+pub enum Ctl { Text { value: String, tint: Color, placeholder: bool, password: bool, cols: f32, rows: f32 }, Check(bool), Radio(bool), Select(String, f32) }
 #[derive(Clone, Debug)]
 pub enum Kind { Box, Image { url: Rc<str>, iw: f32, ih: f32, alt: Option<Arc<str>> }, Svg(Rc<Svg>), Ctl(Ctl), /// встроенная страница
     Frame }
@@ -119,6 +119,8 @@ impl<'a> Ctx<'a> {
         if crate::webfont::split(&st.family).is_none_or(|x| crate::webfont::find(x.0).is_none()) { o.retain(|c| !('\u{e000}'..='\u{f8ff}').contains(&c)); }
         Some((o, img))
     }
+    /// Цвет подсказки в пустом поле
+    fn tint(&self, n: Id, st: &Style) -> Color { let pale = |c: Color| c & 0xffffff00 | 0x80; let Some(h) = self.styles.hint.get(&n) else { return pale(st.color) }; if !h.visible { return 0; } let c = if h.color == st.color { pale(h.color) } else { h.color }; c & 0xffffff00 | ((c & 255) as f32 * h.opacity) as u32 }
     fn pseudo(&mut self, n: Id, st: Rc<Style>, out: &mut Vec<Flow>) {
         // Шрифт запрашивается, даже если до его загрузки рисовать нечего
         if crate::webfont::split(&st.family).is_some() { self.fonts.id(&st); }
@@ -171,10 +173,11 @@ impl<'a> Ctx<'a> {
                     "img" => {
                         if !self.show_images { if let Some(a) = dom.attr(c, "alt").filter(|a| !a.is_empty()) { out.push(Flow::I(Inl::Text(a.into(), st, c))); } return; }
                         let src = image_src(dom, c);
-                        match src.and_then(|s| self.image(&s, dom.attr(c, "alt"))) { Some(k) => kind = Some(k), None => { if let Some(a) = dom.attr(c, "alt").filter(|a| !a.is_empty()) { out.push(Flow::I(Inl::Text(a.into(), st, c))); } return; } }
+                        match src.and_then(|s| self.image(&s, dom.attr(c, "alt"))) { Some(k) => kind = Some(k), None => { if let Some(a) = dom.attr(c, "alt").filter(|a| !a.is_empty()) { out.push(Flow::I(Inl::Text(a.into(), st, c))); return; } kind = Some(Kind::Image { url: "".into(), iw: 0.0, ih: 0.0, alt: None }); } }
                     }
                     "svg" => kind = Some(Kind::Svg(Rc::new(crate::svg::from_dom(dom, c, self.styles)))),
-                    "video" => { match dom.attr(c, "poster").and_then(|p| self.image(p, None)) { Some(k) => kind = Some(k), None => return } }
+                    "video" => { let (iw, ih) = match dom.film.get(&c) { Some(z) => *z, None => match dom.attr(c, "poster").and_then(|p| self.image(p, None)) { Some(Kind::Image { iw, ih, .. }) if iw > 0.0 => (iw, ih), _ => (300.0, 150.0) } }; kind = Some(Kind::Image { url: "".into(), iw, ih, alt: None }); }
+                    "audio" => { if dom.attr(c, "controls").is_none() { return; } kind = Some(Kind::Image { url: "".into(), iw: 300.0, ih: 54.0, alt: None }); }
                     "canvas" => { let (w, h) = canvas_size(dom, c); kind = Some(Kind::Image { url: "".into(), iw: w as f32, ih: h as f32, alt: None }); }
                     "iframe" => kind = Some(Kind::Frame),
                     "object" | "embed" => { if &**tag == "object" { self.flow_children(c, &st, out); } return; }
@@ -196,7 +199,7 @@ impl<'a> Ctx<'a> {
                             _ => {
                                 let v = dom.attr(c, "value").unwrap_or("");
                                 let ph = v.is_empty();
-                                kind = Some(Kind::Ctl(Ctl::Text { value: if ph { dom.attr(c, "placeholder").unwrap_or("") } else { v }.into(), placeholder: ph, password: ty == "password", cols: dom.attr(c, "size").and_then(|s| s.parse().ok()).unwrap_or(20.0f32).clamp(1.0, 200.0), rows: 1.0 }));
+                                kind = Some(Kind::Ctl(Ctl::Text { value: if ph { dom.attr(c, "placeholder").unwrap_or("") } else { v }.into(), placeholder: ph, tint: self.tint(c, &st), password: ty == "password", cols: dom.attr(c, "size").and_then(|s| s.parse().ok()).unwrap_or(20.0f32).clamp(1.0, 200.0), rows: 1.0 }));
                             }
                         }
                     }
@@ -204,7 +207,7 @@ impl<'a> Ctx<'a> {
                         let v = dom.text_of(c);
                         let ph = v.is_empty();
                         let g = |k: &str, d: f32| dom.attr(c, k).and_then(|s| s.parse().ok()).unwrap_or(d).clamp(1.0, 300.0);
-                        kind = Some(Kind::Ctl(Ctl::Text { value: if ph { dom.attr(c, "placeholder").unwrap_or("").into() } else { v }, placeholder: ph, password: false, cols: g("cols", 20.0), rows: g("rows", 2.0) }));
+                        kind = Some(Kind::Ctl(Ctl::Text { value: if ph { dom.attr(c, "placeholder").unwrap_or("").into() } else { v }, placeholder: ph, tint: self.tint(c, &st), password: false, cols: g("cols", 20.0), rows: g("rows", 2.0) }));
                     }
                     "select" => {
                         let ops: Vec<Id> = dom.descendants(c).into_iter().filter(|&o| dom.tag(o) == "option").collect();
@@ -388,6 +391,12 @@ impl<'a> Ctx<'a> {
                 (mn, mx)
             }
             Display::Grid | Display::InlineGrid => {
+                // Колонки, которых нет в шаблоне, добавляет grid-auto-flow: column
+                if b.st.gflow_col && b.st.cols.tracks.is_empty() && b.st.cols.auto_rep.is_none() {
+                    let rows = b.st.rows.tracks.len().max(b.st.areas.len()).max(1); let gap = b.st.gap.1.px(None).unwrap_or(0.0); let (mut mn, mut mx, mut k, mut at) = (0.0, 0.0, 0, 0); let mut col = (0.0f32, 0.0f32);
+                    for c in b.ch.iter_mut().filter(|c| !c.st.out_of_flow()) { let (a, z) = self.outer_mm(c); let full = matches!(c.st.gr, (GLine::Line(1), GLine::Span(s)) if s as usize >= rows) || matches!(c.st.gr, (GLine::Line(1), GLine::Line(-1))) || matches!(c.st.gr.1, GLine::Span(s) if s as usize >= rows); if at > 0 && (full || at >= rows) { mn += col.0; mx += col.1; k += 1; at = 0; col = (0.0, 0.0); } col = (col.0.max(a), col.1.max(z)); at += if full { rows } else { 1 }; }
+                    if at > 0 { mn += col.0; mx += col.1; k += 1; } let g = gap * (k.max(1) - 1) as f32; return (mn + g, mx + g);
+                }
                 let n = b.st.cols.tracks.len().max(1);
                 let gap = b.st.gap.1.px(None).unwrap_or(0.0);
                 if n == 1 && b.st.cols.auto_rep.is_none() { let (mut mn, mut mx) = (0.0f32, 0.0f32); for c in b.ch.iter_mut().filter(|c| !c.st.out_of_flow()) { let (a, z) = self.outer_mm(c); mn = mn.max(a); mx = mx.max(z); } return (mn, mx); }
@@ -419,7 +428,13 @@ impl<'a> Ctx<'a> {
                     let pre = matches!(s.ws, Ws::Pre | Ws::PreWrap | Ws::PreLine);
                     for (k, ln) in t.split('\n').enumerate() {
                         if k > 0 { if pre { mx = mx.max(line); mn = mn.max(word); line = 0.0; word = 0.0; sp = 0.0; } else { if line > 0.0 { sp = self.fonts.get(f).space; } if !nowrap { mn = mn.max(word); word = 0.0; } } }
-                        if matches!(s.ws, Ws::Pre | Ws::PreWrap) { let w = self.fonts.width(f, &ln.replace('\t', "        "), s.ls); line += w; word += w; continue; }
+                        if s.ws == Ws::PreWrap && !(s.any || s.break_all) {
+                            // Пробелы сохраняются, но перенос по ним разрешён
+                            for w in ln.replace('\t', "        ").split_inclusive(' ') { let ww = self.fonts.width(f, w, s.ls); line += ww; if w.contains(is_cjk) { mn = mn.max(word); word = s.fs; } else { word += self.fonts.width(f, w.trim_end_matches(' '), s.ls); } if w.ends_with(' ') { mn = mn.max(word); word = 0.0; } }
+                            continue;
+                        }
+                        if s.ws == Ws::PreWrap { line += self.fonts.width(f, &ln.replace('\t', "        "), s.ls); word = word.max(s.fs); continue; }
+                        if s.ws == Ws::Pre { let w = self.fonts.width(f, &ln.replace('\t', "        "), s.ls); line += w; word += w; continue; }
                         let mut first = true;
                         for w in ln.split([' ', '\t', '\r', '\u{c}']) {
                             if !first { if line > 0.0 { sp = self.fonts.get(f).space + s.ls; } if !nowrap { mn = mn.max(word); word = 0.0; } }
@@ -428,7 +443,7 @@ impl<'a> Ctx<'a> {
                             line += sp; if nowrap { word += sp; } sp = 0.0;
                             let ww = self.fonts.width(f, w, s.ls);
                             line += ww;
-                            if s.break_word || s.break_all { word = word.max(s.fs); } else if w.contains(is_cjk) { mn = mn.max(word); word = s.fs; } else { word += ww; }
+                            if s.any || s.break_all { word = word.max(s.fs); } else if w.contains(is_cjk) { mn = mn.max(word); word = s.fs; } else { word += ww; }
                         }
                     }
                 }
@@ -471,7 +486,7 @@ impl<'a> Ctx<'a> {
         if own {
             if b.key == Some(key) { return; }
             // Растяжение по высоте обычного блока не меняет его содержимое
-            if let (Some(k), Some(h), Display::Block, false) = (b.key, fh, b.disp, b.replaced()) { if k[0] == key[0] && k[1] == key[1] && k[2] == key[2] && k[3] == u32::MAX && h >= b.natural_h && !has_abs(b) { b.h = h; return; } }
+            if let (Some(k), Some(h), Display::Block, false) = (b.key, fh, b.disp, b.replaced() || b.node != NONE && self.dom.tag(b.node) == "button") { if k[0] == key[0] && k[1] == key[1] && k[2] == key[2] && k[3] == u32::MAX && h >= b.natural_h && !has_abs(b) && !pct_high(b) { b.h = h; return; } }
         }
         self.edges(b, cw);
         let st = b.st.clone();
@@ -520,7 +535,7 @@ impl<'a> Ctx<'a> {
         for c in &mut b.ch { if c.st.out_of_flow() { c.x = b.p[3] + b.b[3]; c.y = b.p[0] + b.b[0]; } }
         b.mb = b.m[2];
         let content = match b.disp {
-            Display::Flex | Display::InlineFlex => self.flex(b, iw, ih, minh),
+            Display::Flex | Display::InlineFlex => { let maxh = st.maxh.px(ch).map(|m| if st.border_box { (m - ve).max(0.0) } else { m }).unwrap_or(f32::INFINITY); self.flex(b, iw, ih, minh, maxh.max(minh)) }
             Display::Grid | Display::InlineGrid => self.grid(b, iw, ih),
             Display::Table | Display::InlineTable => self.table(b, iw, ih),
             _ => {
@@ -539,7 +554,7 @@ impl<'a> Ctx<'a> {
         b.h = defh.unwrap_or(b.natural_h);
         // aspect-ratio не должен обрезать содержимое
         if fh.is_none() && hpx.is_none() && st.ratio.is_some() { b.h = b.h.max(b.natural_h); }
-        if b.disp == Display::Block && b.node != NONE && self.dom.tag(b.node) == "button" { let extra = b.h - (content + ve); if extra > 0.5 { shift(b, extra / 2.0); } }
+        if matches!(b.disp, Display::Block | Display::InlineBlock) && b.node != NONE && self.dom.tag(b.node) == "button" { let extra = b.h - (content + ve); if extra > 0.5 { shift(b, extra / 2.0); } }
         if own { b.key = Some(key); }
         if st.positioned() || st.tr.is_some() { let (x, y, w, h) = (b.b[3], b.b[0], b.w - b.b[1] - b.b[3], b.h - b.b[0] - b.b[2]); self.place_abs(b, x, y, w, h, false); }
     }
@@ -655,6 +670,8 @@ impl<'a> Ctx<'a> {
     }
 }
 fn out_like(d: Display) -> bool { matches!(d, Display::Contents) }
+/// Есть ли дети, чья высота зависит от высоты этого блока
+fn pct_high(b: &LBox) -> bool { let p = |l: &L| matches!(l, L::Pct(_) | L::Calc(_)); b.ch.iter().any(|c| p(&c.st.h) || p(&c.st.minh) || p(&c.st.maxh) || (c.node == NONE && pct_high(c))) }
 fn has_abs(b: &LBox) -> bool { b.ch.iter().any(|c| c.st.out_of_flow() || has_abs(c)) }
 fn shift(b: &mut LBox, d: f32) {
     for f in &mut b.frags { match f { Frag::Text { y, .. } | Frag::Bg { y, .. } => *y += d } }
@@ -974,7 +991,7 @@ impl<'a> Ctx<'a> {
 
     // ---------- Flex ----------
 
-    fn flex(&mut self, b: &mut LBox, iw: f32, ih: Option<f32>, minh: f32) -> f32 {
+    fn flex(&mut self, b: &mut LBox, iw: f32, ih: Option<f32>, minh: f32, maxh: f32) -> f32 {
         let st = b.st.clone();
         let (ol, ot) = (b.ol(), b.ot());
         let col = st.fdir_col;
@@ -1033,7 +1050,7 @@ impl<'a> Ctx<'a> {
             let v = &mut its[r.clone()];
             let gaps = mgap * (v.len() - 1) as f32;
             let sum: f32 = v.iter().map(|i| i.main + i.mm).sum::<f32>() + gaps;
-            let target = match limit { Some(l) => l, None => sum.max(minh) };
+            let target = match limit { Some(l) => l, None => if col { sum.max(minh).min(maxh) } else { sum } };
             // Распределение свободного места
             let hyp: f32 = sum;
             let grow = hyp < target;
@@ -1077,7 +1094,7 @@ impl<'a> Ctx<'a> {
             lc.push(cr.max(base_a + base_d));
         }
         let cross_def = if col { Some(iw) } else { ih };
-        if lines.len() == 1 && !st.fwrap { if let Some(c) = cross_def { lc[0] = c; } else if !col { lc[0] = lc[0].max(minh); } }
+        if lines.len() == 1 && !st.fwrap { if let Some(c) = cross_def { lc[0] = c; } else if !col { lc[0] = lc[0].max(minh).min(maxh); } }
         let used: f32 = lc.iter().sum::<f32>() + cgap * (lc.len().max(1) - 1) as f32;
         let (mut cy, mut cstep) = (0.0, 0.0);
         if let Some(c) = cross_def.or(if minh > used && !col { Some(minh) } else { None }) {

@@ -66,8 +66,9 @@ fn paint(d: &Dom, v: Option<&str>, st: &Style, own: Option<Color>) -> Option<Col
     let id = v[i + 4..].split(')').next()?.trim_matches(|c| matches!(c, '#' | '"' | '\''));
     let g = d.descendants(0).into_iter().find(|&x| matches!(&d.node(x).data, Data::Element { id: i, .. } if &**i == id))?;
     let cs: Vec<Color> = d.descendants(g).into_iter().filter(|&x| d.tag(x) == "stop").filter_map(|x| {
-        let c = d.attr(x, "stop-color").map(|s| s.to_string()).or_else(|| d.attr(x, "style").and_then(|s| s.split("stop-color:").nth(1)).map(|s| s.split(';').next().unwrap_or("").to_string()))?;
-        color(crate::css::tokenize(&c).first()?, st.color, &Cx { fs: 16.0, root: 16.0, env: crate::css::Env { vw: 0.0, vh: 0.0, dark: false, js: false } })
+        let get = |k: &str| d.attr(x, k).map(|s| s.to_string()).or_else(|| d.attr(x, "style").and_then(|s| s.split(&format!("{k}:")).nth(1)).map(|s| s.split(';').next().unwrap_or("").to_string()));
+        let c = crate::css::tokenize(&get("stop-color")?); let c = crate::style::subst(&c, &st.vars, 0, &mut 2000)?; let o = get("stop-opacity").and_then(|o| o.trim().parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
+        color(c.first()?, st.color, &Cx { fs: 16.0, root: 16.0, env: crate::css::Env { vw: 0.0, vh: 0.0, dark: false, js: false } }).map(|c| c & !255 | ((c & 255) as f32 * o) as u32)
     }).collect();
     cs.get(cs.len() / 2).copied().or(own)
 }

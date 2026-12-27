@@ -29,7 +29,7 @@ const FONTS: usize = 256 << 20;
 struct Proc {
     id: u64, jail: Option<Jail>, tx: Sender<Vec<u8>>, site: String, given: Mutex<Url>, fonts: Arc<Fonts>, socks: Mutex<HashMap<u32, Sock>>, dec: Mutex<Dec>, busy: AtomicU32, gone: AtomicBool,
 }
-impl Proc { fn kill(&self) { self.gone.store(true, Relaxed); if let Some(j) = &self.jail { j.kill(); } self.socks.lock().unwrap().clear(); } }
+impl Proc { fn kill(&self) { self.gone.store(true, Relaxed); if let Some(j) = &self.jail { j.kill(); } crate::sound::quiet(self.id); self.socks.lock().unwrap().clear(); } }
 /// Работающие процессы: им сообщают об изменениях localStorage
 static ALL: Mutex<Vec<Weak<Proc>>> = Mutex::new(Vec::new());
 fn stale(origin: &str, but: u64) {
@@ -68,6 +68,7 @@ impl Proc {
             Call::Sub { url, referrer, top, outer, accept, max } => { let r: Result<net::Body, NetErr> = match self.who(&top, outer) { Some(outer) => net::sub(&Req { url, referrer, top: Some(top), outer, accept: known(&accept), ..Default::default() }, max.min(64 << 20)), None => Err(NetErr::Blocked) }; b(r) }
             Call::Fetch { url, method, headers, body, mode, creds, redirect, page, outer, max } => { let r: Result<net::Fetched, NetErr> = match self.who(&page, outer) { Some(outer) => net::fetch(&Fetch { url, method, headers, body, mode, creds, redirect, page, outer }, max.min(64 << 20)), None => Err(NetErr::Blocked) }; b(r) }
             Call::Frame { url, post, referrer, anc } => { let ok = anc.last().is_some_and(|a| self.own(a)) && anc.first().is_some_and(|t| self.who(t, None).is_some()); let r: Result<Page, NetErr> = if ok { let (top, outer) = (anc.first().cloned(), anc.last().cloned()); engine::load(anc, Req { url, post, referrer, top, outer, accept: HTML, ..Default::default() }) } else { Err(NetErr::Blocked) }; b(r) }
+            Call::Part { url, referrer, top, outer, from, len } => { let r: Result<crate::player::Piece, NetErr> = match self.who(&top, outer) { Some(outer) => net::part(&Req { url, referrer, top: Some(top), outer, ..Default::default() }, from, len), None => Err(NetErr::Blocked) }; b(r) }
             Call::Cookies(u) => b(if self.own(&u) { net::doc_cookies(&u) } else { String::new() }),
             Call::Store(o) => b(if self.own_origin(&o) { bind::stored(&o) } else { vec![] }),
             Call::Idb { origin, op, name, id, k, v, back, top } => b(if self.own_origin(&origin) { idb::exec(origin, &op, name, id, k, v, back, top) } else { Ans::Undef }),
@@ -100,6 +101,7 @@ impl Proc {
             Up::NoFile(n) => { self.fonts.files.lock().unwrap().0.remove(&n); }
             Up::Font(k, l) => { let f = self.fonts.files.lock().unwrap(); let l: Vec<(&IDWriteFontFile, &Part)> = l.iter().take(400).filter_map(|p| Some((f.0.get(&p.file)?, p))).collect(); let mut keys = self.fonts.keys.lock().unwrap(); if !l.is_empty() && keys.len() < 2000 && l.iter().all(|p| p.1.weight.0 <= p.1.weight.1 && p.1.weight.1 <= 1000) { let k = format!("{}{k}", self.fonts.pre); webfont::put(k.clone(), &l); keys.insert(k); } }
             Up::NoFont(k) => { let k = format!("{}{k}", self.fonts.pre); if self.fonts.keys.lock().unwrap().remove(&k) { webfont::forget(&k); } }
+            Up::Film(n, p) => ev(Ev::Film(crate::sound::key(self.id, n), p)), Up::Sound(n, b) => if !self.gone.load(Relaxed) { crate::sound::push(crate::sound::key(self.id, n), &b); }, Up::Hush(n) => crate::sound::hush(crate::sound::key(self.id, n)),
             Up::Pix(n, p) => { let i = self.dec.lock().unwrap().find(n).cloned(); if let Some(i) = i { ev(Ev::Pix(i.id, p.filter(|p| p.w <= i.w && p.h <= i.h))); } }
         }
         Some(())
@@ -109,7 +111,7 @@ impl Proc {
         // Своя картинка для каждой чужой: номера процессов не должны пересечься. Холст сохраняет номер и меняет версию.
         let img = |id: u64, w: u32, h: u32, raw: Option<Pixels>, old: Option<&Arc<Img>>| { let tx = tx.clone(); Img { id: old.map(|i| i.id).unwrap_or_else(next_id), bytes: vec![], w, h, raw, ver: next_id(), far: Some(Far(Arc::new(move |a, b| { let _ = tx.send(pack(&Down::Decode(id, a, b))); }))) } };
         let font = |f: Arc<str>| -> Arc<str> { match f.strip_prefix('\u{1}') { Some(r) => format!("\u{1}{pre}{r}").into(), None => f } };
-        self.dec.lock().unwrap().list(b, &Make { img: &img, font: &font })
+        self.dec.lock().unwrap().list(b, &Make { own: self.id, img: &img, font: &font })
     }
     /// Что из рассказанного процессом можно показать окну
     fn check(&self, e: Ev) -> Option<Ev> {
@@ -121,10 +123,11 @@ impl Proc {
             Ev::Navigate { url, post, replace } => { if !away(&url) { return None; } Ev::Navigate { url, post, replace } }
             Ev::Open(u, b) => { if !u.is_web() { return None; } Ev::Open(u, b) }
             Ev::Download { url, name, size, .. } => { if !url.is_web() { return None; } Ev::Download { url, name: name.map(|n| short(n, 300)), size, referrer: Some(at) } }
+            Ev::Sign(crate::pass::Sign::Sent(u, p)) if u.len() > 2000 || p.len() > 2000 => return None,
             Ev::Menu { node, mut items, sel } => { items.truncate(5000); Ev::Menu { node, items: items.into_iter().map(|s| short(s, 500)).collect(), sel } }
             Ev::Icon(h, p) => { if h != at.host { return None; } Ev::Icon(h, p.filter(|p| p.w <= 256 && p.h <= 256)) }
             // О загрузке главный процесс рассказывает сам, картинки идут своим сообщением
-            Ev::Loading(_) | Ev::Failed { .. } | Ev::List(_) | Ev::Pix(..) | Ev::Post(_) | Ev::Top(..) => return None,
+            Ev::Loading(_) | Ev::Failed { .. } | Ev::List(_) | Ev::Pix(..) | Ev::Film(..) | Ev::Post(_) | Ev::Top(..) => return None,
             e => e,
         })
     }
@@ -160,6 +163,8 @@ impl Host {
             Cmd::Resize(w, h) => { s.w = w; s.h = h; t.pass(&s, Cmd::Resize(w, h)); }
             Cmd::Opts(o) => { s.o = o.clone(); t.pass(&s, Cmd::Opts(o)); }
             Cmd::Show(on) => { s.shown = on; t.pass(&s, Cmd::Show(on)); }
+            // Пароль уходит только тому адресу, для которого выбран: пока пользователь выбирал, страница могла смениться
+            Cmd::Fill { ref site, .. } => if let Cur::Far(p) = &s.cur { if bind::origin(&p.at()) == *site { t.pass(&s, c); } },
             // Адрес меняется вместе с историей, но сайт остаётся тем же
             c => t.pass(&s, c),
         }

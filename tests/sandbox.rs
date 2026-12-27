@@ -19,7 +19,7 @@ fn jail_is_closed() {
     let mut n = [0u8; 4]; assert!(rx.read(&mut n), "процесс не ответил"); let mut b = vec![0u8; u32::from_le_bytes(n) as usize]; assert!(rx.read(&mut b));
     let s = String::from_utf8(b).unwrap(); let left = dir.join("aska-probe.txt").exists(); let _ = std::fs::remove_dir_all(&dir); println!("{s}");
     let bad: Vec<&str> = s.lines().filter(|l| { let (n, v) = l.rsplit_once(' ').unwrap(); n.starts_with('+') != (v == "true") }).collect();
-    assert!(bad.is_empty() && !left, "{bad:?}"); assert_eq!(s.lines().count(), 12);
+    assert!(bad.is_empty() && !left, "{bad:?}"); assert_eq!(s.lines().count(), 17);
 }
 
 /// Маленький сервер: путь → страница; /echo возвращает присланные cookies

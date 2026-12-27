@@ -103,6 +103,7 @@ pub fn probe(file: &str, parent: u32, port: u16) -> Vec<(&'static str, bool)> {
         let mut k = HKEY::default(); o.push(("запись в реестр", RegCreateKeyExW(HKEY_CURRENT_USER, w!("Software\\ASKA-Probe"), 0, None, REG_OPTION_VOLATILE, KEY_WRITE, None, &mut k, None).is_ok()));
     }
     let t = |f: fn() -> bool| std::panic::catch_unwind(f).unwrap_or(false);
+    { use crate::mf::{can, Codec::*}; o.push(("+видео", t(|| can(H264)))); o.push(("+звук", t(|| can(Aac) && can(Mp3)))); for (n, c) in [("+vp8", Vp8), ("+vp9", Vp9), ("+opus", Opus)] { o.push((n, can(c))); } }
     o.push(("+шрифты", t(|| crate::text::Fonts::new().map(|mut f| { let k = f.id_key(crate::text::FontKey::new("Segoe UI", 16.0, 400)); f.width(k, "Проверка", 0.0) > 40.0 && &*f.resolve(&["Georgia".into()]) == "Georgia" }).unwrap_or(false))));
     o.push(("+картинки", t(|| { let p = crate::img::Pixels { w: 4, h: 4, data: vec![255; 64] }; crate::img::png(&p).and_then(crate::img::Img::new).and_then(|i| i.decode(4, 4)).is_some_and(|p| p.data[0] == 255) })));
     o.push(("+холст", t(|| { let mut c = crate::canvas::Canvas::new(8, 8); c.op("fillRect", &[0.0, 0.0, 8.0, 8.0]); c.pixels().is_some_and(|p| p.data[3] == 255) })));

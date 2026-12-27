@@ -2,25 +2,29 @@
 use crate::download::{Dl, State};
 use crate::engine::esc;
 use crate::net::{NetErr, VERSION};
+use crate::pass::Vault;
 use crate::store::*;
 use crate::url::{form_encode, Url};
 use std::fmt::Write;
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 
-const CSS: &str = "
-html{background:#0a0b0f;color:#eceef4;font:15px/1.5 'Segoe UI',sans-serif}body{margin:0 auto;max-width:860px;padding:44px 28px 80px}
-h1{font-size:30px;font-weight:600;margin:0 0 6px}h2{font-size:14px;font-weight:600;color:#9096a5;margin:34px 0 10px}
-p{margin:6px 0}.dim{color:#9096a5}.sm{font-size:13px}a{color:#eceef4;text-decoration:none}
-.row{display:flex;align-items:center;gap:14px;padding:13px 18px;background:#12141a;border:1px solid #1d2029;border-radius:14px;margin:8px 0}
+const CSS: &str = ":root{--b:#0a0b0f;--f:#eceef4;--d:#9096a5;--c:#12141a;--l:#1d2029;--k:#1f222c;--e:#2a2e3a;--t:#23262f;--a:#5c6170;--w:#fff}
+@media(prefers-color-scheme:light){:root{--b:#f4f5f8;--f:#1b1d24;--d:#5d6372;--c:#fff;--l:#e2e4ea;--k:#eef0f4;--e:#d3d6de;--t:#dfe2e8;--a:#8c92a0;--w:#0e1015}}
+html{background:var(--b);color:var(--f);font:15px/1.5 'Segoe UI',sans-serif}body{margin:0 auto;max-width:860px;padding:44px 28px 80px}
+h1{font-size:30px;font-weight:600;margin:0 0 6px}h2{font-size:14px;font-weight:600;color:var(--d);margin:34px 0 10px}
+p{margin:6px 0}.dim{color:var(--d)}.sm{font-size:13px}a{color:var(--f);text-decoration:none}
+.row{display:flex;align-items:center;gap:14px;padding:13px 18px;background:var(--c);border:1px solid var(--l);border-radius:14px;margin:8px 0}
 .g{flex:1;min-width:0}.t{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.b{display:inline-block;padding:7px 15px;border-radius:99px;background:#1f222c;border:1px solid #2a2e3a;font-size:13px;white-space:nowrap}
-.w{background:#fff;color:#0a0b0f;border-color:#fff;font-weight:600}.x{color:#9096a5;padding:4px 8px}
-.bar{height:5px;border-radius:9px;background:#23262f;margin-top:9px;overflow:hidden}.bar div{height:5px;border-radius:9px;background:#fff}
-.e{text-align:center;color:#5c6170;padding:70px 0}form{margin:0}label{display:flex;align-items:center;gap:14px;flex:1}
+.b{display:inline-block;padding:7px 15px;border-radius:99px;background:var(--k);border:1px solid var(--e);font-size:13px;white-space:nowrap}
+.w{background:var(--w);color:var(--b);border-color:var(--w);font-weight:600}.x{color:var(--d);padding:4px 8px}
+.bar{height:5px;border-radius:9px;background:var(--t);margin-top:9px;overflow:hidden}.bar div{height:5px;border-radius:9px;background:var(--w)}
+.e{text-align:center;color:var(--a);padding:70px 0}form{margin:0}label{display:flex;align-items:center;gap:14px;flex:1}
 input[type=checkbox],input[type=radio]{width:19px;height:19px;margin:0;flex:none}
-textarea{width:100%;height:380px;box-sizing:border-box;background:#12141a;color:#eceef4;border:1px solid #2a2e3a;border-radius:16px;padding:16px;font:15px/1.6 'Segoe UI'}
-button{padding:9px 20px;border-radius:99px;background:#fff;color:#0a0b0f;border:0;font:600 14px 'Segoe UI'}
-.h{display:flex;align-items:flex-end;gap:12px;margin-bottom:22px}.tm{width:44px;color:#5c6170;font-size:13px;flex:none}";
+textarea{width:100%;height:380px;box-sizing:border-box;background:var(--c);color:var(--f);border:1px solid var(--e);border-radius:16px;padding:16px;font:15px/1.6 'Segoe UI'}
+button{padding:9px 20px;border-radius:99px;background:var(--w);color:var(--b);border:0;font:600 14px 'Segoe UI'}
+.h{display:flex;align-items:flex-end;gap:12px;margin-bottom:22px}.tm{width:44px;color:var(--a);font-size:13px;flex:none}
+.i{width:100%;box-sizing:border-box;background:var(--c);color:var(--f);border:1px solid var(--e);border-radius:99px;padding:10px 18px;font:15px 'Segoe UI'}.f{display:flex;gap:10px;align-items:center;margin:10px 0}.f .i{flex:1;min-width:0}
+.s{background:var(--c);border:1px solid var(--l);border-radius:18px;padding:16px 18px;margin:12px 0}.s .f{margin:12px 0 0}.n{font-weight:600}.r{border-top:1px solid var(--l);margin-top:14px;padding-top:4px}.r label{padding:9px 0}pre{white-space:pre-wrap;background:var(--c);border:1px solid var(--l);border-radius:14px;padding:14px 18px;font:13px/1.5 'Segoe UI';color:var(--d)}";
 fn page(title: &str, body: &str) -> String { format!("<!doctype html><title>{0}</title><style>{CSS}</style><body>{body}", esc(title)) }
 fn head(t: &str, sub: &str, act: &str) -> String { format!("<div class=h><div class=g><h1>{t}</h1><p class=dim>{sub}</p></div>{act}</div>") }
 
@@ -51,7 +55,7 @@ pub fn downloads(l: &[Arc<Dl>], key: &str, dir: &str) -> String {
 }
 pub fn history(s: &Store, key: &str, q: &str) -> String {
     let mut o = head("История", "Хранится только на этом компьютере в зашифрованном виде", &if s.hist.is_empty() { String::new() } else { format!("<a class=b href='aska://do/{key}/clear-history'>Очистить</a>") });
-    let _ = write!(o, "<form action='aska://history'><input name=q value='{}' placeholder='Поиск в истории' style='width:100%;box-sizing:border-box;background:#12141a;color:#eceef4;border:1px solid #2a2e3a;border-radius:99px;padding:10px 18px;font-size:15px'></form>", esc(q));
+    let _ = write!(o, "<form action='aska://history'><input name=q value='{}' placeholder='Поиск в истории' class=i></form>", esc(q));
     let ql = q.to_lowercase();
     let (mut day, mut n) = (String::new(), 0);
     for r in s.hist.iter().rev().filter(|r| ql.is_empty() || r.url.to_lowercase().contains(&ql) || r.title.to_lowercase().contains(&ql)).take(400) {
@@ -75,14 +79,15 @@ pub fn notes(s: &Store, key: &str, saved: bool) -> String {
 pub fn settings(c: &Cfg, key: &str, upd: &str) -> String {
     let (mut c, folder) = (c.clone(), esc(&c.dir.display().to_string()));
     let mut o = head("Настройки", "", "") + "<h2>Поиск</h2>";
-    for (i, e) in ENGINES.iter().enumerate() { let _ = write!(o, "<a class=row href='aska://do/{key}/engine?v={i}'><span style='width:17px;height:17px;border-radius:99px;border:{}'></span><span class=g>{}<div class='dim sm'>{}</div></span></a>", if i == c.engine { "6px solid #fff;width:7px;height:7px" } else { "1px solid #5c6170" }, e.0, e.2); }
+    for (i, e) in ENGINES.iter().enumerate() { let _ = write!(o, "<a class=row href='aska://do/{key}/engine?v={i}'><span style='width:17px;height:17px;border-radius:99px;border:{}'></span><span class=g>{}<div class='dim sm'>{}</div></span></a>", if i == c.engine { "6px solid var(--w);width:7px;height:7px" } else { "1px solid var(--a)" }, e.0, e.2); }
     let mut sec = |o: &mut String, t: &str, l: &[(&str, &str, &str)]| {
         let _ = write!(o, "<h2>{t}</h2>");
         for (k, n, d) in l { let on = *c.flag(k).unwrap(); let _ = write!(o, "<form action='aska://do/{key}/set'><input type=hidden name=k value={k}><div class=row><label><span class=g>{n}<div class='dim sm'>{d}</div></span><input type=checkbox name=v{}></label></div></form>", if on { " checked" } else { "" }); }
     };
-    sec(&mut o, "Безопасность и приватность", &[("block", "Блокировать трекеры и рекламу", "Сторонние счётчики не загружаются вовсе: страницы открываются быстрее"), ("history", "Сохранять историю", "Нужна для подсказок в адресной строке"), ("session", "Открывать прошлые вкладки при запуске", "Адреса хранятся зашифрованными")]);
+    sec(&mut o, "Безопасность и приватность", &[("block", "Блокировать трекеры и рекламу", "Сторонние счётчики не загружаются вовсе: страницы открываются быстрее"), ("history", "Сохранять историю", "Нужна для подсказок в адресной строке"), ("passwords", "Менеджер паролей", "Предлагает сохранить пароль и подставить его при входе. Хранятся зашифрованными на этом компьютере"), ("session", "Открывать прошлые вкладки при запуске", "Адреса хранятся зашифрованными")]);
     let _ = write!(o, "<div class=row><span class=g>Данные сайтов<div class='dim sm'>Cookie живут только в памяти и исчезают при закрытии браузера</div></span><a class=b href='aska://do/{key}/clear-data'>Очистить сейчас</a></div>");
-    sec(&mut o, "Страницы", &[("dark", "Просить у сайтов тёмное оформление", "Сработает там, где сайт это поддерживает"), ("images", "Показывать картинки", "Выключите, чтобы сэкономить трафик"), ("js", "Выполнять JavaScript", "Без него страницы открываются быстрее, но часть сайтов не работает. Действует после обновления страницы")]);
+    let _ = write!(o, "<div class=row><span class=g>Пароли<div class='dim sm'>Сохранённые входы и отдельные правила для каждого сайта</div></span><a class=b href='aska://passwords'>Открыть</a></div>");
+    sec(&mut o, "Страницы", &[("dark", "Тёмная тема", "Для браузера и сайтов, которые её поддерживают. Выключите — всё станет светлым"), ("images", "Показывать картинки", "Выключите, чтобы сэкономить трафик"), ("js", "Выполнять JavaScript", "Без него страницы открываются быстрее, но часть сайтов не работает. Действует после обновления страницы")]);
     sec(&mut o, "Стартовая страница", &[("art", "Анимация", "Останавливается сама, когда окно не активно"), ("clock", "Часы", "Время и дата в углу"), ("tiles", "Плитки сайтов", "Быстрый доступ под строкой поиска")]);
     let _ = write!(o, "<h2>Загрузки</h2><div class=row><span class=g>Папка<div class='dim sm t'>{}</div></span><a class=b href='aska://do/{key}/pick-dir'>Изменить</a></div>", folder);
     sec(&mut o, "О программе", &[("updates", "Проверять обновления", "Раз в 6 часов на GitHub, больше никуда")]);
@@ -106,4 +111,57 @@ pub fn crashed(key: &str) -> String { page("Сбой страницы", &format!
 mod tests { use super::*;
     #[test] fn texts() { assert_eq!(size(1536), "2 КБ"); assert_eq!(size(5 << 20), "5,0 МБ"); assert_eq!(plural(21, "поток", "потока", "потоков"), "21 поток"); assert_eq!(plural(12, "а", "б", "в"), "12 в"); }
     #[test] fn no_injection() { let u = Url::parse("https://a.com/").unwrap(); let mut s = Store::load_empty(); s.hist = vec![Rec { url: u.to_string(), title: "<script>x</script>'\"".into(), time: 1 }]; let h = history(&s, "k", "'><b>"); assert!(!h.contains("<script>") && !h.contains("'><b>")); }
+}
+
+// ---------- Пароли ----------
+fn input(name: &str, val: &str, hint: &str) -> String { format!("<input class=i name={name} value='{}' placeholder='{hint}' autocomplete=off spellcheck=false>", esc(val)) }
+/// q — параметры адреса: q — поиск, show — показанная запись, edit — правка, new — добавление, set — открытые правила сайта
+pub fn passwords(v: &Vault, key: &str, q: &dyn Fn(&str) -> String, on: bool) -> String {
+    let (find, set) = (q("q"), q("set")); let num = |k: &str| q(k).parse::<u64>().ok(); let (show, edit) = (num("show"), num("edit"));
+    let mut o = head("Пароли", "Зашифрованы вашей учётной записью Windows и никуда не отправляются", "<a class='b w' href='aska://passwords?new=1'>Добавить</a>");
+    if !on { let _ = write!(o, "<div class=row><span class=g>Менеджер паролей выключен<div class='dim sm'>Сохранённое на месте, но на сайтах пароли не предлагаются</div></span><a class=b href='aska://settings'>Настройки</a></div>"); }
+    if v.broken { o += "<div class=row><span class=g>Файл паролей не читается<div class='dim sm'>Он зашифрован другой учётной записью Windows. ASKA его не изменяет, новые пароли пока не сохраняются</div></span></div>"; }
+    if q("new") == "1" { let _ = write!(o, "<form class=s method=post action='aska://do/{key}/pw-add'><div class=n>Новый пароль</div><div class=f>{}</div><div class=f>{}</div><div class=f>{}</div><p class='dim sm'>Пароль уже придуман: случайный и надёжный. Можно вписать свой</p><div class=f><button>Сохранить</button><a class=b href='aska://passwords'>Отмена</a></div></form>", input("s", &q("s"), "Адрес сайта"), input("n", "", "Имя, почта или телефон"), input("p", &crate::pass::invent(18), "Пароль")); }
+    if !v.logins.is_empty() { let _ = write!(o, "<form action='aska://passwords'>{}</form>", input("q", &find, "Найти сайт или имя")); }
+    let low = find.to_lowercase(); let name = |s: &str| Url::parse(s).map(|u| if u.scheme == "https" && u.port.is_none() { u.display_host() } else { format!("{}://{}{}", u.scheme, u.display_host(), u.port.map(|p| format!(":{p}")).unwrap_or_default()) }).unwrap_or_default();
+    let mut sites: Vec<(String, &str)> = v.logins.iter().map(|l| l.site.as_str()).chain(v.rules.iter().map(|r| r.0.as_str())).filter(|s| low.is_empty() || name(s).to_lowercase().contains(&low) || v.of(s).iter().any(|l| l.user.to_lowercase().contains(&low))).map(|s| (name(s).trim_start_matches("www.").to_lowercase(), s)).collect(); sites.sort(); sites.dedup();
+    for (_, s) in &sites {
+        let l = v.of(s); let open = set == **s; let u = form_encode(s); let rule = v.rule(s);
+        let _ = write!(o, "<div class=s><div class=f style='margin:0'><span class='g t n'>{}</span><a class='b' href='aska://passwords{}'>Настройки сайта</a></div>", esc(&name(s)), if open { String::new() } else { format!("?set={u}") });
+        if l.is_empty() { o += if rule.save { "<p class='dim sm'>Сохранённых паролей нет</p>" } else { "<p class='dim sm'>Сохранять пароль не предлагается</p>" }; }
+        for p in l {
+            let id = p.id; if edit == Some(id) { let _ = write!(o, "<form method=post action='aska://do/{key}/pw-edit'><input type=hidden name=id value={id}><div class=f>{}{}</div><div class=f><button>Сохранить</button><a class=b href='aska://passwords'>Отмена</a><span class=g></span><a class=b href='aska://do/{key}/pw-del?id={id}'>Удалить</a></div></form>", input("n", &p.user, "Имя"), input("p", &p.pass, "Пароль")); continue; }
+            let seen = show == Some(id); let user = if p.user.is_empty() { "Без имени" } else { &p.user };
+            let _ = write!(o, "<div class=f><a class='g t' href='aska://do/{key}/pw-name?id={id}'>{}<div class='dim sm t'>{}</div></a><a class=b href='aska://passwords{}'>{}</a><a class=b href='aska://do/{key}/pw-copy?id={id}'>Копировать</a><a class=b href='aska://passwords?edit={id}'>Изменить</a><a class=b href='aska://do/{key}/pw-open?id={id}'>Открыть сайт</a></div>", esc(user), if seen { esc(&p.pass) } else { "••••••••".into() }, if seen { String::new() } else { format!("?show={id}") }, if seen { "Скрыть" } else { "Показать" });
+        }
+        if open { o += "<div class=r>"; for (k, n, d, on) in [("save", "Предлагать сохранить пароль", "Вопрос появляется после входа", rule.save), ("hint", "Подсказывать под полем входа", "Пароль попадёт на страницу, только когда вы его выберете", rule.hint), ("auto", "Подставлять сразу при открытии", "Быстрее, но пароль получит любая страница этого сайта с полем входа", rule.auto)] { if k == "auto" && !crate::pass::safe(s) { continue; } let _ = write!(o, "<form action='aska://do/{key}/pw-rule'><input type=hidden name=s value='{}'><input type=hidden name=k value={k}><label><span class=g>{n}<div class='dim sm'>{d}</div></span><input type=checkbox name=v{}></label></form>", esc(s), if on { " checked" } else { "" }); } o += "</div>"; }
+        o += "</div>";
+    }
+    if sites.is_empty() { o += if low.is_empty() { "<div class=e>Паролей пока нет. Войдите на любой сайт, и ASKA предложит сохранить вход</div>" } else { "<div class=e>Ничего не нашлось</div>" }; }
+    page("Пароли", &o)
+}
+
+// ---------- Отчёт об ошибке ----------
+pub const MAIL: &str = "net.nightstudio@outlook.com";
+/// Ссылка на готовое письмо. Почтовые программы обрезают длинные ссылки: такой отчёт идёт через буфер обмена (false).
+pub fn letter(head: &str, text: &str) -> (String, bool) {
+    let e = |s: &str| s.replace('\n', "\r\n").bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    let l = |t: &str| format!("mailto:{MAIL}?subject={}&body={}", e(&format!("ASKA {VERSION}: {head}")), e(t)); let s = l(text); if s.len() < 2000 { (s, true) } else { (l("Вставьте сюда отчёт: он уже скопирован (Ctrl+V)"), false) }
+}
+pub fn bugs(key: &str, from: Option<&Url>, done: bool, about: &str) -> String {
+    if done { return page("Bugs", &(head("Письмо готово", "Проверьте его в почтовой программе и нажмите «Отправить»", "") + &format!("<p>Не открылось? Скопируйте отчёт и отправьте его на {MAIL} любым удобным способом.</p><div class=f><a class='b w' href='aska://do/{key}/bug-copy'>Скопировать отчёт</a><a class=b href='aska://do/{key}/bug-addr'>Скопировать адрес</a><a class=b href='aska://bugs'>Новый отчёт</a></div>"))); }
+    let site = from.map(|u| format!("<label style='margin:14px 0'><input type=checkbox name=u><span class=g>Приложить адрес страницы<div class='dim sm t'>{}</div></span></label>", esc(&u.display()))).unwrap_or_default();
+    page("Bugs", &(head("Bugs", "Что-то сломалось или выглядит не так? Расскажите", "") + &format!("<form method=post action='aska://do/{key}/bug'><textarea name=t style='height:220px' placeholder='Что вы делали, что ожидали и что произошло'></textarea>{site}<p class='dim sm'>К отчёту добавится только эта строка:</p><pre>{}</pre><p style='margin-top:14px'><button>Подготовить письмо</button></p><p class='dim sm'>Откроется ваша почтовая программа с готовым письмом на {MAIL}. Сама ASKA ничего не отправляет: вы увидите весь текст и решите сами</p></form>", esc(about))))
+}
+
+#[cfg(test)]
+mod secrets {
+    use super::*;
+    #[test]
+    fn letters_are_safe() { let (l, ok) = letter("a&bcc=x@y", "строка\nвторая&cc=z?"); assert!(ok && l.starts_with("mailto:net.nightstudio@outlook.com?subject=") && l.matches('&').count() == 1 && l.contains("%0D%0A") && l.is_ascii()); let (l, ok) = letter("x", &"ж".repeat(3000)); assert!(!ok && l.len() < 2000); }
+    #[test]
+    fn passwords_page_hides_secrets() {
+        let mut v = Vault::mute(); v.put("https://a.example", "<b>я", "та'й<на"); let id = v.logins[0].id; let g = |a: &'static str, b: String| move |k: &str| if k == a { b.clone() } else { String::new() };
+        let p = passwords(&v, "k", &g("", String::new()), true); assert!(!p.contains("та&#39;й") && !p.contains("<b>я") && p.contains("&lt;b&gt;я")); assert!(passwords(&v, "k", &g("show", id.to_string()), true).contains("та&#39;й&lt;на"));
+    }
 }

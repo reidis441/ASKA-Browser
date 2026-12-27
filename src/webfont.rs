@@ -53,7 +53,8 @@ enum State { Idle, Loading, Ready(Arc<Loaded>), Bad }
 /// Загруженный файл; у закрытого процесса — и его номер у главного
 struct Loaded { file: IDWriteFontFile, var: bool, id: u32 }
 impl Drop for Loaded { fn drop(&mut self) { if let Some(g) = crate::guest::get() { g.no_file(self.id); } } }
-struct Face { rule: Rule, at: usize, state: State }
+struct Face { rule: Rule, at: usize, state: State, /// повторы после сбоя сети
+    tries: u8 }
 /// Веб-шрифты одного документа
 #[derive(Default)]
 pub struct Web { faces: HashMap<String, Vec<Face>>, keys: HashMap<String, String>, pub used: HashSet<(String, u16, bool)>, old: Vec<String> }
@@ -68,7 +69,7 @@ impl Web {
     /// Новый набор правил; уже загруженные файлы сохраняются
     pub fn set(&mut self, rules: Vec<Rule>) {
         let mut old: HashMap<String, Vec<Face>> = std::mem::take(&mut self.faces); let mut n = 0;
-        for r in rules { n += 1; if n > 4000 { break; } let prev = old.get_mut(&r.family).and_then(|v| v.iter().position(|f| f.rule == r).map(|i| v.swap_remove(i))); let l = self.faces.entry(r.family.clone()).or_default(); if l.iter().all(|f| f.rule != r) { l.push(prev.unwrap_or(Face { rule: r, at: 0, state: State::Idle })); } }
+        for r in rules { n += 1; if n > 4000 { break; } let prev = old.get_mut(&r.family).and_then(|v| v.iter().position(|f| f.rule == r).map(|i| v.swap_remove(i))); let l = self.faces.entry(r.family.clone()).or_default(); if l.iter().all(|f| f.rule != r) { l.push(prev.unwrap_or(Face { rule: r, at: 0, state: State::Idle, tries: 0 })); } }
         self.old.extend(self.keys.drain().map(|k| k.1)); let names: Vec<String> = self.faces.keys().cloned().collect(); for f in names { self.build(&f); }
         self.used.clear();
     }
@@ -79,7 +80,9 @@ impl Web {
             let Some(l) = self.faces.get_mut(name) else { continue };
             // Ближайшее начертание по правилам CSS
             let dist = |r: &Rule| -> i32 { let (a, b, w) = (r.weight.0 as i32, r.weight.1 as i32, *w as i32); let d = if w >= a && w <= b { 0 } else if w < a { a - w + if w <= 500 && a > 500 { 1000 } else { 0 } } else { w - b + if w > 500 { 1000 } else { 0 } }; d + if r.italic != *it { 5000 } else { 0 } };
-            let Some(best) = l.iter().filter(|f| !matches!(f.state, State::Bad)).map(|f| dist(&f.rule)).min() else { continue };
+            // Незагрузившееся прямое начертание не подменяется курсивом
+            let own = l.iter().any(|f| f.rule.italic == *it && !f.rule.urls.is_empty());
+            let Some(best) = l.iter().filter(|f| !matches!(f.state, State::Bad) && (!own || f.rule.italic == *it)).map(|f| dist(&f.rule)).min() else { continue };
             for f in l.iter_mut().filter(|f| matches!(f.state, State::Idle)) { if dist(&f.rule) != best || f.rule.urls.is_empty() { continue; } if f.rule.range.is_empty() || has(&f.rule.range) { f.state = State::Loading; o.push(f.rule.urls[f.at].clone()); } }
         }
         o.sort(); o.dedup(); o
@@ -87,14 +90,15 @@ impl Web {
     pub fn idle(&self) -> bool { self.used.iter().any(|u| self.faces.get(&u.0).is_some_and(|l| l.iter().any(|f| matches!(f.state, State::Idle)))) }
     /// Файл загружен (или нет): true — семейство пересобрано
     pub fn got(&mut self, url: &str, data: Option<Vec<u8>>) -> bool {
-        let file = data.and_then(|d| { let var = tables(&d).any(|t| t == *b"fvar"); memory(&d).map(|file| State::Ready(Arc::new(Loaded { file, var, id: crate::guest::get().map_or(0, |g| g.file(&d)) }))) }).unwrap_or(State::Bad); let bad = matches!(file, State::Bad);
+        let lost = data.is_none(); let file = data.and_then(|d| { let var = tables(&d).any(|t| t == *b"fvar"); memory(&d).map(|file| State::Ready(Arc::new(Loaded { file, var, id: crate::guest::get().map_or(0, |g| g.file(&d)) }))) }).unwrap_or(State::Bad); let bad = matches!(file, State::Bad);
         let mut hit = HashSet::new();
-        for (n, l) in &mut self.faces { for f in l { if matches!(f.state, State::Loading) && f.rule.urls.get(f.at).is_some_and(|u| u == url) { if bad && f.at + 1 < f.rule.urls.len() { f.at += 1; f.state = State::Idle; } else { f.state = file.clone(); } hit.insert(n.clone()); } } }
+        for (n, l) in &mut self.faces { for f in l { if matches!(f.state, State::Loading) && f.rule.urls.get(f.at).is_some_and(|u| u == url) { if bad && f.at + 1 < f.rule.urls.len() { f.at += 1; f.state = State::Idle; } else if bad && lost && f.tries < 2 { f.tries += 1; f.state = State::Idle; } else { f.state = file.clone(); } hit.insert(n.clone()); } } }
         let any = !hit.is_empty(); if !bad { for n in hit { self.build(&n); } } any
     }
     fn build(&mut self, name: &str) {
         let Some(l) = self.faces.get(name) else { return };
-        let l: Vec<(Arc<Loaded>, Part)> = l.iter().filter_map(|f| if let State::Ready(x) = &f.state { Some((x.clone(), Part { file: x.id, var: x.var, weight: f.rule.weight, italic: f.rule.italic, range: f.rule.range.clone() })) } else { None }).collect(); let parts: Vec<_> = l.iter().map(|x| (&x.0.file, &x.1)).collect();
+        let plain = l.iter().any(|f| !f.rule.italic && !f.rule.urls.is_empty()) && !l.iter().any(|f| !f.rule.italic && matches!(f.state, State::Ready(_)));
+        let l: Vec<(Arc<Loaded>, Part)> = l.iter().filter(|f| !(plain && f.rule.italic)).filter_map(|f| if let State::Ready(x) = &f.state { Some((x.clone(), Part { file: x.id, var: x.var, weight: f.rule.weight, italic: f.rule.italic, range: f.rule.range.clone() })) } else { None }).collect(); let parts: Vec<_> = l.iter().map(|x| (&x.0.file, &x.1)).collect();
         if let Ok(Some(f)) = family(&parts) { let k = format!("{}\u{1}{name}", next()); if let Some(g) = crate::guest::get() { g.font(&k, l.iter().map(|x| x.1.clone()).collect()); } if let Ok(mut m) = registry().lock() { m.insert(k.clone(), f); } if let Some(o) = self.keys.insert(name.to_string(), k) { self.old.push(o); } if self.old.len() > 60 { let n = self.old.len() - 30; let mut v = std::mem::take(&mut self.old); let rest = v.split_off(n); self.old = v; self.sweep(); self.old = rest; } }
     }
 }

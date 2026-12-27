@@ -29,7 +29,8 @@ pub enum Item {
     Image { r: R, dest: R, img: Arc<Img>, rad: [f32; 4], tile: (bool, bool) },
     Path { d: Arc<str>, m: M, fill: Option<Color>, stroke: Option<Color>, sw: f32, evenodd: bool },
     Caret { r: R, c: Color }, /// встроенная страница и её прокрутка
-    Frame { r: R, list: Arc<List>, sy: f32 },
+    Frame { r: R, list: Arc<List>, sy: f32 }, /// видео: кадры приходят отдельно
+    Video { r: R, dest: R, id: u64, rad: [f32; 4] },
 }
 #[derive(Clone, Debug)]
 pub struct DItem { pub y0: f32, pub y1: f32, pub clip: u32, /// 0 — едет со страницей, 1 — закреплён в окне, дальше — «липкие» блоки List::sticks
@@ -77,7 +78,7 @@ pub fn extent(b: &LBox) -> (f32, f32) {
 pub struct Painter<'a> {
     pub dom: &'a Dom, pub fonts: &'a mut Fonts, pub env: Env, pub images: &'a HashMap<String, Option<ImgInfo>>, pub data: &'a HashMap<String, Arc<Img>>,
     pub resolve: &'a dyn Fn(&str) -> Option<String>, pub focus: Option<&'a Focus>, pub list: List, pub nodes: bool,
-    pub scrolls: &'a HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, Arc<Img>>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>, bars: Vec<DItem>, body: Id, links: HashMap<Id, Option<Arc<str>>>, keys: HashMap<*const Style, Arc<FontKey>>, skip_bg: Id,
+    pub scrolls: &'a HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, Arc<Img>>, pub media: Option<&'a crate::view::Media>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>, bars: Vec<DItem>, body: Id, links: HashMap<Id, Option<Arc<str>>>, keys: HashMap<*const Style, Arc<FontKey>>, skip_bg: Id,
 }
 #[derive(Clone, Copy)]
 struct Pc { clip: u32, alpha: f32, layer: u16, /// внутри блока, обрезающего содержимое
@@ -89,7 +90,7 @@ struct Def<'b> { z: i32, node: Id, b: &'b LBox, x: f32, y: f32, pc: Pc }
 impl<'a> Painter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(dom: &'a Dom, fonts: &'a mut Fonts, env: Env, images: &'a HashMap<String, Option<ImgInfo>>, data: &'a HashMap<String, Arc<Img>>, resolve: &'a dyn Fn(&str) -> Option<String>, focus: Option<&'a Focus>, scrolls: &'a HashMap<Id, (f32, f32)>) -> Self {
-        Painter { dom, fonts, env, images, data, resolve, focus, list: List { clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() }, nodes: false, scrolls, canvas: HashMap::new(), frames: HashMap::new(), bars: vec![], body: NONE, links: HashMap::new(), keys: HashMap::new(), skip_bg: NONE }
+        Painter { media: None, dom, fonts, env, images, data, resolve, focus, list: List { clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() }, nodes: false, scrolls, canvas: HashMap::new(), frames: HashMap::new(), bars: vec![], body: NONE, links: HashMap::new(), keys: HashMap::new(), skip_bg: NONE }
     }
     pub fn run(mut self, root: &LBox, height: f32) -> List {
         // Фон холста: от <html>, иначе от <body>
@@ -214,6 +215,8 @@ impl<'a> Painter<'a> {
     }
     fn near(&mut self, n: Id, st: &Style, r: R, pc: Pc) { if self.nodes && n != NONE && !st.noev { let n = if self.dom.is_element(n) { n } else { self.dom.parent(n).unwrap_or(0) }; self.list.boxes.push((r, pc.clip, pc.layer, n)); } }
     fn hit(&mut self, r: R, pc: Pc, kind: HitKind, edit: bool) { self.list.hits.push(Hit { r, clip: pc.clip, layer: pc.layer, kind, edit }); }
+    /// Надпись на кнопке — часть кнопки: щелчок по ней нажимает кнопку, а не выделяет текст
+    fn press(&self, n: Id) -> HitKind { if n == NONE { return HitKind::Text; } self.dom.ancestor(n, |d, x| matches!(d.tag(x), "button" | "summary" | "label")).map(HitKind::Node).unwrap_or(HitKind::Text) }
     fn link(&mut self, n: Id) -> Option<Arc<str>> {
         if n == NONE { return None; }
         if let Some(l) = self.links.get(&n) { return l.clone(); }
@@ -227,10 +230,13 @@ impl<'a> Painter<'a> {
             self.push(q.y - s.blur, q.y + q.h + s.blur, pc, Item::Shadow { r: q, cut: r, c: s.color, rad: rad[0] + s.spread.max(0.0), blur: s.blur });
         }
         if let Some(m) = &st.mask {
+            if m.is_empty() { return; } // тонкая рамка через вычитание масок
             // Иконка через mask-image: рисуем контур цветом фона
             if let Some(u) = (self.resolve)(m) { if let Some(Some(ImgInfo { svg: Some(s), .. })) = self.images.get(&u) { let s = s.clone(); let c = st.bg; let (w, h) = self.bg_dest(&BgSize::Contain, r, s.w.unwrap_or(r.w), s.h.unwrap_or(r.h), s.ratio()); self.svg(&s, R::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h), Some(c), pc); } }
             return;
         }
+        // Размытое пятно рисуется так же, как тень
+        if st.blur > 0.0 && st.bg & 255 > 0 { let blur = st.blur * 2.0; self.push(r.y - blur, r.y + r.h + blur, pc, Item::Shadow { r, cut: R::new(r.x, r.y, 0.0, 0.0), c: st.bg, rad: rad[0], blur }); return; }
         if st.bg & 255 > 0 { self.push(r.y, r.y + r.h, pc, Item::Rect { r, c: st.bg, rad }); }
         if !st.bgi.is_empty() { self.bg_images(st, r, rad, pc); }
     }
@@ -279,7 +285,7 @@ impl<'a> Painter<'a> {
                 let r = R::new(x + fx, y + fy, *w, *h); self.near(*node, st, r, pc);
                 let font = self.key(st);
                 self.push(r.y, r.y + r.h, pc, Item::Text { r, text: text.clone(), font, ls: st.ls, c: st.color, deco: st.deco, dc: st.deco_color.unwrap_or(st.color) });
-                match self.link(*node) { Some(l) => self.hit(r, pc, HitKind::Link(l), false), None => self.hit(r, pc, HitKind::Text, false) }
+                match self.link(*node) { Some(l) => self.hit(r, pc, HitKind::Link(l), false), None => { let c = self.press(*node); self.hit(r, pc, c, false) } }
                 let mut n = *node;
                 for _ in 0..3 { if let Data::Element { id, .. } = &self.dom.node(n).data { if !id.is_empty() { self.list.anchors.entry(id.to_string()).or_insert(r.y); } } match self.dom.parent(n) { Some(p) => n = p, None => break } }
             }
@@ -329,10 +335,39 @@ impl<'a> Painter<'a> {
         if max > 0.5 { self.list.areas.push(Area { r, clip: q.clip, layer: pc.layer, node: n, at: (0.0, sy), max: (0.0, max) }); let mut s = st.clone(); s.ofy = Overflow::Scroll; self.bar(&s, r, (0.0, sy), (0.0, max), q); }
         for a in &l.areas { self.list.areas.push(Area { r: at(&a.r, a.layer).intersect(&r), clip: q.clip, layer: pc.layer, node: n, at: a.at, max: a.max }); }
     }
+    /// Место кадра внутри блока по object-fit
+    fn fit(f: Fit, r: R, iw: f32, ih: f32) -> R { let k = match f { Fit::Fill => return r, Fit::Contain => (r.w / iw).min(r.h / ih), Fit::Cover => (r.w / iw).max(r.h / ih), Fit::None => 1.0, Fit::ScaleDown => (r.w / iw).min(r.h / ih).min(1.0) }; R::new(r.x + (r.w - iw * k) / 2.0, r.y + (r.h - ih * k) / 2.0, iw * k, ih * k) }
+    /// <video> и <audio>: заставка или кадр, поверх — своя панель управления
+    fn media(&mut self, n: Id, st: &Style, r: R, (iw, ih): (f32, f32), rad: [f32; 4], pc: Pc) {
+        let Some(m) = self.media else { return }; let c = m.get(&n); let s = c.map(|c| c.core.st.lock().unwrap().clone()); let y = (r.y, r.y + r.h); let video = self.dom.tag(n) == "video";
+        if video {
+            let poster = self.dom.attr(n, "poster").and_then(|p| (self.resolve)(p)).and_then(|u| self.data.get(&u)).filter(|_| s.as_ref().is_none_or(|s| !s.begun || s.base == 0.0 && !s.play && !s.ended && c.is_some_and(|c| !c.started)));
+            if let Some(img) = poster { let dest = Self::fit(st.fit, r, img.w.max(1) as f32, img.h.max(1) as f32); self.push(y.0, y.1, pc, Item::Image { r, dest, img: img.clone(), rad, tile: (false, false) }); }
+            else if let Some(c) = c { self.push(y.0, y.1, pc, Item::Video { r, dest: Self::fit(st.fit, r, iw.max(1.0), ih.max(1.0)), id: c.core.id as u64, rad }); }
+        }
+        if self.dom.attr(n, "controls").is_some() || c.is_some_and(|c| c.full) { self.panel(r, video, c, &s.unwrap_or_default(), st, pc); }
+    }
+    /// Панель управления. Те же размеры знает dom.js, который ловит нажатия
+    fn panel(&mut self, r: R, video: bool, c: Option<&crate::view::Show>, s: &crate::player::State, st: &Style, pc: Pc) {
+        const W: Color = 0xffffffff; let tri = |x: f32, y: f32, z: f32| format!("M{} {}L{} {}L{} {}Z", x - z * 0.38, y - z * 0.5, x + z * 0.52, y, x - z * 0.38, y + z * 0.5); let play = c.is_some_and(|c| c.play) && !s.ended; let started = c.is_some_and(|c| c.started); let hover = c.is_some_and(|c| c.hover); let id = |o: &mut Self, d: String, col: Color, stroke: bool| { o.push(r.y, r.y + r.h, pc, Item::Path { d: d.into(), m: crate::svg::ID, fill: (!stroke).then_some(col), stroke: stroke.then_some(col), sw: 1.8, evenodd: false }); };
+        let rect = |o: &mut Self, q: R, col: Color, rad: f32| { if q.w > 0.0 { o.push(q.y, q.y + q.h, pc, Item::Rect { r: q, c: col, rad: [rad; 4] }); } }; if r.w < 60.0 || r.h < 30.0 { return; } let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        if video && s.err > 0 { let t = "Это видео не воспроизводится"; let mut q = st.clone(); q.color = W; q.fs = 15.0; let q = Rc::new(q); let f = self.fonts.id(&q); let w = self.fonts.width(f, t, 0.0); rect(self, r, 0x000000c0, 0.0); self.text(&q, t, cx - w / 2.0, cy - 10.0, W, pc); return; }
+        if video && !started { rect(self, R::new(cx - 32.0, cy - 32.0, 64.0, 64.0), if hover { 0x000000d0 } else { 0x00000099 }, 32.0); id(self, tri(cx, cy, 25.0), W, false); return; }
+        if video && play && !hover && s.ready >= 3 { return; }
+        let b = if video { R::new(r.x, r.y + r.h - 44.0, r.w, 44.0) } else { r }; if video { self.push(b.y - 20.0, b.y + b.h, pc, Item::Gradient { r: R::new(b.x, b.y - 20.0, b.w, b.h + 20.0), rad: [0.0; 4], angle: Some(180.0), stops: vec![(0.0, 0), (1.0, 0x000000cc)] }); } else { rect(self, b, 0x23262fff, b.h / 2.0); }
+        let y = b.y + b.h / 2.0; let x = b.x + 24.0; if play { rect(self, R::new(x - 5.5, y - 7.5, 4.0, 15.0), W, 1.0); rect(self, R::new(x + 2.0, y - 7.5, 4.0, 15.0), W, 1.0); } else { id(self, tri(x, y, 16.0), W, false); }
+        let t = s.now(); let hms = |t: f64| { let t = if t.is_finite() { t as u64 } else { 0 }; if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) } }; let label = if s.dur.is_finite() { format!("{} / {}", hms(t), hms(s.dur)) } else { hms(t) };
+        let mut q = st.clone(); q.color = W; q.fs = 13.0; let q = Rc::new(q); if r.w >= 220.0 { self.text(&q, &label, b.x + 44.0, y - 8.5, W, pc); }
+        let z = crate::view::bar(r, video); let line = R::new(z.0, y - 2.0, z.1, 4.0); rect(self, line, 0xffffff40, 2.0); let at = |t: f64| if s.dur.is_finite() && s.dur > 0.0 { (t / s.dur).clamp(0.0, 1.0) as f32 * z.1 } else { 0.0 };
+        for (a, e) in &s.ranges { rect(self, R::new(z.0 + at(*a), y - 2.0, at(*e) - at(*a), 4.0), 0xffffff50, 2.0); } rect(self, R::new(z.0, y - 2.0, at(t), 4.0), W, 2.0); rect(self, R::new(z.0 + at(t) - 6.0, y - 6.0, 12.0, 12.0), W, 6.0);
+        let v = z.0 + z.1 + 26.0; id(self, format!("M{} {}h4l5 -5v14l-5 -5h-4Z", v - 9.0, y - 2.0), W, false); if s.mute || s.vol <= 0.0 { id(self, format!("M{} {}l6 6m0 -6l-6 6", v + 4.0, y - 3.0), W, true); } else { id(self, format!("M{} {}q3.5 3.5 0 7", v + 4.0, y - 3.5), W, true); if s.vol > 0.5 { id(self, format!("M{} {}q6 6.5 0 13", v + 7.0, y - 6.5), W, true); } }
+        if video { let f = v + 36.0; id(self, format!("M{} {}h-5v5m0 4v5h5m6 0h5v-5m0 -4v-5h-5", f - 3.0, y - 7.0), W, true); }
+    }
     fn replaced(&mut self, b: &LBox, x: f32, y: f32, pc: Pc) {
         let st = b.st.clone();
         let r = R::new(x + b.b[3] + b.p[3], y + b.b[0] + b.p[0], b.w - b.b[1] - b.b[3] - b.p[1] - b.p[3], b.h - b.b[0] - b.b[2] - b.p[0] - b.p[2]);
         match &b.kind {
+            Kind::Image { iw, ih, .. } if matches!(self.dom.tag(b.node), "video" | "audio") => self.media(b.node, &st, r, (*iw, *ih), self.radii(&st, b.w, b.h), pc),
             Kind::Image { url, iw, ih, alt } => {
                 if let Some(img) = if self.dom.tag(b.node) == "canvas" { self.canvas.get(&b.node) } else { self.data.get(&**url) } {
                     let (iw, ih) = (iw.max(1.0), ih.max(1.0));
@@ -350,13 +385,13 @@ impl<'a> Painter<'a> {
                 let f = self.fonts.id(&st);
                 let (asc, desc) = (self.fonts.get(f).asc, self.fonts.get(f).desc);
                 match c {
-                    Ctl::Text { value, placeholder, password, rows, .. } => {
+                    Ctl::Text { value, tint, placeholder, password, rows, .. } => {
                         let focus = self.focus.filter(|f| f.node == b.node).map(|f| (f.caret, f.all));
                         let clip = self.list.clips[pc.clip as usize].0.intersect(&r.inset(-1.0));
                         self.list.clips.push((clip, 0.0));
                         let q = Pc { clip: self.list.clips.len() as u32 - 1, ..pc };
                         let shown = if *password && !*placeholder { "•".repeat(value.chars().count()) } else { value.clone() };
-                        let col = if *placeholder { st.color & 0xffffff00 | 0x80 } else { st.color };
+                        let col = if *placeholder { *tint } else { st.color };
                         let lh = asc + desc;
                         let multi = *rows > 1.0 || self.dom.tag(b.node) == "textarea";
                         let y0 = if multi { r.y } else { r.y + (r.h - lh) / 2.0 };
@@ -404,7 +439,9 @@ fn stops(s: &[(Color, Option<L>)], len: f32) -> Vec<(f32, Color)> {
     let mut i = 0;
     while i < n { if p[i].is_none() { let j = (i..n).find(|&j| p[j].is_some()).unwrap(); let (a, b) = (p[i - 1].unwrap(), p[j].unwrap()); let k = (j - i + 1) as f32; for q in i..j { p[q] = Some(a + (b - a) * (q - i + 1) as f32 / k); } i = j; } i += 1; }
     let mut last = f32::MIN;
-    p.iter().zip(s).map(|(p, s)| { last = last.max(p.unwrap()); (last, s.0) }).collect()
+    let v: Vec<(f32, Color)> = p.iter().zip(s).map(|(p, s)| { last = last.max(p.unwrap()); (last, s.0) }).collect(); if v.iter().all(|x| x.1 & 255 != 0) { return v; }
+    // Прозрачная точка берёт цвет соседей, иначе переход выходит серым
+    let mut o = vec![]; for (i, x) in v.iter().enumerate() { if x.1 & 255 != 0 { o.push(*x); continue; } let n = o.len(); if i > 0 { o.push((x.0, v[i - 1].1 & !255)); } if let Some(q) = v.get(i + 1) { if o.len() == n || q.1 & !255 != o[n].1 { o.push((x.0, q.1 & !255)); } } } o
 }
 pub fn blend(a: Color, b: Color) -> Color {
     let k = (b & 255) as f32 / 255.0;
