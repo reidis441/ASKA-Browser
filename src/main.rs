@@ -143,7 +143,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             let c = &*(l.0 as *const COPYDATASTRUCT);
             if c.dwData == 0xA5CA && c.cbData < 65536 && !c.lpData.is_null() { let s = String::from_utf8_lossy(std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize)).into_owned(); with(|a| a.open_external(&s)); }
             if IsIconic(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
-            let _ = SetForegroundWindow(h);
+            if !test() { let _ = SetForegroundWindow(h); }
             return LRESULT(1);
         }
         WM_APP => { with(|a| a.drain()); return LRESULT(0); }

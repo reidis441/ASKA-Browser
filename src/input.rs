@@ -38,7 +38,7 @@ impl App {
     pub fn hover_page(&mut self, p: (f32, f32)) {
         self.under(p);
         let on = self.hover == Hot::Page && self.menu.is_none() || self.held; let k = if on { Mouse::Move } else { Mouse::Leave };
-        if (on || self.inside) && self.tab().list.as_ref().is_some_and(|l| l.moves || l.js && self.held) { self.inside = on; let m = if self.held { 16 } else { 0 }; self.tell(k, p, 0, m, 1); }
+        if (on || self.inside) && self.tab().list.as_ref().is_some_and(|l| l.moves || l.js && self.held) { self.inside = on; let m = if self.held { 16 } else { 0 }; self.sent.get_or_insert(std::time::Instant::now()); self.tell(k, p, 0, m, 1); }
     }
     /// Что под курсором, без сообщения странице
     pub fn under(&mut self, p: (f32, f32)) {
@@ -57,6 +57,7 @@ impl App {
         let dt = self.moved.elapsed().as_secs_f32().max(0.001); self.moved = std::time::Instant::now(); let vy = (p.1 - self.mouse.1) / dt; self.rush = dt < 0.1 && vy < -300.0 && p.1 + vy * 0.1 < 4.0;
         self.mouse = p;
         let h = self.pick(p.0, p.1);
+        if h != self.hover { self.since.get_or_insert(std::time::Instant::now()); }
         if h != self.hover { self.hover = h; self.dirty = true; if let (Hot::Sugg(i), true) = (h, self.menu.is_none()) { self.spick = Some(i); } if let (Hot::Item(_), Some(m)) = (h, &mut self.menu) { m.key = usize::MAX; } }
         if self.cfg.hide && self.bar_want() != (self.bar > 0.5) { self.dirty = true; }
         // Свет под курсором живёт только на кнопках

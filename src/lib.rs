@@ -42,5 +42,10 @@ pub mod host;
 pub struct Perf(&'static str, std::time::Instant);
 pub fn perf(n: &'static str) -> Option<Perf> { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); ON.get_or_init(|| std::env::var_os("ASKA_PERF").is_some()).then(|| Perf(n, std::time::Instant::now())) }
 impl Drop for Perf { fn drop(&mut self) { let t = self.1.elapsed().as_secs_f32() * 1e3; if t > 0.5 { let _g = std::io::stdout().lock(); println!("  {:<12}{t:.1}", self.0); } } }
+/// Время от движения мыши до кадра: копится, раз в секунду печатается (ASKA_PERF)
+pub fn meter(kind: &'static str, ms: f32) {
+    if perf("").is_none() { return; } static M: std::sync::Mutex<Vec<(&'static str, f32)>> = std::sync::Mutex::new(vec![]); let mut m = M.lock().unwrap(); m.push((kind, ms));
+    if m.len() >= 60 { let mut o = String::new(); for (k, v) in m.drain(..) { o += &format!("МЕРА {k} {v:.1}\n"); } print!("{o}"); }
+}
 /// Подробный вывод для разработчика: ошибки страниц и WebGL в консоль
 pub fn app_log() -> bool { static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *L.get_or_init(|| std::env::var_os("ASKA_JS_LOG").is_some()) }

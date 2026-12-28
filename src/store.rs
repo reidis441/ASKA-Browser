@@ -77,6 +77,8 @@ pub struct Rec { pub url: String, pub title: String, pub time: u64 }
 fn recs(s: &str) -> Vec<Rec> { s.lines().filter_map(|l| { let mut p = l.splitn(3, '\t'); let time = p.next()?.parse().ok()?; let url = p.next()?.to_string(); Url::parse(&url).filter(|u| u.is_web())?; Some(Rec { time, url, title: p.next()?.to_string() }) }).collect() }
 fn dump(v: &[Rec]) -> String { v.iter().map(|r| format!("{}\t{}\t{}\n", r.time, flat(&r.url), flat(&r.title))).collect() }
 
+/// Номер последней записи журнала и есть ли ещё не записанное
+static HIST: std::sync::Mutex<(u64, bool)> = std::sync::Mutex::new((0, false));
 pub struct Store { pub hist: Vec<Rec>, pub marks: Vec<Rec>, pub tiles: Vec<Rec>, pub notes: String, dirty: bool }
 impl Store {
     pub fn load() -> Store {
@@ -95,8 +97,13 @@ impl Store {
         if self.hist.len() > 6000 { self.hist.drain(..500); }
         self.dirty = true;
     }
-    pub fn flush(&mut self) { if std::mem::take(&mut self.dirty) { keep("history.dat", &dump(&self.hist)); } }
-    pub fn clear_history(&mut self) { self.hist.clear(); self.dirty = false; let _ = std::fs::remove_file(dir().join("history.dat")); }
+    /// Записать журнал сейчас же; flush_soon — в стороне от окна. Старая запись не ляжет поверх новой и не вернёт стёртое
+    pub fn flush(&mut self) { let mut g = HIST.lock().unwrap(); g.0 += 1; if std::mem::take(&mut self.dirty) || g.1 { g.1 = !keep("history.dat", &dump(&self.hist)); } }
+    pub fn flush_soon(&mut self) {
+        if !std::mem::take(&mut self.dirty) { return; } let n = { let mut g = HIST.lock().unwrap(); g.0 += 1; g.1 = true; g.0 }; let s = dump(&self.hist);
+        std::thread::spawn(move || { let Some(b) = crypt(s.as_bytes(), true) else { return }; let mut g = HIST.lock().unwrap(); if g.0 == n && write("history.dat", &b) { g.1 = false; } });
+    }
+    pub fn clear_history(&mut self) { self.hist.clear(); self.dirty = false; let mut g = HIST.lock().unwrap(); *g = (g.0 + 1, false); let _ = std::fs::remove_file(dir().join("history.dat")); }
     pub fn forget(&mut self, url: &str, time: u64) { self.hist.retain(|r| !(r.url == url && r.time == time)); self.dirty = true; }
     pub fn marked(&self, u: &Url) -> bool { let s = u.without_fragment().to_string(); self.marks.iter().any(|r| r.url == s) }
     /// true — добавлена, false — убрана

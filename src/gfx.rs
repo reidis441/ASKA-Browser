@@ -22,7 +22,15 @@ pub fn mat(m: M) -> Matrix3x2 { Matrix3x2 { M11: m[0], M12: m[1], M21: m[2], M22
 #[derive(Clone, Copy, PartialEq)]
 pub enum Al { L, C, R }
 
-struct Bmp { b: ID2D1Bitmap1, size: usize, used: u64, w: u32, ver: u64 }
+/// Меньше этого видеокарта на картинку не тратит, даже если в ней один значок
+const SMALL: usize = 64 << 10;
+struct Bmp { b: ID2D1Bitmap1, size: usize, used: u64, w: u32, ver: u64, /// чья это карта: картинки больше нет — не нужна и она
+    of: std::sync::Weak<Img> }
+
+/// Готовая тень: углы и по точке от каждой стороны, остальное растягивается. fill — есть ли что рисовать в середине
+struct Shade { b: ID2D1Bitmap1, w: f32, h: f32, used: u64, fill: bool }
+/// Расстояние до края скруглённого прямоугольника: внутри отрицательное
+fn edge(x: f32, y: f32, r: R, z: f32) -> f32 { let (w, h) = (r.w / 2.0, r.h / 2.0); let (a, b) = ((x - r.x - w).abs() - w + z, (y - r.y - h).abs() - h + z); a.max(0.0).hypot(b.max(0.0)) + a.max(b).min(0.0) - z }
 
 /// Последний кадр видео: яркость и цвет лежат в видеопамяти отдельно, в RGB их переводит видеокарта
 struct Film { pic: Arc<Pic>, fresh: bool, y: Option<ID2D1Bitmap1>, c: Option<ID2D1Bitmap1>, used: std::time::Instant }
@@ -30,8 +38,9 @@ pub struct Gfx {
     pub dc: ID2D1DeviceContext, pub d2: ID2D1Factory1, pub dw: IDWriteFactory, pub dev: ID3D11Device, swap: Option<IDXGISwapChain1>, /// показ прошлого кадра закончен, можно рисовать следующий
     pub ready: Option<HANDLE>, pub free: bool, target: Option<ID2D1Bitmap1>,
     pub brush: ID2D1SolidColorBrush, round: ID2D1StrokeStyle, dash: ID2D1StrokeStyle, dot: ID2D1StrokeStyle,
-    formats: HashMap<FontKey, IDWriteTextFormat>, texts: HashMap<u64, (IDWriteTextLayout, u64)>, geoms: HashMap<(usize, bool), (Arc<str>, ID2D1PathGeometry, u64)>, bmps: HashMap<u64, Bmp>, films: HashMap<u64, Film>, yuv: Option<ID2D1Effect>, back: Option<(ID2D1Bitmap1, u32, u32)>, soft: Option<ID2D1Effect>,
-    pub want: Vec<(Arc<Img>, u32, u32)>, asked: HashMap<u64, u32>, pub frame: u64, pub scale: f32, nest: u32, /// насколько выше своей области рисуется страница: она видна под прозрачной панелью
+    formats: HashMap<FontKey, IDWriteTextFormat>, texts: HashMap<u64, (IDWriteTextLayout, u64)>, geoms: HashMap<(usize, bool), (Arc<str>, ID2D1PathGeometry, u64)>, bmps: HashMap<u64, Bmp>, shades: std::cell::RefCell<HashMap<[i32; 12], Shade>>, films: HashMap<u64, Film>, yuv: Option<ID2D1Effect>, back: Option<(ID2D1Bitmap1, u32, u32)>, soft: Option<ID2D1Effect>,
+    pub want: Vec<(Arc<Img>, u32, u32)>, asked: HashMap<u64, u32>, pub frame: u64, pub scale: f32, nest: u32, /// сколько байт картинок держать готовыми
+    pub most: usize, /// насколько выше своей области рисуется страница: она видна под прозрачной панелью
     pub lift: f32, pub base: M, /// кадр на каждое N-е обновление экрана
     pub interval: u32,
 }
@@ -133,7 +142,7 @@ impl Gfx {
             let ready = swap.as_ref().and_then(|s: &IDXGISwapChain1| s.cast::<IDXGISwapChain2>().ok()).and_then(|s| { s.SetMaximumFrameLatency(1).ok()?; let h = s.GetFrameLatencyWaitableObject(); (!h.is_invalid()).then_some(h) });
             let brush = dc.CreateSolidColorBrush(&col(0xffffffff, 1.0), None)?;
             let ss = |cap, ds| d2.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES1 { startCap: cap, endCap: cap, dashCap: cap, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 4.0, dashStyle: ds, dashOffset: 0.0, transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL }, None).and_then(|s| s.cast::<ID2D1StrokeStyle>());
-            let mut g = Gfx { nest: 0, lift: 0.0, round: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID)?, dash: ss(D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_DASH)?, dot: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DOT)?, dc, d2, dw: crate::text::factory()?, dev, swap, ready, free: false, target: None, brush, formats: HashMap::new(), texts: HashMap::new(), geoms: HashMap::new(), bmps: HashMap::new(), films: HashMap::new(), yuv: None, back: None, soft: None, want: vec![], asked: HashMap::new(), frame: 0, scale, interval: 1, base: crate::svg::ID };
+            let mut g = Gfx { nest: 0, most: 96 << 20, lift: 0.0, round: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID)?, dash: ss(D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_DASH)?, dot: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DOT)?, dc, d2, dw: crate::text::factory()?, dev, swap, ready, free: false, target: None, brush, formats: HashMap::new(), texts: HashMap::new(), geoms: HashMap::new(), bmps: HashMap::new(), shades: Default::default(), films: HashMap::new(), yuv: None, back: None, soft: None, want: vec![], asked: HashMap::new(), frame: 0, scale, interval: 1, base: crate::svg::ID };
             if g.swap.is_some() { g.bind()?; } else {
                 let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
                 let b = g.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &p)?;
@@ -161,18 +170,60 @@ impl Gfx {
         { let _p = crate::perf("D2D"); unsafe { self.dc.EndDraw(None, None)?; } } self.free = false; let _p = crate::perf("показ");
         unsafe { if let Some(s) = &self.swap { s.Present(if vsync { self.interval } else { 0 }, DXGI_PRESENT(0)).ok()?; } }
         // Чистка кэшей: всё, что не рисовалось последние кадры
-        if self.frame % 64 == 0 { let f = self.frame; if self.texts.len() > 1200 { self.texts.retain(|_, v| f - v.1 < 32); } if self.geoms.len() > 600 { self.geoms.retain(|_, v| f - v.2 < 32); } }
+        if self.frame % 64 == 0 { let f = self.frame; if self.texts.len() > 1200 { self.texts.retain(|_, v| f - v.1 < 32); } let s = self.shades.get_mut(); if s.len() > 200 { s.retain(|_, v| f - v.used < 32); } if self.geoms.len() > 600 { self.geoms.retain(|_, v| f - v.2 < 32); } }
+        // Картинки ушедшей страницы ждать переполнения не должны; ещё ни разу не нарисованным даётся время
+        if self.frame % 64 == 0 { let f = self.frame; let asked = &mut self.asked; self.bmps.retain(|k, b| { let live = b.of.strong_count() > 0 || f - b.used < 600; if !live { asked.remove(k); } live }); }
         let mut tot: usize = self.bmps.values().map(|b| b.size).sum();
-        while tot > 96 << 20 { let Some((&k, b)) = self.bmps.iter().min_by_key(|b| b.1.used) else { break }; if b.used == self.frame { break; } tot -= b.size; self.bmps.remove(&k); self.asked.remove(&k); }
+        while tot > self.most { let Some((&k, b)) = self.bmps.iter().min_by_key(|b| b.1.used) else { break }; if b.used == self.frame { break; } tot -= b.size; self.bmps.remove(&k); self.asked.remove(&k); }
         Ok(())
     }
+    /// Сколько чего накоплено — для поиска утечек (ASKA_PERF)
+    pub fn sizes(&self) -> String { format!("ЗАПАС текстов {} контуров {} картинок {} на {} МБ видео {} запрошено {}", self.texts.len(), self.geoms.len(), self.bmps.len(), self.bmps.values().map(|b| b.size).sum::<usize>() >> 20, self.films.len(), self.asked.len()) }
+    /// Время от времени убирает то, что осталось от закрытых страниц. Шрифты сайта при каждом заходе регистрируются под новым именем:
+    /// пока жив хоть один их формат или набранный ими текст, в памяти лежат и сам шрифт, и все нарисованные им буквы
+    pub fn sweep(&mut self) {
+        let n = self.frame; self.texts.retain(|_, v| n - v.1 < 32); self.geoms.retain(|_, v| n - v.2 < 32); self.formats.retain(|k, _| !k.family.starts_with('\u{1}')); self.films.retain(|_, f| f.used.elapsed().as_secs() < 10); self.shades.get_mut().retain(|_, v| n - v.used < 32);
+        unsafe { if let Ok(d) = self.dc.GetDevice() { d.ClearResources(2000); } }
+    }
+    /// Закрыта вкладка: видеокарта отдаёт и заготовки
+    pub fn tidy(&mut self) { self.sweep(); unsafe { if let Ok(d) = self.dev.cast::<IDXGIDevice3>() { d.Trim(); } } }
     /// Освобождает всё, что можно пересоздать (окно свёрнуто).
-    pub fn trim(&mut self) { self.texts.clear(); self.geoms.clear(); self.bmps.clear(); for f in self.films.values_mut() { f.y = None; f.c = None; } self.asked.clear(); unsafe { if let Ok(d) = self.dev.cast::<IDXGIDevice3>() { d.Trim(); } } }
+    pub fn trim(&mut self) { self.texts.clear(); self.geoms.clear(); self.bmps.clear(); self.shades.get_mut().clear(); for f in self.films.values_mut() { f.y = None; f.c = None; } self.asked.clear(); unsafe { if let Ok(d) = self.dev.cast::<IDXGIDevice3>() { d.Trim(); } } }
     pub fn set(&mut self, m: M) { self.base = m; unsafe { self.dc.SetTransform(&mat(m)); } }
     pub fn color(&self, c: Color, a: f32) -> &ID2D1SolidColorBrush { unsafe { self.brush.SetColor(&col(c, a)); } &self.brush }
     pub fn clear(&self, c: Color) { unsafe { self.dc.Clear(Some(&col(c, 1.0))); } }
     pub fn fill(&self, r: R, rad: f32, c: Color, a: f32) { unsafe { let b = self.color(c, a); if rad <= 0.0 { self.dc.FillRectangle(&rf(r), b) } else { self.dc.FillRoundedRectangle(&rr(r, rad), b) } } }
     pub fn stroke(&self, r: R, rad: f32, w: f32, c: Color, a: f32) { unsafe { self.dc.DrawRoundedRectangle(&rr(r.inset(w / 2.0), (rad - w / 2.0).max(0.0)), self.color(c, a), w, None); } }
+    /// Тень из готовой картинки. Раньше она складывалась из десятка больших сглаженных контуров в каждом кадре: когда видеокарта занята
+    /// (игра, запись экрана), буферы под них кончались, и окно ждало её по 30 мс на кадр — тем дольше, чем дольше работал браузер.
+    /// long — тень окон самого браузера: длинный плавный спад наружу
+    pub fn shade(&self, r: R, cut: Option<R>, rad: f32, blur: f32, long: bool, c: Color, a: f32) {
+        let m0 = self.base; let mut s = m0[0].hypot(m0[1]); if s <= 0.0 || !s.is_finite() || r.w < 0.0 || r.h < 0.0 || c & 255 == 0 || a <= 0.0 { return; }
+        // Очень широкое размытие считается мельче: деталей в нём нет
+        if blur * s > 128.0 { s = 128.0 / blur; }
+        let b = (blur * s).max(1.0); let e = (if long { b } else { b / 2.0 }).ceil() + 1.0; let (w, h) = (r.w * s, r.h * s); let z = (rad * s).clamp(0.0, w.min(h) / 2.0);
+        // Вырез относительно тени; всё дальше m от краёв по горизонтали и вертикали не меняется
+        let hole = cut.map(|q| R::new((q.x - r.x) * s, (q.y - r.y) * s, q.w * s, q.h * s)); let hz = hole.map_or(0.0, |q| (rad * s).clamp(0.0, q.w.min(q.h) / 2.0));
+        let far = hole.map_or(0.0, |q| [q.x, q.y, w - q.x - q.w, h - q.y - q.h].into_iter().fold(0.0, f32::max).max(0.0) + hz); let m = (z + if long { 0.0 } else { b / 2.0 }).max(far + 1.0).ceil();
+        let k = |v: f32| (v - (2.0 * m + 3.0)).floor().max(0.0); let (kx, ky) = (k(w), k(h)); let (w, h) = (w - kx, h - ky); let (bw, bh) = ((w + 2.0 * e).ceil(), (h + 2.0 * e).ceil()); if bw * bh > 6e6 { return; }
+        let hole = hole.map(|q| R::new(q.x, q.y, q.w - kx, q.h - ky)); let o = hole.unwrap_or(R::new(0.0, 0.0, -1.0, -1.0)); let i = |v: f32| (v * 8.0).round() as i32;
+        let key = [i(w), i(h), i(z), i(b), i(o.x), i(o.y), i(o.w), i(o.h), i(hz), c as i32, long as i32, i(e)];
+        let mut all = self.shades.borrow_mut(); if !all.contains_key(&key) {
+            let (n, l) = (bw as usize, bh as usize); let mut px = vec![0u8; n * l * 4]; let al = (c & 255) as f32; let rgb = [(c >> 8 & 255) as f32, (c >> 16 & 255) as f32, (c >> 24) as f32]; let own = R::new(0.0, 0.0, w, h);
+            for y in 0..l { for x in 0..n { let (p, q) = (x as f32 + 0.5 - e, y as f32 + 0.5 - e); let d = edge(p, q, own, z);
+                let mut v = if long { let t = (1.0 - d / b).clamp(0.0, 1.0); t * t } else { (0.5 - d / b).clamp(0.0, 1.0) }; if let Some(h) = hole.filter(|h| v > 0.0 && h.w > 0.0 && h.h > 0.0) { v *= (0.5 + edge(p, q, h, hz)).clamp(0.0, 1.0); }
+                if v > 0.0 { let at = (y * n + x) * 4; let v = v * al / 255.0; for j in 0..3 { px[at + j] = (rgb[j] * v + 0.5) as u8; } px[at + 3] = (255.0 * v + 0.5) as u8; } } }
+            let mid = ((e + m) as usize + 1).min(l - 1) * n + ((e + m) as usize + 1).min(n - 1); let fill = px[mid * 4 + 3] > 0; let pr = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+            let Ok(b) = (unsafe { self.dc.CreateBitmap(D2D_SIZE_U { width: n as u32, height: l as u32 }, Some(px.as_ptr() as *const _), n as u32 * 4, &pr) }) else { return }; all.insert(key, Shade { b, w: bw, h: bh, used: 0, fill });
+        }
+        let t = all.get_mut(&key).unwrap(); t.used = self.frame; let mid = e + m + 1.0; let cuts = |k: f32, n: f32| if k > 0.0 { vec![(0.0, mid, 0.0, mid), (mid, mid + 1.0, mid, mid + 1.0 + k), (mid + 1.0, n, mid + 1.0 + k, n + k)] } else { vec![(0.0, n, 0.0, n)] };
+        let (cx, cy) = (cuts(kx, t.w), cuts(ky, t.h)); let (x, y) = (r.x - e / s, r.y - e / s);
+        // Без сглаживания краёв: иначе между частями видны швы
+        unsafe { let old = self.dc.GetAntialiasMode(); self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            for (j, v) in cy.iter().enumerate() { for (i, u) in cx.iter().enumerate() { if !t.fill && cx.len() == 3 && cy.len() == 3 && i == 1 && j == 1 { continue; }
+                self.dc.DrawBitmap(&t.b, Some(&D2D_RECT_F { left: x + u.2 / s, top: y + v.2 / s, right: x + u.3 / s, bottom: y + v.3 / s }), a, D2D1_INTERPOLATION_MODE_LINEAR, Some(&D2D_RECT_F { left: u.0, top: v.0, right: u.1, bottom: v.1 }), None); } }
+            self.dc.SetAntialiasMode(old); }
+    }
     pub fn circle(&self, x: f32, y: f32, r: f32, c: Color, a: f32) { unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: pt(x, y), radiusX: r, radiusY: r }, self.color(c, a)); } }
     pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: Color, a: f32) { unsafe { self.dc.DrawLine(pt(x0, y0), pt(x1, y1), self.color(c, a), w, &self.round); } }
     pub fn clip(&self, r: R) { unsafe { self.dc.PushAxisAlignedClip(&rf(r), D2D1_ANTIALIAS_MODE_ALIASED); } }
@@ -240,14 +291,14 @@ impl Gfx {
     // ---------- Картинки ----------
 
     pub fn upload(&mut self, id: u64, p: &Pixels) {
-        unsafe { let pr = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, ..Default::default() }; if let Ok(b) = self.dc.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.data.as_ptr() as *const _), p.w * 4, &pr) { self.bmps.insert(id, Bmp { b, size: p.data.len(), used: self.frame, w: p.w, ver: 0 }); } }
+        unsafe { let pr = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, ..Default::default() }; if let Ok(b) = self.dc.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.data.as_ptr() as *const _), p.w * 4, &pr) { self.bmps.insert(id, Bmp { b, size: p.data.len().max(SMALL), used: self.frame, w: p.w, ver: 0, of: Default::default() }); } }
     }
     fn bitmap(&mut self, i: &Arc<Img>, w: f32, h: f32) -> Option<ID2D1Bitmap1> {
         let (tw, th) = ((w * self.scale).ceil().max(1.0) as u32, (h * self.scale).ceil().max(1.0) as u32);
         let f = self.frame;
         // Холст: готовые пиксели, прежняя карта того же размера обновляется на месте
-        if let Some(p) = &i.raw { if let Some(b) = self.bmps.get_mut(&i.id) { let z = unsafe { b.b.GetPixelSize() }; if (z.width, z.height) == (p.w, p.h) { b.used = f; if b.ver != i.ver { b.ver = i.ver; unsafe { let _ = b.b.CopyFromMemory(None, p.data.as_ptr() as *const _, p.w * 4); } } return Some(b.b.clone()); } } self.upload(i.id, p); let b = self.bmps.get_mut(&i.id)?; b.ver = i.ver; return Some(b.b.clone()); }
-        let have = self.bmps.get_mut(&i.id).map(|b| { b.used = f; (b.b.clone(), b.w) });
+        if let Some(p) = &i.raw { if let Some(b) = self.bmps.get_mut(&i.id) { let z = unsafe { b.b.GetPixelSize() }; if (z.width, z.height) == (p.w, p.h) { b.used = f; b.of = Arc::downgrade(i); if b.ver != i.ver { b.ver = i.ver; unsafe { let _ = b.b.CopyFromMemory(None, p.data.as_ptr() as *const _, p.w * 4); } } return Some(b.b.clone()); } } self.upload(i.id, p); let b = self.bmps.get_mut(&i.id)?; b.ver = i.ver; b.of = Arc::downgrade(i); return Some(b.b.clone()); }
+        let have = self.bmps.get_mut(&i.id).map(|b| { b.used = f; if b.of.strong_count() == 0 { b.of = Arc::downgrade(i); } (b.b.clone(), b.w) });
         let need = match &have { None => true, Some((_, bw)) => *bw < i.w && tw > bw + bw / 4 };
         if need && self.asked.get(&i.id).copied().unwrap_or(0) < tw { self.asked.insert(i.id, tw); self.want.push((i.clone(), tw, th)); }
         have.map(|h| h.0)
@@ -365,10 +416,8 @@ impl Gfx {
             Item::Frame { .. } => {}
             Item::Rect { r, c, rad } => if rad.iter().all(|x| x == &rad[0]) { self.fill(*r, rad[0], *c, a) } else if let Some(g) = self.round(*r, rad) { self.fill_path(&g, *c, a) },
             Item::Shadow { r, cut, c, rad, blur } => {
-                let n = (blur / 2.0).ceil().clamp(1.0, 10.0);
-                for k in 0..n as i32 { let t = (k as f32 + 0.5) / n; let d = blur * 0.5 * (1.0 - 2.0 * t); let q = r.inset(-d); if q.w > 0.0 && q.h > 0.0 { let i = q.intersect(cut); let z = (rad + d).clamp(0.0, q.w.min(q.h) / 2.0); let y = rad.clamp(0.0, i.w.min(i.h) / 2.0);
-                    // По спецификации тень не видна под самим блоком
-                    if let Some(g) = self.path(true, |p| { for (q, z) in [(q, z), (i, y)] { if q.w > 0.0 && q.h > 0.0 { p.rrect(q, z); } } }) { self.fill_path(&g, *c, a / n); } } }
+                // По спецификации тень не видна под самим блоком
+                self.shade(*r, Some(*cut).filter(|c| c.w > 0.0 && c.h > 0.0), *rad, *blur, false, *c, a);
             }
             Item::Border { r, w, c, s, rad } => {
                 let same = w.iter().all(|x| x == &w[0]) && c.iter().all(|x| x == &c[0]) && s.iter().all(|x| x == &s[0]);
@@ -475,3 +524,19 @@ impl Gfx {
     }
 }
 const PF: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Растянутая по частям тень совпадает с цельной, не лезет под блок и считается один раз
+    #[test] fn shadow_in_parts() {
+        let shot = |w: f32, h: f32| { let mut g = Gfx::new(None, 400, 300, 1.0).unwrap(); g.begin(); g.clear(0xffffffff); let r = R::new(60.0, 60.0, w, h);
+            for _ in 0..3 { g.shade(R::new(r.x, r.y + 6.0, r.w, r.h), Some(r), 10.0, 20.0, false, 0x000000ff, 0.25); } assert_eq!(g.shades.borrow().len(), 1); g.end(false).unwrap();
+            let p = std::env::temp_dir().join(format!("aska-shade-{}-{w}.png", std::process::id())); g.save_png(p.to_str().unwrap()).unwrap(); let i = Img::new(std::fs::read(&p).unwrap()).unwrap(); let _ = std::fs::remove_file(&p); i.decode(400, 300).unwrap() };
+        let at = |p: &Pixels, x: usize, y: usize| p.data[(y * p.w as usize + x) * 4] as i32;
+        let (big, small) = (shot(260.0, 160.0), shot(70.0, 60.0)); assert_eq!((at(&big, 190, 140), at(&big, 5, 5)), (255, 255)); assert!(at(&big, 190, 223) < 200);
+        // Левый верхний угол одинаков, правый нижний — со сдвигом на разницу размеров; вдоль стороны тень ровная
+        for y in 40..90 { for x in 40..90 { assert!((at(&big, x, y) - at(&small, x, y)).abs() <= 1, "{x} {y}"); } } for y in 100..140 { for x in 110..150 { assert!((at(&big, x + 190, y + 100) - at(&small, x, y)).abs() <= 1, "{x} {y}"); } }
+        for x in 100..280 { assert_eq!(at(&big, x, 226), at(&big, 100, 226)); }
+    }
+}

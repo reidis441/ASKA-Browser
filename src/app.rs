@@ -1,7 +1,7 @@
 //! Состояние браузера: вкладки, навигация, события движка, команды встроенных страниц.
 use aska::{art::Art, download::*, engine::*, gfx::*, img::*, net::{self, NetErr}, pages, pass::*, paint::*, store::*, ui::*, update::{self, Release}, url::*};
 use std::collections::HashMap;
-use std::sync::{atomic::{AtomicIsize, Ordering::*}, Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, AtomicIsize, Ordering::*}, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -52,7 +52,10 @@ pub struct Tab {
 /// Вход, который можно сохранить; change — меняется пароль уже сохранённого
 #[derive(Clone)]
 pub struct Ask { pub site: String, pub user: String, pub pass: String, pub change: bool }
+/// Сколько секунд крутится значок загрузки: бывают страницы, которые догружают что-нибудь без конца, и ради значка перерисовывалось бы всё окно
+pub const LONG: f32 = 10.0;
 impl Tab {
+    pub fn spins(&self) -> bool { self.loading && self.t0.elapsed().as_secs_f32() < LONG }
     pub fn start(&self) -> bool { self.url.scheme == "aska" && self.url.host == "start" }
     pub fn internal(&self) -> bool { self.url.scheme == "aska" }
     pub fn name(&self) -> String { if self.start() && self.target.is_none() { "Новая вкладка".into() } else if !self.title.is_empty() { self.title.clone() } else { self.target.as_ref().unwrap_or(&self.url).display_host() } }
@@ -73,7 +76,7 @@ pub struct App {
     pub sure: Option<Instant>, pub asked: Option<Sure>, pub wipe: Option<(Instant, u32)>, /// страница, с которой открыли отчёт об ошибке
     pub from: Option<Url>, pub report: String, pub art: Art, /// верхняя панель: видимая доля, сдвиг при выезде, до какого времени показана, стеклянная ли
     pub bar: f32, pub slide: f32, pub peek: Instant, /// когда курсор двигался и летит ли он к верхнему краю
-    pub moved: Instant, pub rush: bool, pub clear: bool, pub dl: Arc<Manager>, pub up: UpSt, /// найденное обновление
+    pub since: Option<Instant>, pub sent: Option<Instant>, pub moved: Instant, pub rush: bool, pub clear: bool, pub dl: Arc<Manager>, pub up: UpSt, /// найденное обновление
     pub rel: Option<Release>, pub next_up: Instant, pub key: String, pub favs: HashMap<String, Option<Arc<Img>>>, pub tick: Instant, pub saved_note: bool, pub hz: f32, pub flush: Instant, pub born: Instant, pub title: String,
 }
 fn u(s: &str) -> Url { Url::parse(s).unwrap_or_default() }
@@ -89,7 +92,7 @@ impl App {
         dl.restore(&cfg.dir, true);
         let now = Instant::now();
         aska::cache::disk(cfg.sites); if cfg.sites { net::load_cookies(); aska::js::bind::load_storage(); } aska::js::idb::keep(cfg.sites);
-        let mut a = App { h, g, ui: Ui::new(), w: w as f32 / scale, hh: hh as f32 / scale, st: Store::load(), tabs: vec![], cur: 0, ids: 0, closed: vec![], acts: vec![], dirty: true, iconic: false, zoomed: false, full: false, fpage: false, active: true, last: now, anim: false, hots: vec![], hover: Hot::None, press: Hot::None, mouse: (-9e3, -9e3), phit: None, drag: Drag::None, held: false, inside: false, rep: false, focus: None, ed: Default::default(), blink: now, sugg: vec![], spick: None, typed: String::new(), menu: None, find: false, fhits: vec![], fcur: 0, ffrom: 0.0, toast: None, dlg: None, vault: Vault::load(), sure: None, asked: None, wipe: None, from: None, report: String::new(), art: Art::new(), bar: 1.0, slide: 0.0, peek: now + Duration::from_secs(2), moved: now, rush: false, clear: false, dl, up: UpSt::Idle("Проверка ещё не проводилась".into()), rel: None, next_up: now + Duration::from_secs(6), key: random(), favs: HashMap::new(), tick: now, saved_note: false, hz, flush: now, born: now, title: String::new(), cfg };
+        let mut a = App { since: None, sent: None, h, g, ui: Ui::new(), w: w as f32 / scale, hh: hh as f32 / scale, st: Store::load(), tabs: vec![], cur: 0, ids: 0, closed: vec![], acts: vec![], dirty: true, iconic: false, zoomed: false, full: false, fpage: false, active: true, last: now, anim: false, hots: vec![], hover: Hot::None, press: Hot::None, mouse: (-9e3, -9e3), phit: None, drag: Drag::None, held: false, inside: false, rep: false, focus: None, ed: Default::default(), blink: now, sugg: vec![], spick: None, typed: String::new(), menu: None, find: false, fhits: vec![], fcur: 0, ffrom: 0.0, toast: None, dlg: None, vault: Vault::load(), sure: None, asked: None, wipe: None, from: None, report: String::new(), art: Art::new(), bar: 1.0, slide: 0.0, peek: now + Duration::from_secs(2), moved: now, rush: false, clear: false, dl, up: UpSt::Idle("Проверка ещё не проводилась".into()), rel: None, next_up: now + Duration::from_secs(6), key: random(), favs: HashMap::new(), tick: now, saved_note: false, hz, flush: now, born: now, title: String::new(), cfg };
         a.paint_theme();
         if a.cfg.session || restore { for x in session() { let i = a.add(u("aska://start"), true); a.tabs[i].hist = vec![Entry { url: x.clone(), title: String::new(), sy: 0.0, doc: 0, idx: 0 }]; a.tabs[i].url = x; a.tabs[i].asleep = true; } }
         if let Some(l) = Self::external(link) { let i = a.add(u("aska://start"), false); a.go(i, l, None, None, false, Nav::New); }
@@ -128,11 +131,14 @@ impl App {
         if i == self.cur && self.fpage { self.set_full(false, false); }
         let t = self.tabs.remove(i);
         if t.url.is_web() { self.closed.push(Entry { url: t.url.clone(), title: t.title.clone(), sy: t.sy, doc: 0, idx: 0 }); if self.closed.len() > 30 { self.closed.remove(0); } }
-        drop(t);
+        drop(t); self.room();
         if self.tabs.is_empty() { self.cur = 0; self.add(u("aska://start"), false); return; }
         if i < self.cur || self.cur >= self.tabs.len() { self.cur = self.cur.saturating_sub(1); }
         let c = self.cur; self.switch(c);
     }
+    /// Запас готовых картинок — по числу открытых страниц; закрытая вкладка не оставляет свои в памяти
+    fn room(&mut self) { self.quota(); self.g.tidy(); self.dirty = true; }
+    fn quota(&mut self) { self.g.most = (24 * (1 + self.tabs.iter().filter(|t| t.eng.is_some() && t.url.is_web()).count())).min(96) << 20; }
     pub fn reopen(&mut self) { if let Some(e) = self.closed.pop() { let i = self.add(u("aska://start"), false); self.go(i, e.url, None, None, false, Nav::New); } }
     pub fn top(&self) -> f32 { if self.full || self.cfg.hide { 0.0 } else { crate::draw::TOP } }
     pub fn view(&self) -> R { R::new(0.0, self.top(), self.w, (self.hh - self.top()).max(1.0)) }
@@ -243,7 +249,7 @@ impl App {
     pub fn open_bg(&mut self, x: Url) { if !x.is_web() { return; } let c = self.cur; let r = (!self.tab().internal()).then(|| self.tab().url.clone()); let i = self.add(u("aska://start"), true); self.go(i, x, None, r, false, Nav::New); self.cur = c + (i <= c) as usize; }
 
     // ---------- События ----------
-    pub fn drain(&mut self) {
+    pub fn drain(&mut self) { let _p = aska::perf("события");
         let v = std::mem::take(&mut *Q.lock().unwrap());
         for m in v { match m {
             Msg::Ev(id, gen, e) => if let Some(i) = self.tabs.iter().position(|t| t.id == id && t.gen == gen) { self.event(i, e); },
@@ -255,7 +261,7 @@ impl App {
     fn event(&mut self, i: usize, e: Ev) {
         match e {
             Ev::Loading(_) => {}
-            Ev::Commit { url, title } => { if i == self.cur && self.fpage { self.fpage = false; self.set_full(false, false); } self.commit(i, url, title) }
+            Ev::Commit { url, title } => { if i == self.cur && self.fpage { self.fpage = false; self.set_full(false, false); } self.commit(i, url, title); self.quota(); }
             Ev::List(l) => { let _p = aska::perf("приём");
                 let v = self.view(); let t = &mut self.tabs[i];
                 t.scripted = l.js; t.list = Some(l); t.stale = false;
@@ -263,7 +269,7 @@ impl App {
                 if t.fresh { t.fresh = false; let mut y = t.hist[t.at].sy; if y == 0.0 { y = Self::anchor(t, &t.url); } t.hist[t.at].sy = y; t.sy = y.min(max); t.to = t.sy; }
                 else if t.loading && t.sy == t.to && t.hist[t.at].sy > t.sy && t.sy < max && t.t0.elapsed() < Duration::from_secs(4) && t.sy > 0.0 { t.sy = t.hist[t.at].sy.min(max); t.to = t.sy; }
                 t.to = t.to.min(max); t.sy = t.sy.min(max);
-                if i == self.cur { self.phit = None; self.dirty = true; if self.find { self.search(false); } let m = self.mouse; self.hover_page(m); }
+                if i == self.cur { if let Some(t) = self.sent.take() { aska::meter("страница", t.elapsed().as_secs_f32() * 1e3); } self.phit = None; self.dirty = true; if self.find { self.search(false); } let m = self.mouse; self.hover_page(m); }
             }
             Ev::Done => { let t = &mut self.tabs[i]; t.loading = false; if t.target.is_some() { t.target = None; } self.dirty = true; let x = t.url.clone(); if x.is_web() { self.favicon(i, &x); } }
             Ev::Failed { err, .. } => { let t = &mut self.tabs[i]; let x = t.target.clone().unwrap_or(t.url.clone()); let nav = t.nav; t.loading = false; if err == NetErr::Cancelled { t.target = None; return; } t.err = Some((x, err)); if let Some(html) = self.html(&u("aska://error"), i) { let t = &mut self.tabs[i]; t.nav = nav; t.eng.as_ref().unwrap().send(Cmd::Html { url: u("aska://error"), html }); } self.dirty = true; }
@@ -465,7 +471,9 @@ impl App {
     fn save_tabs(&self, force: bool) { if self.cfg.session || force { save_session(&self.tabs.iter().filter(|t| t.url.is_web()).map(|t| t.url.to_string()).collect::<Vec<_>>()); } }
     pub fn closing(&mut self, r: (i32, i32, i32, i32, bool)) { self.cfg.win = Some(r); self.cfg.save(); self.save_tabs(false); if !self.cfg.session { save_session(&[]); } }
     pub fn save_all(&mut self) { if let Some((_, n)) = self.wipe.take() { crate::input::clip_wipe(self.h, n); } self.st.flush(); self.save_sites(); aska::js::idb::save(true); self.dl.pause_all(); }
-    fn save_sites(&self) { aska::cache::disk(self.cfg.sites); net::save_cookies(self.cfg.sites); aska::js::bind::save_storage(self.cfg.sites); aska::js::idb::keep(self.cfg.sites); aska::js::idb::save_soon(); }
+    fn save_sites(&self) { SITES.store(self.cfg.sites, Relaxed); store_sites(); }
+    /// То же в стороне от окна: чем больше сайты накопили, тем дольше шифруется и пишется, и окно на это время замирало
+    fn save_soon(&self) { static BUSY: AtomicBool = AtomicBool::new(false); SITES.store(self.cfg.sites, Relaxed); if !BUSY.swap(true, Relaxed) && std::thread::Builder::new().name("save".into()).spawn(|| { store_sites(); BUSY.store(false, Relaxed); }).is_err() { BUSY.store(false, Relaxed); } }
     /// Стереть всё, что сайт открытой вкладки хранит на компьютере
     pub fn clear_site(&mut self) {
         let x = self.tab().url.clone(); if !x.is_web() { return; } let s = x.site(); net::clear_site(&s); aska::cache::clear_site(&s); for o in aska::js::bind::clear_site(&s) { aska::host::cleared_at(&o); } self.save_sites(); self.reload(); self.say("Данные сайта стёрты");
@@ -479,7 +487,7 @@ impl App {
         let now = Instant::now();
         let mut wait = 60_000u128;
         if now >= self.next_up && self.cfg.updates { self.check(); }
-        if now - self.flush > Duration::from_secs(30) { self.flush = now; self.st.flush(); self.save_sites(); self.sleepers(); }
+        if now - self.flush > Duration::from_secs(30) { self.flush = now; { let _p = aska::perf("запись"); self.st.flush_soon(); self.save_soon(); } self.sleepers(); self.g.sweep(); if aska::perf("").is_some() { println!("{}", self.g.sizes()); } }
         let dl = self.dl.list.lock().unwrap().iter().any(|d| d.active());
         if dl { let e = (now - self.tick).as_millis(); if e >= 500 { self.tick = now; if !self.iconic && self.active { self.refresh("downloads"); self.dirty = true; } wait = 500; } else { wait = 500 - e; } }
         // Сеть вернулась: повторяем открытие страницы
@@ -494,7 +502,7 @@ impl App {
         let caret = (self.focus.is_some() || self.tab().focus) && self.active;
         if caret { let e = self.blink.elapsed().as_millis(); if e < 14_000 { let left = 530 - e % 530; wait = wait.min(left + 1); if since > e % 530 { self.dirty = true; } } }
         let art = self.tab().start() && self.cfg.art && self.active;
-        if art || self.tabs.iter().any(|t| t.loading) { if since >= 32 { self.dirty = true; } else { wait = wait.min(32 - since); } }
+        if art || self.tabs.iter().any(|t| t.spins()) { if since >= 32 { self.dirty = true; } else { wait = wait.min(32 - since); } }
         else if self.tab().start() { let s = now_secs() % 60; wait = wait.min((60 - s as u128) * 1000 + 50); if s == 0 && since > 1500 { self.dirty = true; } }
         let min = (900e3 * self.g.interval as f32 / self.hz) as u64; let us = (now - self.last).as_micros() as u64;
         if self.dirty || self.anim { if us < min { return min - us; } if us < 100_000 && !self.g.can() { return SWAP; } self.frame(); return if self.anim || self.dirty { 0 } else { wait.min(32) as u64 * 1000 }; }
@@ -503,6 +511,9 @@ impl App {
     /// Давно не открывавшиеся вкладки освобождают память; введённый текст не теряем
     fn sleepers(&mut self) { for i in 0..self.tabs.len() { let c = self.cur; let t = &mut self.tabs[i]; if i != c && t.eng.is_some() && t.url.is_web() && !t.loading && !t.typed && !t.focus && t.used.elapsed() > Duration::from_secs(900) { t.eng = None; t.gen += 1; t.list = None; t.asleep = true; t.hist[t.at].sy = t.sy; } } }
 }
+/// Хранить ли данные сайтов. Читается под замком записи: стёртое и запрещённое не вернётся из записи, начатой раньше
+static SITES: AtomicBool = AtomicBool::new(false);
+fn store_sites() { static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(()); let _g = ONE.lock().unwrap_or_else(|e| e.into_inner()); let on = SITES.load(Relaxed); aska::cache::disk(on); net::save_cookies(on); aska::js::bind::save_storage(on); aska::js::idb::keep(on); aska::js::idb::save_soon(); }
 /// Ответ pump: ждать, пока экран не заберёт прошлый кадр
 pub const SWAP: u64 = u64::MAX;
 fn now_secs() -> u64 { now() }

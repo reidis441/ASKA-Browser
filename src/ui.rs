@@ -129,7 +129,7 @@ pub fn wordmark(g: &mut Gfx, x: f32, y: f32, h: f32, c: Color, a: f32) -> f32 {
     px - h * 0.16 - x
 }
 /// Мягкая тень под всплывающими элементами
-pub fn shadow(g: &Gfx, r: R, rad: f32, a: f32) { for i in 1..15 { let d = i as f32 * 1.9; let k = 1.0 - i as f32 / 15.0; g.fill(R::new(r.x - d, r.y - d + 6.0, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, 0x000000ff, if light() { 0.018 } else { 0.052 } * k * a); } }
+pub fn shadow(g: &Gfx, r: R, rad: f32, a: f32) { g.shade(R::new(r.x, r.y + 6.0, r.w, r.h), None, rad, 28.0, true, if light() { 0x0000001e } else { 0x00000050 }, a); }
 pub fn popup(g: &Gfx, r: R, rad: f32, a: f32) { shadow(g, r, rad, a); g.fill(r, rad, pop(), a); g.stroke(r, rad, 1.0, ink(), 0.09 * a); }
 
 // ---------- Поле ввода ----------

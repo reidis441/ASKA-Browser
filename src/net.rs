@@ -349,8 +349,10 @@ fn preflight(rq: &Req, method: &str, head: &[(String, String)], from: &str, cred
 // ---------- Пул потоков ----------
 
 type Job = Box<dyn FnOnce() + Send>;
-/// Потоков столько, сколько запросов ждут ответа: они почти всё время спят, а лишние через 20 секунд исчезают
+/// Потоков столько, сколько запросов ждут ответа: они почти всё время спят. Будится ровно столько, сколько есть дел, а лишние сверх SPARE исчезают через 2 секунды:
+/// общий звонок сбрасывал им всем срок, и набранные за одну загрузку потоки не уходили никогда
 const MOST: usize = 96;
+const SPARE: usize = 6;
 /// Картинок сразу: пока едут скрипты и стили — немного, чтобы не отнимать у них канал
 const FEW: usize = 6;
 const MANY: usize = 40;
@@ -358,7 +360,7 @@ const MANY: usize = 40;
 struct Pool { q: VecDeque<(bool, Job)>, low: VecDeque<Job>, idle: usize, total: usize, hot: usize, pics: usize }
 impl Pool {
     fn room(&self) -> usize { (if self.hot > 0 { FEW } else { MANY }).saturating_sub(self.pics).min(self.low.len()) }
-    fn grow(&mut self) { let want = self.q.len() + self.room(); let mut n = want.saturating_sub(self.idle).min(MOST - self.total); while n > 0 { n -= 1; if std::thread::Builder::new().name("net".into()).stack_size(512 << 10).spawn(work).is_err() { break; } self.total += 1; } if want > 0 { BELL.notify_all(); } }
+    fn grow(&mut self) { let want = self.q.len() + self.room(); let mut n = want.saturating_sub(self.idle).min(MOST - self.total); while n > 0 { n -= 1; if std::thread::Builder::new().name("net".into()).stack_size(512 << 10).spawn(work).is_err() { break; } self.total += 1; } for _ in 0..want.min(self.idle) { BELL.notify_one(); } }
 }
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static BELL: std::sync::Condvar = std::sync::Condvar::new();
@@ -366,7 +368,7 @@ fn pool() -> std::sync::MutexGuard<'static, Pool> { POOL.get_or_init(Default::de
 fn work() {
     let mut p = pool(); loop {
         let (kind, j) = if let Some((hot, j)) = p.q.pop_front() { (hot as u8, j) } else if p.room() > 0 { p.pics += 1; (2, p.low.pop_front().unwrap()) } else {
-            p.idle += 1; let (g, t) = BELL.wait_timeout(p, Duration::from_secs(20)).unwrap(); p = g; p.idle -= 1; if t.timed_out() && p.q.is_empty() && p.room() == 0 && p.total > 4 { p.total -= 1; return; } continue; };
+            p.idle += 1; let (g, t) = { let s = if p.idle > SPARE { 2 } else { 20 }; BELL.wait_timeout(p, Duration::from_secs(s)).unwrap() }; p = g; p.idle -= 1; if t.timed_out() && p.q.is_empty() && p.room() == 0 && p.total > 4 { p.total -= 1; return; } continue; };
         drop(p); let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)); p = pool();
         match kind { 1 => { p.hot -= 1; if p.hot == 0 { p.grow(); } } 2 => p.pics -= 1, _ => {} }
     }
@@ -389,6 +391,13 @@ mod tests {
         // Сорок занятых потоков не задерживают новый запрос; скрипт загружен — картинки идут все сразу
         for _ in 0..40 { spawn(hold(&open)); } spawn(move || { let _ = tx.send(1); }); assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(1));
         go.send(()).unwrap(); soon(&|| up.load(Relaxed) > 2 * FEW); open.store(true, Relaxed); soon(&|| up.load(Relaxed) == 3030);
+    }
+    /// Редкие запросы фоновых вкладок не удерживают потоки, набранные за загрузку большой страницы
+    #[test] fn idle_threads_leave() {
+        use std::sync::{atomic::AtomicUsize, Arc}; let (open, n) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0))); let soon = |f: &dyn Fn() -> bool| { let t = Instant::now(); while !f() { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(5)); } };
+        for _ in 0..60 { let (o, n) = (open.clone(), n.clone()); spawn(move || { n.fetch_add(1, Relaxed); while !o.load(Relaxed) { std::thread::sleep(Duration::from_millis(5)); } }); }
+        soon(&|| n.load(Relaxed) == 60); assert!(pool().total >= 60); open.store(true, Relaxed);
+        soon(&|| { let n = n.clone(); spawn(move || { n.fetch_add(1, Relaxed); }); std::thread::sleep(Duration::from_millis(150)); pool().total <= 24 });
     }
     #[test] fn cached_files_are_asked_again() {
         use std::io::{Read, Write}; let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let port = l.local_addr().unwrap().port(); let seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new())); let log = seen.clone();

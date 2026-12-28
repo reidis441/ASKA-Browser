@@ -83,7 +83,7 @@ impl App {
         self.draw_status(v); self.draw_sugg(); self.draw_menu(); self.draw_dlg(); self.draw_toast();
         // Появление окна
         let a = self.born.elapsed().as_secs_f32() / 0.28; if a < 1.0 { let r = R::new(0.0, 0.0, self.w, self.hh); self.g.fill(r, 0.0, bg(), 1.0 - ease(a)); self.ui.moving = true; }
-        let ok = self.g.end(true).is_ok(); if !ok { self.revive(); }
+        let ok = self.g.end(true).is_ok(); if !ok { self.revive(); } if let Some(t) = self.since.take() { aska::meter("окно", t.elapsed().as_secs_f32() * 1e3); }
         self.anim = self.ui.moving;
         for (i, w, h) in std::mem::take(&mut self.g.want) { if let Some(f) = &i.far { (f.0)(w, h); continue; } net::spawn(move || { let p = i.decode(w, h); post(Msg::Pix(i.id, p)); }); }
         // После перестройки под курсором могла оказаться другая кнопка
@@ -145,7 +145,7 @@ impl App {
             let over = matches!(self.hover, Hot::Tab(t) | Hot::TabX(t) if t == id); let e = self.ui.on(("te", id), over || cur);
             self.g.clip(r);
             let (cx, cy) = (if r.w < 60.0 { r.x + r.w / 2.0 } else { r.x + 19.0 }, r.y + r.h / 2.0);
-            if load { self.spinner(cx, cy, 7.0); } else { self.site_icon(&x, cx, cy, 16.0, 0.6 + 0.4 * e); }
+            if load { let t = self.tabs[i].t0.elapsed().as_secs_f32().min(LONG); self.spinner(cx, cy, 7.0, t); } else { self.site_icon(&x, cx, cy, 16.0, 0.6 + 0.4 * e); }
             let wide = r.w >= 84.0;
             if r.w >= 60.0 { let q = R::new(r.x + 35.0, r.y, r.w - 35.0 - if wide { 32.0 } else { 6.0 }, r.h); self.g.label(&name, q, &f().ui, if cur { fg() } else { dim() }, 0.7 + 0.3 * e, Al::L); }
             self.g.unclip();
@@ -174,7 +174,7 @@ impl App {
             let c = if hot { bg() } else { dim() }; icon_rot(&mut self.g, Ic::Spark, r.x + 15.0, r.y + 12.5, 13.0, 1.3, c, 1.0, h * 1.57); self.g.label(&txt, R::new(r.x + 25.0, r.y, r.w, r.h), k, c, 1.0, Al::L);
         }
     }
-    fn spinner(&mut self, x: f32, y: f32, r: f32) { let a = self.born.elapsed().as_secs_f32() * 6.0; let (s, c) = a.sin_cos(); let (s2, c2) = (a + 4.2).sin_cos(); if let Some(p) = self.g.path(false, |p| { p.mv(x + c * r, y + s * r); p.arc(r, r, 0.0, true, true, x + c2 * r, y + s2 * r); }) { self.g.stroke_path(&p, 1.8, fg(), 0.9); } }
+    fn spinner(&mut self, x: f32, y: f32, r: f32, t: f32) { let a = t * 6.0; let (s, c) = a.sin_cos(); let (s2, c2) = (a + 4.2).sin_cos(); if let Some(p) = self.g.path(false, |p| { p.mv(x + c * r, y + s * r); p.arc(r, r, 0.0, true, true, x + c2 * r, y + s2 * r); }) { self.g.stroke_path(&p, 1.8, fg(), 0.9); } }
     fn site_icon(&mut self, x: &Url, cx: f32, cy: f32, s: f32, a: f32) {
         if x.scheme == "aska" { let i = match x.host.as_str() { "downloads" => Ic::Down, "history" => Ic::Clock, "bookmarks" => Ic::Book, "notes" => Ic::Note, "settings" => Ic::Gear, "passwords" => Ic::Key, "bugs" => Ic::Bug, _ => Ic::Spark }; icon(&mut self.g, i, cx, cy, s, 1.4, fg(), a); return; }
         if let Some(Some(i)) = self.favs.get(&x.host).cloned() { self.g.image(&i, R::new(cx - s / 2.0, cy - s / 2.0, s, s), s * 0.18); return; }
