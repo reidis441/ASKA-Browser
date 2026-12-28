@@ -55,7 +55,8 @@ impl Pen for Path {
 pub enum Ink { Color(Color), Linear([f32; 4], Vec<(f32, Color)>), Radial([f32; 6], Vec<(f32, Color)>), Pattern(Rc<Pixels>, bool, bool) }
 #[derive(Clone)]
 struct St { m: M, ink: [Ink; 2], lw: f32, cap: u8, join: u8, miter: f32, dash: Vec<f32>, doff: f32, alpha: f32, mode: u8, shadow: (Color, f32, f32, f32), font: FontKey, align: u8, base: u8, smooth: bool, clips: Vec<(Rc<Vec<Seg>>, bool, Option<R>)> }
-pub struct Canvas { pub w: u32, pub h: u32, id: u64, pub tainted: bool, fresh: bool, rt: Option<ID2D1RenderTarget>, bmp: Option<IWICBitmap>, on: bool, tmp: Option<(IWICBitmap, ID2D1RenderTarget)>, st: St, stack: Vec<St>, pub path: Path, spare: Vec<Path>, imgs: HashMap<u64, ID2D1Bitmap>, snap: Option<Arc<Img>> }
+pub struct Canvas { pub w: u32, pub h: u32, id: u64, pub tainted: bool, /// холст рисует WebGL
+    pub gl: Option<u32>, fresh: bool, rt: Option<ID2D1RenderTarget>, bmp: Option<IWICBitmap>, on: bool, tmp: Option<(IWICBitmap, ID2D1RenderTarget)>, st: St, stack: Vec<St>, pub path: Path, spare: Vec<Path>, imgs: HashMap<u64, ID2D1Bitmap>, snap: Option<Arc<Img>> }
 
 fn d2() -> Result<ID2D1Factory> { thread_local!(static F: std::cell::OnceCell<ID2D1Factory> = const { std::cell::OnceCell::new() }); F.with(|f| { if let Some(x) = f.get() { return Ok(x.clone()); } let x: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? }; let _ = f.set(x.clone()); Ok(x) }) }
 fn target(w: u32, h: u32) -> Result<(IWICBitmap, ID2D1RenderTarget)> {
@@ -103,13 +104,17 @@ fn blur(a: &mut Vec<u8>, w: usize, h: usize, sigma: f32) {
     } }
 }
 
+impl Drop for Canvas { fn drop(&mut self) { if let Some(g) = self.gl { crate::gl::close(g); } } }
 impl Canvas {
     pub fn new(w: u32, h: u32) -> Canvas {
         let font = FontKey::new("Segoe UI", 10.0, 400);
         let st = St { m: ID, ink: [Ink::Color(0xff), Ink::Color(0xff)], lw: 1.0, cap: 0, join: 0, miter: 10.0, dash: vec![], doff: 0.0, alpha: 1.0, mode: 0, shadow: (0, 0.0, 0.0, 0.0), font, align: 0, base: 0, smooth: true, clips: vec![] };
-        Canvas { w, h, id: crate::img::next_id(), tainted: false, fresh: true, rt: None, bmp: None, on: false, tmp: None, st, stack: vec![], path: Path::default(), spare: vec![], imgs: HashMap::new(), snap: None }
+        Canvas { w, h, id: crate::img::next_id(), tainted: false, gl: None, fresh: true, rt: None, bmp: None, on: false, tmp: None, st, stack: vec![], path: Path::default(), spare: vec![], imgs: HashMap::new(), snap: None }
     }
-    pub fn changed(&self) -> bool { self.fresh }
+    pub fn changed(&self) -> bool { match self.gl { Some(g) => crate::gl::with(g, |g| g.fresh).unwrap_or(false), None => self.fresh } }
+    /// Отдаёт холст под WebGL
+    pub fn webgl(&mut self, two: bool, want: crate::gl::Want) -> Option<u32> { if self.gl.is_some() || self.w == 0 || self.h == 0 { return None; } let g = crate::gl::open(two, self.w, self.h, want)?; self.gl = Some(g); Some(g) }
+    pub fn refit(&mut self) { let (w, h) = (self.w, self.h); if let Some(g) = self.gl { crate::gl::with(g, |g| g.resize(w, h)); } }
     fn ready(&mut self) -> Option<ID2D1RenderTarget> {
         if self.w == 0 || self.h == 0 || self.w > 16384 || self.h > 16384 || self.w as u64 * self.h as u64 > 40_000_000 { return None; }
         if self.rt.is_none() { let (b, r) = target(self.w, self.h).ok()?; self.bmp = Some(b); self.rt = Some(r); }
@@ -117,9 +122,9 @@ impl Canvas {
     }
     fn rest(&mut self) { if std::mem::take(&mut self.on) { if let Some(r) = &self.rt { unsafe { if r.EndDraw(None, None).is_err() { self.rt = None; self.bmp = None; self.tmp = None; self.imgs.clear(); } } } } }
     /// Картинка для показа на странице
-    pub fn image(&mut self) -> Option<Arc<Img>> { if self.fresh || self.snap.is_none() { self.fresh = false; let p = self.pixels()?; self.snap = Some(Arc::new(Img::raw(self.id, p))); } self.snap.clone() }
+    pub fn image(&mut self) -> Option<Arc<Img>> { if let Some(g) = self.gl { if self.changed() || self.snap.is_none() { if let Some(p) = crate::gl::with(g, |g| { let p = g.frame(); g.shown(); p }).flatten() { self.snap = Some(Arc::new(Img::raw(self.id, p))); } } return self.snap.clone(); } if self.fresh || self.snap.is_none() { self.fresh = false; let p = self.pixels()?; self.snap = Some(Arc::new(Img::raw(self.id, p))); } self.snap.clone() }
     /// Все пиксели (BGRA, умноженные на прозрачность)
-    pub fn pixels(&mut self) -> Option<Pixels> { self.rest(); let b = self.bmp.clone()?; let mut data = vec![0u8; self.w as usize * self.h as usize * 4]; unsafe { b.CopyPixels(std::ptr::null(), self.w * 4, &mut data).ok()?; } Some(Pixels { w: self.w, h: self.h, data }) }
+    pub fn pixels(&mut self) -> Option<Pixels> { if let Some(g) = self.gl { return crate::gl::with(g, |g| { let f = g.fresh; let p = g.frame(); g.fresh = f; p }).flatten(); } self.rest(); let b = self.bmp.clone()?; let mut data = vec![0u8; self.w as usize * self.h as usize * 4]; unsafe { b.CopyPixels(std::ptr::null(), self.w * 4, &mut data).ok()?; } Some(Pixels { w: self.w, h: self.h, data }) }
 
     fn brush(&self, rt: &ID2D1RenderTarget, k: usize, over: Option<Color>, m: M) -> Option<ID2D1Brush> {
         let a = self.st.alpha; let m = &mat(m); let pr = D2D1_BRUSH_PROPERTIES { opacity: a, transform: *m };
@@ -179,7 +184,7 @@ impl Canvas {
     fn only(&mut self, p: Path, f: impl FnOnce(&mut Canvas)) { let old = std::mem::replace(&mut self.path, p); f(self); self.path = old; }
 
     /// Числовые операции по именам методов контекста
-    pub fn op(&mut self, name: &str, a: &[f32]) -> f32 {
+    pub fn op(&mut self, name: &str, a: &[f32]) -> f32 { if self.gl.is_some() { return 0.0; }
         let g = |i: usize| a.get(i).copied().unwrap_or(0.0); if a.iter().any(|x| !x.is_finite()) { return 0.0; } let m = self.st.m; let p = |x: f32, y: f32| tp(m, x, y);
         match name {
             "save" => if self.stack.len() < 10_000 { self.stack.push(self.st.clone()); }, "restore" => if let Some(s) = self.stack.pop() { self.st = s; },
@@ -225,18 +230,20 @@ impl Canvas {
     }
     /// Ширина, левый, правый, верхний и нижний края букв от точки привязки, высоты шрифта
     pub fn measure(&self, f: &mut Fonts, t: &str) -> [f32; 7] {
-        let Some((_, w, base, o, asc, desc)) = self.text_box(f, t) else { return [0.0; 7] }; let dx = self.shift(w); let dy = self.drop(asc, desc); if t.trim().is_empty() { return [w, 0.0, 0.0, 0.0, 0.0, asc, desc]; }
+        let Some((_, w, base, o, asc, desc)) = self.text_box(f, t) else { return [0.0; 7] }; let dx = self.shift(w); let dy = self.lower(asc, desc); if t.trim().is_empty() { return [w, 0.0, 0.0, 0.0, 0.0, asc, desc]; }
         [w, -(dx - o.left), dx + 1e6 + o.right, base + o.top - dy, 1e4 + o.bottom - base + dy, asc - dy, desc + dy]
     }
     fn shift(&self, w: f32) -> f32 { match self.st.align { 1 => -w / 2.0, 2 => -w, _ => 0.0 } }
-    fn drop(&self, asc: f32, desc: f32) -> f32 { match self.st.base { 1 => asc, 2 => (asc - desc) / 2.0, 3 => -desc, 4 => asc * 0.8, _ => 0.0 } }
+    fn lower(&self, asc: f32, desc: f32) -> f32 { match self.st.base { 1 => asc, 2 => (asc - desc) / 2.0, 3 => -desc, 4 => asc * 0.8, _ => 0.0 } }
     pub fn text(&mut self, f: &mut Fonts, t: &str, x: f32, y: f32, max: Option<f32>, stroke: bool) {
-        if !x.is_finite() || !y.is_finite() || t.len() > 100_000 { return; } let Some((l, w, base, _, asc, desc)) = self.text_box(f, t) else { return }; let k = max.filter(|m| *m < w).map(|m| (m / w).max(0.0)).unwrap_or(1.0); let y = y + self.drop(asc, desc);
+        if !x.is_finite() || !y.is_finite() || t.len() > 100_000 { return; } let Some((l, w, base, _, asc, desc)) = self.text_box(f, t) else { return }; let k = max.filter(|m| *m < w).map(|m| (m / w).max(0.0)).unwrap_or(1.0); let y = y + self.lower(asc, desc);
         let m = mul(self.st.m, [k, 0.0, 0.0, 1.0, x + self.shift(w * k), y - base]); let z = self.st.font.px(); let mut c = Path::default(); for (i, (a, b)) in [(-z, -z), (w + z, -z), (w + z, base * 1.5 + z), (-z, base * 1.5 + z)].into_iter().enumerate() { let q = tp(m, a, b); if i == 0 { c.go(q.0, q.1) } else { c.to(q.0, q.1) } }
         let lw = self.st.lw / 2.0; let rim: Vec<(f32, f32)> = if stroke { (0..12).map(|i| { let (s, c) = (i as f32 * std::f32::consts::TAU / 12.0).sin_cos(); (c * lw, s * lw) }).collect() } else { vec![(0.0, 0.0)] }; let um = inv(m).map(|i| mul(i, self.st.m)).unwrap_or(ID);
         self.draw(bounds(&c.v).inset(-self.st.lw), &|s, t, c| if let Some(b) = s.brush(t, stroke as usize, c, um) { unsafe { t.SetTransform(&mat(m)); for r in &rim { t.DrawTextLayout(pt(r.0, r.1), &l, &b, if c.is_none() && !stroke { D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT } else { D2D1_DRAW_TEXT_OPTIONS_NONE }); } } });
     }
     /// Картинка или другой холст: участок s источника в прямоугольник d
+    /// Во сколько раз рисунок сейчас увеличен преобразованием
+    pub fn zoom(&self) -> f32 { let m = self.st.m; (m[0].hypot(m[1])).max(m[2].hypot(m[3])) }
     pub fn picture(&mut self, key: u64, px: &mut dyn FnMut() -> Option<Pixels>, s: R, d: R) {
         let Some(rt) = self.ready() else { return };
         let b = match self.imgs.get(&key) { Some(b) => b.clone(), None => { let Some(b) = px().and_then(|p| bitmap(&rt, &p)) else { return }; if key != 0 { if self.imgs.len() > 40 { self.imgs.clear(); } self.imgs.insert(key, b.clone()); } b } };

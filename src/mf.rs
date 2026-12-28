@@ -14,6 +14,20 @@ impl Setup { pub fn video(&self) -> bool { matches!(self.codec, Codec::H264 | Co
 #[derive(Clone, Debug)]
 pub struct Pic { pub w: u32, pub h: u32, pub data: Vec<u8>, pub hd: bool, pub full: bool }
 impl Pic { pub fn good(&self) -> bool { self.w > 0 && self.h > 0 && self.w <= 8192 && self.h <= 8192 && self.w % 2 == 0 && self.h % 2 == 0 && self.data.len() as u64 == self.w as u64 * self.h as u64 * 3 / 2 } }
+impl Pic {
+    /// Кадр для холста: цвета RGB, размер не больше нужного — огромный кадр ради маленькой картинки не разворачивается
+    pub fn pixels(&self, tw: f32, th: f32) -> crate::img::Pixels {
+        let k = (self.w as f32 / tw.max(1.0)).min(self.h as f32 / th.max(1.0)).floor().clamp(1.0, 64.0) as usize; let (sw, sh) = (self.w as usize, self.h as usize); let (w, h) = (sw.div_ceil(k), sh.div_ceil(k)); let uv = &self.data[sw * sh..];
+        let (kr, kb) = if self.hd { (0.2126f32, 0.0722f32) } else { (0.299, 0.114) }; let kg = 1.0 - kr - kb; let (sy, sc, o) = if self.full { (1.0, 1.0, 0) } else { (255.0 / 219.0, 255.0 / 224.0, 16) }; let f = |x: f32| (x * 65536.0) as i32;
+        let (cy, rv, bu) = (f(sy), f(2.0 * (1.0 - kr) * sc), f(2.0 * (1.0 - kb) * sc)); let (gu, gv) = (f(-2.0 * (1.0 - kb) * sc * kb / kg), f(-2.0 * (1.0 - kr) * sc * kr / kg)); let mut out = vec![255u8; w * h * 4]; let n = k.min(4);
+        for (j, row) in out.chunks_exact_mut(w * 4).enumerate() { for (i, p) in row.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i * k, j * k); let l = if k == 1 { self.data[y * sw + x] as i32 } else { let mut s = 0; for b in 0..n { let yy = (y + b * k / n).min(sh - 1) * sw; for a in 0..n { s += self.data[yy + (x + a * k / n).min(sw - 1)] as i32; } } s / (n * n) as i32 };
+            let c = ((y + k / 2).min(sh - 1) / 2) * sw + ((x + k / 2).min(sw - 1) / 2) * 2; let (l, u, v) = ((l - o) * cy + 32768, uv[c] as i32 - 128, uv[c + 1] as i32 - 128); let g = |x: i32| (x >> 16).clamp(0, 255) as u8;
+            p[0] = g(l + bu * u); p[1] = g(l + gu * u + gv * v); p[2] = g(l + rv * v);
+        } }
+        crate::img::Pixels { w: w as u32, h: h as u32, data: out }
+    }
+}
 pub enum Out { Pic(f64, Pic), /// время и звук 48 кГц стерео
     Sound(f64, Vec<[f32; 2]>) }
 

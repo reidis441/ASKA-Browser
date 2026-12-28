@@ -268,7 +268,7 @@ impl<'a> Ctx<'a> {
             Display::Table | Display::InlineTable => self.table_box(b, fl),
             Display::RowGroup | Display::HeadGroup | Display::FootGroup | Display::Row => {
                 // Содержимое соберёт table_box родителя
-                for f in fl { match f { Flow::B(c) | Flow::Atom(c) => b.ch.push(c), Flow::I(Inl::Text(t, ..)) if t.trim().is_empty() => {} Flow::I(i @ Inl::Text(..)) => { let mut a = LBox::anon(&st, if b.disp == Display::Row { Display::Cell } else { Display::Row }); a.bfc = true; a.inl.push(i); b.ch.push(a); } _ => {} } }
+                for f in self.gather(&st, fl) { if let Flow::B(c) | Flow::Atom(c) = f { b.ch.push(c); } }
             }
             _ => self.blocks(b, fl),
         }
@@ -330,14 +330,27 @@ impl<'a> Ctx<'a> {
         }
         flush(&mut run, b);
     }
+    /// Подряд идущее содержимое таблицы, не относящееся к её строению, попадает в одну безымянную ячейку
+    fn gather(&mut self, st: &Rc<Style>, fl: Vec<Flow>) -> Vec<Flow> {
+        let (mut o, mut run, mut depth): (Vec<Flow>, Vec<Flow>, usize) = (vec![], vec![], 0);
+        let close = |cx: &mut Self, run: &mut Vec<Flow>, o: &mut Vec<Flow>| {
+            let run = std::mem::take(run); let solid = run.iter().any(|f| match f { Flow::I(Inl::Text(t, ..)) => !t.trim().is_empty(), Flow::I(_) => false, Flow::B(c) | Flow::Atom(c) => !c.st.out_of_flow() });
+            if solid { let mut a = LBox::anon(st, Display::Cell); cx.blocks(&mut a, run); a.bfc = true; o.push(Flow::B(a)); } else { o.extend(run.into_iter().filter(|f| !matches!(f, Flow::I(_)))); }
+        };
+        for f in fl {
+            match &f { Flow::I(Inl::Open(..)) => depth += 1, Flow::I(Inl::Close) => depth = depth.saturating_sub(1), Flow::B(c) | Flow::Atom(c) if depth == 0 && is_tablish(c.disp) => { close(self, &mut run, &mut o); o.push(f); continue; } _ => {} }
+            run.push(f);
+        }
+        close(self, &mut run, &mut o); o
+    }
     fn table_box(&mut self, b: &mut LBox, fl: Vec<Flow>) {
-        let st = b.st.clone();
+        let st = b.st.clone(); let fl = self.gather(&st, fl);
         let mut heads = vec![]; let mut body = vec![]; let mut foot = vec![]; let mut caps = vec![];
         let mut loose: Vec<LBox> = vec![];
         let row_of = |cells: Vec<LBox>, st: &Rc<Style>| { let mut r = LBox::anon(st, Display::Row); r.ch = cells; r };
         let fix_row = |mut r: LBox| -> LBox { let s = r.st.clone(); let ch = std::mem::take(&mut r.ch); for mut c in ch { if c.disp != Display::Cell { if c.st.out_of_flow() { continue; } let mut a = LBox::anon(&s, Display::Cell); c.disp = blockify(c.disp); a.ch.push(c); a.bfc = true; r.ch.push(a); } else { c.bfc = true; r.ch.push(c); } } r };
         for f in fl {
-            let c = match f { Flow::B(c) | Flow::Atom(c) => c, Flow::I(i @ Inl::Text(..)) => { if matches!(&i, Inl::Text(t, ..) if t.trim().is_empty()) { continue; } let mut a = LBox::anon(&st, Display::Cell); a.bfc = true; a.inl.push(i); a } _ => continue };
+            let c = match f { Flow::B(c) | Flow::Atom(c) => c, _ => continue };
             if c.disp != Display::Cell && !loose.is_empty() && is_tablish(c.disp) { body.push(row_of(std::mem::take(&mut loose), &st)); }
             match c.disp {
                 Display::Caption => { let mut c = c; c.disp = Display::Block; c.bfc = true; caps.push(c) }
@@ -1406,7 +1419,7 @@ impl<'a> Ctx<'a> {
             if d > 0.0 { shift(cell, d); }
             cell.key = None;
         }
-        for r in 0..nrows { let row = &mut b.ch[r]; if row.disp != Display::Row { continue; } row.x = ol + gap; row.y = ot + ry[r]; row.w = iw - gap * 2.0; row.h = rh[r]; row.key = None; self.relative(row, iw, None); if row.st.positioned() { let (w, h) = (row.w, row.h); self.place_abs(row, 0.0, 0.0, w, h, false); } }
+        for r in 0..nrows { let row = &mut b.ch[r]; if row.disp != Display::Row { continue; } row.x = ol + gap; row.y = ot + ry[r]; row.w = iw - gap * 2.0; row.h = rh[r]; row.key = None; self.relative(row, iw, None); if row.st.positioned() || row.st.tr.is_some() { let (w, h) = (row.w, row.h); self.place_abs(row, 0.0, 0.0, w, h, false); } }
         b.base = ot + if nrows > 0 { ry[0] + base[0] } else { 0.0 };
         y
     }

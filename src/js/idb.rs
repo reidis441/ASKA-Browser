@@ -16,10 +16,12 @@ struct Db { ver: f64, meta: String, recs: HashMap<u32, BTreeMap<String, String>>
 struct Home { dbs: BTreeMap<String, Db>, size: usize, /// есть несохранённое; когда меняли и когда спрашивали последний раз
     fresh: bool, wrote: Option<Instant>, used: Option<Instant> }
 fn all() -> &'static Mutex<HashMap<String, Home>> { static S: OnceLock<Mutex<HashMap<String, Home>>> = OnceLock::new(); S.get_or_init(Default::default) }
-pub fn clear() { let _g = DISK.lock().unwrap(); all().lock().unwrap().clear(); wipe(); }
+pub fn clear() { let _g = DISK.lock().unwrap(); all().lock().unwrap().clear(); let mut s = shelves().lock().unwrap(); s.0.clear(); s.1.clear(); wipe(); }
 pub fn clear_site(site: &str) {
-    let _g = DISK.lock().unwrap(); let mine = |o: &str| crate::url::Url::parse(o).is_some_and(|u| u.site() == site); all().lock().unwrap().retain(|o, _| !mine(o));
-    for f in files() { if load(&f).is_none_or(|(o, _)| mine(&o)) { let _ = std::fs::remove_file(crate::store::dir().join(&f)); } }
+    let _g = DISK.lock().unwrap(); let mine = |o: &str| crate::url::Url::parse(o).is_some_and(|u| u.site() == site); all().lock().unwrap().retain(|o, _| !mine(o)); { let mut s = shelves().lock().unwrap(); s.0.retain(|(o, _), _| !mine(o)); s.1.retain(|o, _| !mine(o)); }
+    let dir = crate::store::dir(); for f in files() { if f.ends_with(".db") && load(&f).is_none_or(|(o, _)| mine(&o)) { let _ = std::fs::remove_file(dir.join(&f)); } }
+    // Ответы, чьи базы стёрты, больше никому не нужны
+    for f in files() { if f.ends_with(".d") && !dir.join(format!("{f}b")).exists() { let _ = std::fs::remove_dir_all(dir.join(&f)); } }
 }
 
 // ---------- Диск ----------
@@ -54,6 +56,31 @@ pub fn save(end: bool) {
 }
 /// То же в стороне от окна
 pub fn save_soon() { static BUSY: AtomicBool = AtomicBool::new(false); if KEEP.load(Relaxed) && !all().lock().unwrap().is_empty() && !BUSY.swap(true, Relaxed) { std::thread::spawn(|| { save(false); BUSY.store(false, Relaxed); }); } }
+
+// ---------- Тела ответов Cache Storage ----------
+/// Лежат отдельно от баз, по файлу на ответ: в памяти их не держат. Когда хранить на диске нельзя — в памяти, но немного
+const SHELF: usize = 200 << 20; const SHELF_RAM: usize = 32 << 20;
+#[allow(clippy::type_complexity)]
+fn shelves() -> &'static Mutex<(HashMap<(String, String), Vec<u8>>, HashMap<String, usize>)> { static S: OnceLock<Mutex<(HashMap<(String, String), Vec<u8>>, HashMap<String, usize>)>> = OnceLock::new(); S.get_or_init(Default::default) }
+/// 0 — положить (вернёт имя), 1 — взять, 2 — убрать перечисленные
+pub fn shelf(o: &str, op: u8, id: &str, b: Vec<u8>) -> Option<Vec<u8>> {
+    if let Some(g) = crate::guest::get() { return g.shelf(o.into(), op, id.into(), b); } let good = |s: &str| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let _g = DISK.lock().unwrap(); let keep = KEEP.load(Relaxed); let place = place(o); let dir = place.trim_end_matches('b'); let root = crate::store::dir(); let mut m = shelves().lock().unwrap();
+    match op {
+        0 => { static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); let used = match m.1.get(o) { Some(n) => *n, None => std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|x| x.len() as usize).sum() };
+            if used + b.len() > if keep { SHELF } else { SHELF_RAM } { m.1.insert(o.into(), used); return None; } let id = format!("{:x}{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0), N.fetch_add(1, Relaxed) & 0xffff);
+            m.1.insert(o.into(), used + b.len()); if keep { if !crate::store::seal(&format!("{dir}/{id}"), &b) { return None; } } else { m.0.insert((o.into(), id.clone()), b); } Some(id.into_bytes()) }
+        1 if good(id) => m.0.get(&(o.into(), id.into())).cloned().or_else(|| crate::store::unseal(&format!("{dir}/{id}"))),
+        2 => { for id in id.lines().filter(|s| good(s)) { let n = if let Some(b) = m.0.remove(&(o.into(), id.into())) { b.len() } else { let p = root.join(dir).join(id); let n = std::fs::metadata(&p).map(|x| x.len() as usize).unwrap_or(0); let _ = std::fs::remove_file(p); n }; if let Some(u) = m.1.get_mut(o) { *u = u.saturating_sub(n); } } Some(vec![]) }
+        _ => None,
+    }
+}
+/// Служебная база Service Worker: таблицы описаны в sw.js
+pub const SW: &str = "\u{1}sw";
+fn ask(o: &str, op: &str, id: u32, k: &str, v: &str) -> Ans { let (n, k, v) = (SW.to_string(), k.to_string(), v.to_string()); match crate::guest::get() { Some(g) => g.idb(o.into(), op.into(), n, id, k, v, false, usize::MAX), None => exec(o.into(), op, n, id, k, v, false, usize::MAX) } }
+pub fn own(o: &str, id: u32, k: &str) -> Option<String> { if let Ans::Str(s) = ask(o, "4", id, k, "") { Some(s) } else { None } }
+/// Область Service Worker, который отвечает на запросы страницы с этим адресом
+pub fn scope(u: &crate::url::Url) -> Option<String> { if !u.is_web() { return None; } let at = u.without_fragment().to_string(); if let Ans::List(l) = ask(&super::bind::origin(u), "7", 4, "", "\u{10ffff}") { l.into_iter().step_by(2).filter(|s| at.starts_with(s.as_str())).max_by_key(|s| s.len()) } else { None } }
 
 /// Действие, база, таблица и его данные. 0 — список баз, 1 — описание базы, 2 — записать описание, 3 — удалить базу, 4 — взять, 5 — положить (вернёт прежнее), 6 — убрать, 7 — промежуток [с, до), 8 — сколько в нём, 9 — удалить таблицу
 pub fn call(vm: &mut Vm, a: Args) -> R {

@@ -23,7 +23,8 @@ pub struct Post { pub to: String, pub from: String, pub data: String, pub origin
 static ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 pub fn next_id() -> u32 { ID.fetch_add(1, Relaxed) }
 
-pub struct Kid { pub node: Id, pub id: u32, eng: Engine, src: String, pub url: Url, pub list: Option<Arc<List>>, pub sy: f32, goal: Option<f32>, size: (f32, f32), far: bool, /// страница ждёт её для события load
+pub struct Kid { pub node: Id, pub id: u32, eng: Engine, frame: Frame, /// страница работает в другом процессе
+    away: bool, src: String, pub url: Url, pub list: Option<Arc<List>>, pub sy: f32, goal: Option<f32>, size: (f32, f32), far: bool, /// страница ждёт её для события load
     counted: bool, loading: bool, pub blocked: u32, born: Instant, touch: Option<Instant>, still: bool, last: Instant }
 impl Kid { fn max(&self) -> f32 { if self.still { 0.0 } else { self.list.as_ref().map(|l| (l.h - self.size.1).max(0.0)).unwrap_or(0.0) } } }
 
@@ -72,10 +73,13 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
             let id = d.page.as_ref().and_then(|p| p.vm.host.kids.get(&n).copied()).unwrap_or_else(next_id);
             let (deny, opaque) = d.dom.attr(n, "sandbox").map(denied).unwrap_or((0, false)); let mut anc = vec![if me.opaque { Url::parse("https://opaque.invalid/").unwrap() } else { d.url.clone() }]; anc.extend(me.anc.iter().cloned());
             let f = Frame { path: format!("{}/{id}", me.path), anc, opaque: opaque || me.opaque, nofull: me.nofull || d.dom.attr(n, "allowfullscreen").is_none() && !d.dom.attr(n, "allow").is_some_and(|a| a.contains("fullscreen")), deny: deny | me.deny, name: d.dom.attr(n, "name").unwrap_or("").into() }; let still = d.dom.attr(n, "scrolling").is_some_and(|s| s.eq_ignore_ascii_case("no"));
-            let size = d.list.as_ref().and_then(|l| l.frames.iter().find(|x| x.0 == n)).map(|x| (x.1.w, x.1.h)).unwrap_or((300.0, 150.0)); let eng = spawn(self.o.clone(), size.0, size.1, f, g, id, tx); if self.veil { eng.send(Cmd::Show(false)); }
-            let now = Instant::now(); let d = self.doc.as_mut().unwrap(); if let Some(p) = &mut d.page { p.vm.host.kids.insert(n, id); } d.kids.push(Kid { node: n, id, eng, src: String::new(), url: Url::default(), list: None, sy: 0.0, goal: None, size, far: false, counted: false, loading: false, blocked: 0, born: now, touch: None, still, last: now }); d.kids.len() - 1
+            let size = d.list.as_ref().and_then(|l| l.frames.iter().find(|x| x.0 == n)).map(|x| (x.1.w, x.1.h)).unwrap_or((300.0, 150.0)); let eng = spawn(self.o.clone(), size.0, size.1, f.clone(), g, id, tx.clone()); if self.veil { eng.send(Cmd::Show(false)); }
+            let now = Instant::now(); let d = self.doc.as_mut().unwrap(); if let Some(p) = &mut d.page { p.vm.host.kids.insert(n, id); } d.kids.push(Kid { node: n, id, eng, frame: f, away: false, src: String::new(), url: Url::default(), list: None, sy: 0.0, goal: None, size, far: false, counted: false, loading: false, blocked: 0, born: now, touch: None, still, last: now }); d.kids.len() - 1
         } };
-        let d = self.doc.as_mut().unwrap(); let k = &mut d.kids[i]; k.src = src; k.loading = true; k.born = Instant::now(); if !k.counted && !d.done { k.counted = true; d.wait_img += 1; } d.dirty = true;
+        let (o, veil) = (self.o.clone(), self.veil); let d = self.doc.as_mut().unwrap(); let k = &mut d.kids[i];
+        // Содержимое srcdoc принадлежит этой странице: чужому процессу его не отдают
+        if k.away && doc.is_some() { k.eng = spawn(o, k.size.0, k.size.1, k.frame.clone(), g, k.id, tx); k.away = false; if veil { k.eng.send(Cmd::Show(false)); } if k.far { k.eng.send(Cmd::Far(true)); } }
+        k.src = src; k.loading = true; k.born = Instant::now(); if !k.counted && !d.done { k.counted = true; d.wait_img += 1; } d.dirty = true;
         match (url, doc) { (Some(url), _) => k.eng.send(Cmd::Load { url, post, referrer: Some(d.url.clone()), allow_http: false }), (_, Some(html)) => k.eng.send(Cmd::Inner { url: d.url.clone(), base: d.base.clone(), html, csp: d.csp.clone() }), _ => {} }
     }
     /// Фильтр трекеров, политика страницы и защита от вложения страницы в саму себя
@@ -102,6 +106,9 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
         let Some(i) = self.at_id(id) else { return }; let d = self.doc.as_mut().unwrap(); let k = &mut d.kids[i]; let touched = k.touch.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
         match ev {
             Ev::List(l) => { k.list = Some(l); k.sy = k.sy.min(k.max()); if !k.far { d.dirty = true; } }
+            Ev::Failed { err: NetErr::Foreign(t), .. } => { if let Some(gu) = crate::guest::get() { let (o, veil, g, tx) = (self.o.clone(), self.veil, d.id, self.tx.clone()); gu.new_kid(k.id, move |e| { let _ = tx.send(Cmd::Kid(g, id, Box::new(e))); }, t, k.frame.clone(), k.size, o, d.csp.clone()); k.eng = Engine::away(k.id); k.away = true; if veil { k.eng.send(Cmd::Show(false)); } if k.far { k.eng.send(Cmd::Far(true)); } } }
+            Ev::Loading(_) if k.away => k.loading = true,
+            Ev::Seal(what, _) => match what { 0 => { self.menu = Some(id); (self.ev)(ev); } 1 => if touched { (self.ev)(ev); }, 2 => { self.loaded(i); if touched { (self.ev)(ev); } } _ => (self.ev)(ev) },
             Ev::Commit { url, .. } => { k.url = url; k.sy = 0.0; k.goal = None; }
             Ev::Hist { url, .. } => k.url = url,
             Ev::Done => self.loaded(i), Ev::Failed { .. } => { k.list = None; d.dirty = true; self.loaded(i); }

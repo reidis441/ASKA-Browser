@@ -30,7 +30,8 @@ fn main() {
             Ok(Ev::Say(t)) if ask.is_some() => if t.len() > 40 { println!("{t}"); ask = None; end = Some(Instant::now() + Duration::from_millis(linger)); },
             Ok(Ev::Done) if ask.is_some() => {}
             Ok(Ev::Done) => { end.get_or_insert(Instant::now() + Duration::from_millis(linger)); } // последние рисунки встроенных страниц
-            Ok(Ev::Commit { url, title }) => println!("commit {url} «{title}» {:?}", t0.elapsed()),
+            // ASKA_SOON — файл со скриптом, который выполняется сразу, до скриптов самой страницы, если они ещё не пришли
+            Ok(Ev::Commit { url, title }) => { println!("commit {url} «{title}» {:?}", t0.elapsed()); if let Some(s) = std::env::var("ASKA_SOON").ok().and_then(|f| std::fs::read_to_string(f).ok()) { let _ = e.tx.send(Cmd::Eval(s)); } }
             Ok(Ev::Failed { err, .. }) => { println!("FAILED {err}"); return; }
             Ok(Ev::Navigate { url, .. }) => { println!("redirect {url}"); e.send(Cmd::Load { url, post: None, referrer: None, allow_http: false }); }
             Ok(Ev::Crashed) => { println!("CRASHED"); std::process::exit(2); }

@@ -16,11 +16,14 @@ unsafe impl Sync for H {}
 impl Drop for H { fn drop(&mut self) { if !self.0.is_null() { unsafe { let _ = WinHttpCloseHandle(self.0); } } } }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum NetErr { Offline, Dns, Connect, Timeout, Cert(&'static str), Redirects, Insecure(String), Blocked, TooBig, Cancelled, Other(String) }
+pub enum NetErr { Offline, Dns, Connect, Timeout, Cert(&'static str), Redirects, Insecure(String), Blocked, TooBig, Cancelled, Other(String), /// страница для <iframe> принадлежит другому сайту: главный процесс придержал её под этим номером
+    Foreign(u32) }
+impl NetErr { /// до сервера не достучаться: повод спросить Service Worker. Ошибка сертификата сюда не входит
+    pub fn lost(&self) -> bool { matches!(self, NetErr::Offline | NetErr::Dns | NetErr::Connect | NetErr::Timeout) } }
 impl std::fmt::Display for NetErr {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(match self {
-            NetErr::Offline => "Нет подключения к интернету", NetErr::Dns => "Не удалось найти сервер", NetErr::Connect => "Сервер не отвечает", NetErr::Timeout => "Сервер отвечает слишком долго",
+            NetErr::Foreign(_) => "Страница открывается отдельно", NetErr::Offline => "Нет подключения к интернету", NetErr::Dns => "Не удалось найти сервер", NetErr::Connect => "Сервер не отвечает", NetErr::Timeout => "Сервер отвечает слишком долго",
             NetErr::Cert(s) => s, NetErr::Redirects => "Сайт зациклил перенаправления", NetErr::Insecure(_) => "Сайт не поддерживает защищённое соединение", NetErr::Blocked => "Запрос заблокирован", NetErr::TooBig => "Ответ слишком большой", NetErr::Cancelled => "Отменено",
             NetErr::Other(s) => return write!(f, "Ошибка сети: {s}"),
         })
@@ -258,11 +261,13 @@ pub fn clear_cache() { let mut c = cache().lock().unwrap(); c.m.clear(); c.size 
 
 /// Подресурс страницы: CSS или картинка.
 /// Кусок видео или звука. Сервер без Range отдаёт файл целиком — до 64 МБ
-pub fn part(rq: &Req, from: u64, len: u32) -> std::result::Result<crate::player::Piece, NetErr> {
-    if let Some(g) = crate::guest::get() { return g.part(rq, from, len); } let len = len.clamp(1, 4 << 20); let mut q = rq.clone(); q.range = Some(from); q.until = Some(from.saturating_add(len as u64 - 1)); let mut r = open(&q)?;
+/// cors — страница хочет читать содержимое (crossorigin): чужой сервер должен разрешить, cookies ему не шлют
+pub fn part(rq: &Req, from: u64, len: u32, cors: bool) -> std::result::Result<crate::player::Piece, NetErr> {
+    if let Some(g) = crate::guest::get() { return g.part(rq, from, len, cors); } let len = len.clamp(1, 4 << 20); let mut q = rq.clone(); q.range = Some(from); q.until = Some(from.saturating_add(len as u64 - 1)); let home = rq.top.as_ref().map(origin).unwrap_or_default(); let far = cors && origin(&rq.url) != home; if far { q.x = Some(Box::new(Own { method: "GET".into(), headers: vec![], body: vec![], origin: Some(home.clone()), cookies: false, ws: false })); }
+    let mut r = open(&q)?; let away = origin(&r.url) != origin(&rq.url); if cors && (far || away) && !granted(&r.headers, &home, false) { return Err(NetErr::Other("HTTP 403".into())); } let away = away && !cors;
     let of = r.header("content-range").and_then(|h| { let (a, t) = h.trim().strip_prefix("bytes")?.trim().split_once('/')?; Some((a.split('-').next().and_then(|a| a.trim().parse::<u64>().ok()), t.trim().parse::<u64>().ok())) });
-    Ok(match r.status { 206 => { let (a, total) = of.unwrap_or((None, None)); if a.is_some_and(|a| a != from) { return Err(NetErr::Other("не тот кусок".into())); } crate::player::Piece { from, total, data: r.read_all(len as usize)?, whole: false } }
-        416 => crate::player::Piece { from, total: Some(of.and_then(|o| o.1).unwrap_or(from)), data: vec![], whole: false }, s if s >= 400 => return Err(NetErr::Other(format!("HTTP {s}"))), _ => crate::player::Piece { from: 0, total: None, data: r.read_all(64 << 20)?, whole: true } })
+    Ok(match r.status { 206 => { let (a, total) = of.unwrap_or((None, None)); if a.is_some_and(|a| a != from) { return Err(NetErr::Other("не тот кусок".into())); } crate::player::Piece { from, total, data: r.read_all(len as usize)?, whole: false, away } }
+        416 => crate::player::Piece { from, total: Some(of.and_then(|o| o.1).unwrap_or(from)), data: vec![], whole: false, away }, s if s >= 400 => return Err(NetErr::Other(format!("HTTP {s}"))), _ => crate::player::Piece { from: 0, total: None, data: r.read_all(64 << 20)?, whole: true, away } })
 }
 pub fn sub(rq: &Req, max: usize) -> std::result::Result<Body, NetErr> {
     if let Some(g) = crate::guest::get() { return g.sub(rq, max); }

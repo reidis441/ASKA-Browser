@@ -77,4 +77,6 @@ impl Img {
             Some(Pixels { w, h, data })
         }
     }
+    /// Все точки как есть: RGBA, цвет не умножен на прозрачность
+    pub fn rgba(&self) -> Option<Pixels> { unsafe { let f = wic().ok()?; let fr = frame(&f, &self.bytes).ok()?; let c = f.CreateFormatConverter().ok()?; c.Initialize(&fr, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?; let mut data = vec![0u8; (self.w * self.h * 4) as usize]; c.CopyPixels(std::ptr::null(), self.w * 4, &mut data).ok()?; Some(Pixels { w: self.w, h: self.h, data }) } }
 }

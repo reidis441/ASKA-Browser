@@ -7,7 +7,8 @@ use std::sync::{atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}, mpsc::*, Arc
 use std::time::{Duration, Instant};
 
 /// Кусок файла из сети: откуда, полный размер, данные; сервер без Range отдаёт файл целиком
-pub struct Piece { pub from: u64, pub total: Option<u64>, pub data: Vec<u8>, pub whole: bool }
+pub struct Piece { pub from: u64, pub total: Option<u64>, pub data: Vec<u8>, pub whole: bool, /// ответ пришёл с чужого адреса (перенаправление)
+    pub away: bool }
 pub type Fetch = Arc<dyn Fn(u64, u32) -> Option<Piece> + Send + Sync>;
 pub enum Do { Open(Fetch), Mse, Play, Pause, Seek(f64), Rate, Sound, Show, Chunk(u64, Option<Piece>), /// буфер MSE: добавить, данные (сдвиг, окно), удалить, забыть начатое, убрать
     Add(u32), Append(u32, Vec<u8>, f64, (f64, f64), bool), Remove(u32, f64, f64), Abort(u32), Drop(u32), End(bool), Dur(f64) }
@@ -19,8 +20,9 @@ pub struct BufSt { pub ranges: Vec<(f64, f64)>, pub bytes: usize, pub offset: f6
 #[derive(Clone, Debug)]
 pub struct State { pub dur: f64, pub w: u32, pub h: u32, pub ready: u8, pub base: f64, pub at: Option<Instant>, pub rate: f64, pub play: bool, pub ended: bool, pub seeking: bool, pub err: u8, pub vol: f32, pub mute: bool, pub cycle: bool, pub ranges: Vec<(f64, f64)>, pub bufs: BTreeMap<u32, BufSt>, pub film: Option<Arc<Pic>>, /// куда попросили перемотать: проигрыватель ещё не дошёл до этой просьбы
     pub goal: Option<f64>, /// уже показывался кадр: заставка больше не нужна
-    pub begun: bool, pub audio: bool, pub total: u32, pub lost: u32 }
-impl Default for State { fn default() -> State { State { dur: f64::NAN, w: 0, h: 0, ready: 0, base: 0.0, at: None, rate: 1.0, play: false, ended: false, seeking: false, err: 0, vol: 1.0, mute: false, cycle: false, ranges: vec![], bufs: BTreeMap::new(), film: None, goal: None, begun: false, audio: false, total: 0, lost: 0 } } }
+    pub begun: bool, pub audio: bool, pub total: u32, pub lost: u32, /// видео с чужого сайта: скрипт не должен читать его пиксели
+    pub far: bool }
+impl Default for State { fn default() -> State { State { dur: f64::NAN, w: 0, h: 0, ready: 0, base: 0.0, at: None, rate: 1.0, play: false, ended: false, seeking: false, err: 0, vol: 1.0, mute: false, cycle: false, ranges: vec![], bufs: BTreeMap::new(), film: None, goal: None, begun: false, audio: false, total: 0, lost: 0, far: false } } }
 impl State { pub fn now(&self) -> f64 { if let Some(g) = self.goal { return g; } let t = self.base + self.at.map(|a| Instant::now().saturating_duration_since(a).as_secs_f64() * self.rate).unwrap_or(0.0); if self.dur.is_finite() { t.min(self.dur) } else { t } } }
 pub struct Core { pub id: u32, pub st: Mutex<State>, /// видно ли на экране: невидимому кадры не отправляются
     pub seen: AtomicBool }
@@ -73,6 +75,8 @@ impl Source {
 
 // ---------- Сжатые кадры в памяти ----------
 fn us(t: f64) -> i64 { (t * 1e6).round() as i64 }
+/// Промежутки без дыр. Кадры лежат в порядке декодирования: опорный может стоять намного раньше своего места в показе, поэтому сначала — по времени показа
+fn merge(mut l: Vec<(f64, f64)>) -> Vec<(f64, f64)> { l.sort_by(|a, b| a.0.total_cmp(&b.0)); let mut o: Vec<(f64, f64)> = vec![]; for (a, e) in l { match o.last_mut() { Some(r) if a <= r.1 + 0.12 => r.1 = r.1.max(e), _ => o.push((a, e)) } } o }
 #[derive(Default)]
 struct Shelf { m: BTreeMap<i64, Pkt>, bytes: usize, ranges: Vec<(f64, f64)> }
 impl Shelf {
@@ -84,7 +88,7 @@ impl Shelf {
         // Остаток прежней группы без своего ключевого кадра не раскодировать
         let rest: Vec<i64> = self.m.range(end - 500..).take_while(|x| !x.1.key && x.1.set != set).map(|x| *x.0).collect(); for o in rest { self.cut(o); } self.count();
     }
-    fn count(&mut self) { let mut o: Vec<(f64, f64)> = vec![]; for p in self.m.values() { let e = p.pts + p.dur; match o.last_mut() { Some(r) if p.pts <= r.1 + 0.12 && p.pts >= r.0 - 0.5 => { r.0 = r.0.min(p.pts); r.1 = r.1.max(e); } _ => o.push((p.pts, e)) } } self.ranges = o; }
+    fn count(&mut self) { self.ranges = merge(self.m.values().map(|p| (p.pts, p.pts + p.dur)).collect()); }
     fn remove(&mut self, a: f64, b: f64) { let l: Vec<i64> = self.m.iter().filter(|x| x.1.pts >= a && x.1.pts < b).map(|x| *x.0).collect(); let Some(&z) = l.last() else { return }; for k in l { self.cut(k); } let rest: Vec<i64> = self.m.range(z..).take_while(|x| !x.1.key).map(|x| *x.0).collect(); for k in rest { self.cut(k); } self.count(); }
     /// Забыть давно показанное
     fn evict(&mut self, t: f64, room: usize) { if self.bytes <= room { return; } let Some(k) = self.m.range(..us(t - 10.0)).rev().find(|x| x.1.key).map(|x| *x.0) else { return }; let l: Vec<i64> = self.m.range(..k).map(|x| *x.0).collect(); for k in l { self.cut(k); } self.count(); }
@@ -189,7 +193,7 @@ impl Player {
             // Звук включили посреди показа: догоняем часы
             Do::Sound => { let (m, t) = self.st(|s| (s.mute || s.vol <= 0.0, s.now())); if m { (self.say)(Tell::Hush); self.lanes[1].clear(); } else if self.lanes[1].at.is_none() { self.lanes[1].clear(); self.sent = t + 0.12; } }
             Do::Show => if let Some(p) = self.st(|s| s.film.clone()) { self.film(p); },
-            Do::Chunk(i, p) => if let Feed::File(s, _) = &mut self.feed { s.took(i, p); },
+            Do::Chunk(i, p) => { if p.as_ref().is_some_and(|p| p.away) { self.st(|s| s.far = true); } if let Feed::File(s, _) = &mut self.feed { s.took(i, p); } }
             Do::Add(n) => if let Feed::Mse(b, _) = &mut self.feed { b.insert(n, Buf { s: Stream::new(), shelf: Default::default(), has: [false; 2], seq: 0.0 }); self.meta = false; },
             Do::Append(n, d, off, win, seq) => { let bad = self.append(n, &d, off, win, seq); self.wake(); (self.say)(Tell::Buf(n, bad)); }
             Do::Remove(n, a, b) => { if let Feed::Mse(l, _) = &mut self.feed { if let Some(x) = l.get_mut(&n) { for s in &mut x.shelf { s.remove(a, b); } } } self.count(); (self.say)(Tell::Buf(n, false)); }
@@ -202,7 +206,7 @@ impl Player {
     fn length(&self, d: f64) { if self.st(|s| { let c = s.dur != d && !(s.dur.is_nan() && d.is_nan()); s.dur = d; c }) { self.ev("durationchange"); } }
     /// Пришли данные: дорожки, упёршиеся в конец, пробуют снова
     fn wake(&mut self) { for l in &mut self.lanes { l.eof = false; } }
-    fn reset(&mut self) { self.stop(); self.lanes = [Lane::new(), Lane::new()]; self.feed = Feed::None; self.meta = false; self.loaded = false; self.prime = false; self.sent = 0.0; self.st(|s| { *s = State { rate: s.rate, vol: s.vol, mute: s.mute, cycle: s.cycle, play: s.play, ..Default::default() } }); }
+    fn reset(&mut self) { self.stop(); self.lanes = [Lane::new(), Lane::new()]; self.feed = Feed::None; self.meta = false; self.loaded = false; self.prime = false; self.sent = 0.0; self.st(|s| { *s = State { rate: s.rate, vol: s.vol, mute: s.mute, cycle: s.cycle, play: s.play, /* чужой файл остаётся чужим */ far: s.far, ..Default::default() } }); }
     fn stop(&mut self) { if self.st(|s| { let t = s.now(); s.base = t; s.at.take().is_some() }) { (self.say)(Tell::Hush); let t = self.st(|s| s.base); if self.lanes[1].head > t + 0.02 || self.sent > t { self.lanes[1].clear(); } self.sent = t; } }
     fn seek(&mut self, t: f64, tell: bool) {
         self.st(|s| s.goal = s.goal.filter(|g| *g != t));
@@ -294,7 +298,7 @@ impl Player {
 }
 trait ToInt { fn to_int(self) -> i16; } impl ToInt for f32 { fn to_int(self) -> i16 { self as i16 } }
 /// Файл, который уже в памяти
-pub fn whole(b: Vec<u8>) -> Fetch { Arc::new(move |_, _| Some(Piece { from: 0, total: None, data: b.clone(), whole: true })) }
+pub fn whole(b: Vec<u8>) -> Fetch { Arc::new(move |_, _| Some(Piece { from: 0, total: None, data: b.clone(), whole: true, away: false })) }
 /// Ответ canPlayType и MediaSource.isTypeSupported: 0 — нет, 1 — возможно, 2 — точно
 pub fn plays(mime: &str) -> u8 {
     let m = mime.to_ascii_lowercase(); let (kind, rest) = m.split_once(';').unwrap_or((&m, "")); let kind = kind.trim(); if !matches!(kind, "video/mp4" | "audio/mp4" | "audio/x-m4a" | "video/webm" | "audio/webm" | "audio/mpeg" | "audio/mp3" | "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/aac" | "audio/aacp") { return 0; }
@@ -302,4 +306,12 @@ pub fn plays(mime: &str) -> u8 {
     let ok = |c: &str| { let c = c.trim(); let k = if c.starts_with("avc1") || c.starts_with("avc3") { // Декодер Windows понимает 4:2:0 по 8 бит
             if c.get(5..7).is_some_and(|p| matches!(p, "6e" | "7a" | "f4")) { return false; } Codec::H264 } else if let Some(r) = c.strip_prefix("vp09") { if !r.is_empty() && !r.starts_with(".00") { return false; } Codec::Vp9 } else { match c { "vp9" | "vp9.0" => Codec::Vp9, "vp8" | "vp8.0" => Codec::Vp8, "opus" => Codec::Opus, "mp3" | "mp4a.69" | "mp4a.6b" => Codec::Mp3, "mp4a.40.2" | "mp4a.40.5" | "mp4a.40.29" | "mp4a.67" | "mp4a.40.02" | "mp4a.40.05" => Codec::Aac, "1" => return kind.contains("wav"), _ => return false } }; crate::mf::can(k) };
     if c.split(',').all(ok) { 2 } else { 0 }
+}
+#[cfg(test)]
+mod order {
+    #[test] fn far_reference_frames_leave_no_holes() {
+        // Опорный кадр через каждые 16, остальные после него; настоящая дыра в секунду остаётся дырой
+        let f = |n: i32| (n as f64 / 24.0, (n + 1) as f64 / 24.0); let mut l = vec![f(0)]; for g in 0..9 { l.push(f(g * 16 + 16)); l.extend((1..16).map(|k| f(g * 16 + k))); } let end = l.len() as f64 / 24.0;
+        let r = super::merge(l.clone()); assert!(r.len() == 1 && r[0].0 == 0.0 && (r[0].1 - end).abs() < 1e-9, "{r:?}"); l.push((end + 1.0, end + 2.0)); assert_eq!(super::merge(l).len(), 2); assert!(super::merge(vec![]).is_empty());
+    }
 }

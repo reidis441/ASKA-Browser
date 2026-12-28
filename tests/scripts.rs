@@ -62,6 +62,13 @@ fn leaving_does_not_wait_for_a_loop() {
     while t0.elapsed() < Duration::from_secs(8) { match rx.recv_timeout(Duration::from_millis(50)) { Ok(Ev::Title(t)) if t == "готово" => { ok = true; break; } _ => if !sent && t0.elapsed() > Duration::from_millis(300) { sent = true; e.send(html(u.clone(), two.clone())); } } }
     assert!(ok && t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
 }
+/// Уход в тот самый миг, когда страница только берётся в работу: просьба остановиться не теряется
+#[test]
+fn leaving_at_once_is_not_lost() {
+    let (tx, rx) = channel(); let tx = Mutex::new(tx); let e = open(800.0, 600.0, move |v| { let _ = tx.lock().unwrap().send(v); }); let u = Url::parse("https://test.local/").unwrap(); let t0 = Instant::now();
+    for i in 0..12u64 { e.send(html(u.clone(), "<script>while(true){}</script>".into())); std::thread::sleep(Duration::from_micros(i * 700)); e.send(html(u.clone(), format!("<title>x</title><script>document.title='готово {i}'</script>"))); let want = format!("готово {i}"); while t0.elapsed() < Duration::from_secs(9) { if let Ok(Ev::Title(t)) = rx.recv_timeout(Duration::from_millis(50)) { if t == want { break; } } } }
+    assert!(t0.elapsed() < Duration::from_secs(6), "{:?}", t0.elapsed());
+}
 #[test]
 fn bombs_do_not_crash() {
     titled("<script>let r=[];const t=f=>{try{f();r.push('нет')}catch(e){r.push(e.name)}};t(()=>{(function f(){f()})()});t(()=>{let s='x';while(1)s+=s});t(()=>{new Array(1e9).fill(0)});t(()=>{JSON.parse('['.repeat(1e6))});t(()=>{let a=[];a[0]=a;JSON.stringify(a)});t(()=>{let e=document.body;for(let i=0;i<3000;i++)e=e.appendChild(document.createElement('div'))});document.title=r.join()</script>", "RangeError,RangeError,RangeError,");
@@ -93,6 +100,14 @@ fn muted_video_is_silent() {
     std::env::set_var("ASKA_TEST", "1"); let d = aska::js::bind::b64(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/media/c.webm")).unwrap());
     let s = format!("<video id=a muted autoplay></video><video id=b></video><script>const s='data:video/webm;base64,{d}';a.src=s;b.src=s;b.muted=true;b.play();b.volume=.5;let n=0;b.ontimeupdate=()=>{{if(b.currentTime>1&&a.currentTime>.5&&!n++)document.title='играет '+a.videoWidth+b.muted+b.volume+a.paused}}</script>");
     let h = || aska::sound::HEARD.load(std::sync::atomic::Ordering::Relaxed); let was = h(); titled(&s, "играет 320true0.5false"); assert_eq!(h(), was);
+}
+
+/// Кадр видео попадает на холст, и скрипт видит, как он меняется
+#[test]
+fn video_on_canvas() {
+    if !aska::mf::can(aska::mf::Codec::Vp9) || !aska::mf::can(aska::mf::Codec::Opus) { println!("в этой Windows нет декодеров WebM, проверка пропущена"); return; }
+    std::env::set_var("ASKA_TEST", "1"); let d = aska::js::bind::b64(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/media/c.webm")).unwrap());
+    titled(&format!("<video id=a muted autoplay></video><canvas id=c width=80 height=60></canvas><script>const x=c.getContext('2d'),l=[];x.drawImage(a,0,0);const none=x.getImageData(5,5,1,1).data[3];a.src='data:video/webm;base64,{d}';const f=(t,m)=>{{x.drawImage(a,0,0,80,60);const p=x.getImageData(5,5,1,1).data;l.push(p[0]);if(a.currentTime>1){{x.clearRect(0,0,80,60);x.drawImage(a,0,0,a.videoWidth,a.videoHeight,40,0,40,60);const q=x.getImageData(0,0,80,1).data;document.title='кадры '+[none,p[3],l.at(-1)>l[0]+10,q[3*39],q[3+4*60],m.width]}}else a.requestVideoFrameCallback(f)}};a.requestVideoFrameCallback(f)</script>"), "кадры 0,255,true,0,255,320");
 }
 
 /// Менеджер паролей: страница получает только вход своего адреса, а отправленный вход замечается
@@ -205,3 +220,7 @@ fn inline_is_a_containing_block() {
     titled(r#"<!doctype html><body style="margin:0;font:16px Arial"><style>.r{position:relative}.r::after{content:"";position:absolute;inset:0}</style><div style="position:relative;height:200px"><p style="margin:50px 0 0 40px">текст <span class=r id=s>ссылка</span> <span class=r id=t>a<b style="position:absolute;left:5px;top:100%" id=b>низ</b></span></p></div><script>const q = e => e.getBoundingClientRect(), a = q(s), c = q(t), d = q(b);
     document.title = [a.x > 60, a.width < 70, a.height < 30, d.x === c.x + 5, Math.abs(d.y - c.bottom) < 1, document.elementFromPoint(300, 150).localName].join(' ');</script>"#, "true true true true true div");
 }
+
+/// WebGL 1 и 2: глубина, трафарет, смешивание, текстуры, рисование в текстуру, шейдеры
+#[test]
+fn webgl() { titled_in(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/js/gl.html")).unwrap(), "ГОТОВО", 40); }

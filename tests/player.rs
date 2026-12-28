@@ -13,7 +13,7 @@ impl T {
     fn frame(&self) -> i32 { self.l.lock().unwrap().film.last().map(|f| (((f.1 as f32 - 16.0) * 255.0 / 219.0) - 16.0).round() as i32).unwrap_or(-1) }
 }
 /// Сервер с Range; каждый k-й запрос обрывается
-fn server(d: Vec<u8>, k: u32, whole: bool) -> Fetch { let n = AtomicU32::new(0); Arc::new(move |from, len| { std::thread::sleep(Duration::from_millis(5)); if k > 0 && n.fetch_add(1, Relaxed) % k == k - 1 { return None; } if whole { return Some(Piece { from: 0, total: None, data: d.clone(), whole: true }); } let a = (from as usize).min(d.len()); let b = (a + len as usize).min(d.len()); Some(Piece { from, total: Some(d.len() as u64), data: d[a..b].to_vec(), whole: false }) }) }
+fn server(d: Vec<u8>, k: u32, whole: bool) -> Fetch { let n = AtomicU32::new(0); Arc::new(move |from, len| { std::thread::sleep(Duration::from_millis(5)); if k > 0 && n.fetch_add(1, Relaxed) % k == k - 1 { return None; } if whole { return Some(Piece { from: 0, total: None, data: d.clone(), whole: true, away: false }); } let a = (from as usize).min(d.len()); let b = (a + len as usize).min(d.len()); Some(Piece { from, total: Some(d.len() as u64), data: d[a..b].to_vec(), whole: false, away: false }) }) }
 
 fn full(n: &str, video: bool, audio: bool, whole: bool) {
     let t = T::new(); t.m.send(Do::Open(server(file(n), if whole { 0 } else { 3 }, whole))); t.wait("canplaythrough", 8.0, |l, _| l.ev.contains(&"canplaythrough"));

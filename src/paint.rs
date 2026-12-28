@@ -53,7 +53,8 @@ pub struct Stick { pub y: f32, pub h: f32, pub top: Option<f32>, pub bottom: Opt
 #[derive(Clone, Copy, Debug)]
 pub struct Area { pub r: R, pub clip: u32, pub layer: u16, pub node: Id, pub at: (f32, f32), pub max: (f32, f32) }
 #[derive(Default, Debug)]
-pub struct List { /// скриптам нужны события мыши, движение мыши, клавиши
+pub struct List { /// вместо этого списка главный процесс подставит рисунок чужой встроенной страницы с таким номером
+    pub far: u32, /// скриптам нужны события мыши, движение мыши, клавиши
     pub js: bool, /// у страницы нет своего фона
     pub clear: bool, /// места встроенных страниц: узел, рамка, клип, слой
     pub frames: Vec<(Id, R, u32, u16)>, pub moves: bool, pub keys: bool, /// колесо: 1 — страница слушает, 2 — и может отменить прокрутку

@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::*;
-use std::sync::{atomic::{AtomicU8, Ordering::Relaxed}, Arc};
+use std::sync::{atomic::{AtomicU32, AtomicU8, Ordering::{Relaxed, SeqCst}}, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,7 +34,8 @@ pub enum Cmd {
     /// Встроенная страница: HTML сгенерирован самим браузером
     Html { url: Url, html: String },
     /// Сообщение от фонового скрипта
-    Work(u64, u32, String),
+    Work(u64, u32, String), /// файл страницы не загрузился, сети нет: не отдаст ли его Service Worker
+    Miss(u64, Url, &'static str, Sender<Option<crate::js::work::Spare>>),
     /// Новости проигрывателя: документ, узел
     Media(u64, Id, crate::player::Tell), /// окно развёрнуто на весь экран или вернулось обратно
     Full(bool), /// вход, выбранный пользователем: адрес, которому он принадлежит, поле с курсором (без него — первое поле пароля)
@@ -54,7 +55,8 @@ pub enum Cmd {
     Eval(String),
     /// сообщение встроенной страницы, сообщение от другого окна, страница далеко за краем экрана, документ из srcdoc
     Kid(u64, u32, Box<Ev>), Post(Post), Far(bool), Inner { url: Url, base: Url, html: String, csp: Vec<String> },
-    Main(u64, std::result::Result<Page, NetErr>), Css(u64, String, std::result::Result<net::Body, NetErr>), Pic(u64, String, Option<Pic>), Font(u64, String, Option<Vec<u8>>), Net(u64, u32, Got),
+    Main(u64, std::result::Result<Page, NetErr>), Css(u64, String, std::result::Result<net::Body, NetErr>), Pic(u64, String, Option<Pic>), Font(u64, String, Option<Vec<u8>>), Net(u64, u32, Got), /// сработал точный будильник
+    Beat,
 }
 pub enum Pic { Raster(Img), Svg(String) }
 pub enum Page { Doc { url: Url, status: u32, ctype: String, csp: Vec<String>, body: Vec<u8> }, Download { url: Url, name: Option<String>, size: Option<u64> } }
@@ -67,33 +69,39 @@ pub enum Ev {
     Post(Post), Top(Url, Option<(String, Vec<u8>)>), /// значок сайта; пиксели картинки из списка рисования
     Icon(String, Option<crate::img::Pixels>), Pix(u64, Option<crate::img::Pixels>), /// кадр видео; страница просит весь экран или возвращает его
     Film(u64, Arc<crate::mf::Pic>), Full(bool), /// вход на сайт: для менеджера паролей
-    Sign(crate::pass::Sign),
+    Sign(crate::pass::Sign), /// событие чужой встроенной страницы, содержание которого этой странице знать не положено: вид и номер, под которым оно лежит у главного процесса
+    Seal(u8, u32),
 }
 
-pub struct Engine { pub tx: Sender<Cmd>, stop: Arc<AtomicU8>, /// вкладка, страницы которой живут в закрытых процессах
-    far: Option<crate::host::Host> }
+pub struct Engine { pub tx: Sender<Cmd>, stop: Arc<AtomicU8>, /// сколько просьб открыть страницу ещё в очереди
+    pages: Arc<AtomicU32>, /// вкладка, страницы которой живут в закрытых процессах
+    far: Option<crate::host::Host>, /// встроенная страница чужого сайта: работает в своём процессе, здесь только её номер
+    kid: Option<u32> }
 impl Engine {
     pub fn start(o: Opts, w: f32, h: f32, ev: impl Fn(Ev) + Send + Sync + 'static) -> Engine { Engine::make(o, w, h, None, ev) }
     /// То же, но каждая страница работает в закрытом процессе; exe — программа, которая умеет им быть
-    pub fn closed(o: Opts, w: f32, h: f32, ev: impl Fn(Ev) + Send + Sync + 'static) -> Engine { Engine { tx: channel().0, stop: Default::default(), far: Some(crate::host::Host::new(o, w, h, Box::new(ev))) } }
+    pub fn closed(o: Opts, w: f32, h: f32, ev: impl Fn(Ev) + Send + Sync + 'static) -> Engine { Engine { tx: channel().0, stop: Default::default(), pages: Default::default(), far: Some(crate::host::Host::new(o, w, h, Arc::new(ev))), kid: None } }
     /// Номер закрытого процесса текущей страницы
     pub fn pid(&self) -> Option<u32> { self.far.as_ref()?.pid() }
+    /// Движок закрытого процесса: главная страница вкладки или чужая встроенная
+    pub fn inner(o: Opts, w: f32, h: f32, frame: Option<Frame>, ev: impl Fn(Ev) + Send + Sync + 'static) -> Engine { Engine::make(o, w, h, frame, ev) }
+    pub(crate) fn away(id: u32) -> Engine { Engine { tx: channel().0, stop: Default::default(), pages: Default::default(), far: None, kid: Some(id) } }
     fn make(o: Opts, w: f32, h: f32, frame: Option<Frame>, ev: impl Fn(Ev) + Send + Sync + 'static) -> Engine {
         let (tx, rx) = channel();
-        let t2 = tx.clone(); let stop = Arc::new(AtomicU8::new(0)); let s2 = stop.clone();
+        let t2 = tx.clone(); let stop = Arc::new(AtomicU8::new(0)); let s2 = stop.clone(); let pages = Arc::new(AtomicU32::new(0)); let p2 = pages.clone();
         let ev = Arc::new(ev);
         // Большой стек только резервируется; память выделяется по мере использования.
         let _ = std::thread::Builder::new().name("engine".into()).stack_size(64 << 20).spawn(move || {
             let e2 = ev.clone();
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || { if let Ok(f) = Fonts::new() { let view = Rc::new(RefCell::new(View::new(f, Env { vw: w, vh: h, dark: o.dark, js: false }))); Run { tx: t2, ev: e2, view, o, vw: w, vh: h, gen: 0, id: 0, doc: None, blocked: 0, referrer: None, hidden: false, stop: s2, eaten: false, thumb: None, moved: None, sized: None, stir: Instant::now(), more: false, clicks: 1, frame, key: None, grab: None, over: None, menu: None, at: (-1.0, -1.0), veil: false, far: false, tidy: None, sign: Default::default() }.run(rx); } }));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || { if let Ok(f) = Fonts::new() { let view = Rc::new(RefCell::new(View::new(f, Env { vw: w, vh: h, dark: o.dark, js: false }))); Run { tx: t2, ev: e2, view, o, vw: w, vh: h, gen: 0, night: u64::MAX, id: 0, doc: None, blocked: 0, referrer: None, hidden: false, stop: s2, pages: p2, eaten: false, thumb: None, moved: None, sized: None, stir: Instant::now(), more: false, clicks: 1, frame, key: None, grab: None, over: None, menu: None, at: (-1.0, -1.0), veil: false, far: false, tidy: None, sign: Default::default() }.run(rx); } }));
             if r.is_err() { ev(Ev::Crashed); }
         });
-        Engine { tx, stop, far: None }
+        Engine { tx, stop, pages, far: None, kid: None }
     }
     /// Уход со страницы не ждёт зациклившийся скрипт
-    pub fn send(&self, c: Cmd) { if let Some(r) = &self.far { return r.send(c); } if crate::guest::is_page(&c) { let _ = self.stop.compare_exchange(0, 1, Relaxed, Relaxed); } let _ = self.tx.send(c); }
+    pub fn send(&self, c: Cmd) { if let Some(k) = self.kid { if let Some(g) = crate::guest::get() { g.to_kid(k, c); } return; } if let Some(r) = &self.far { return r.send(c); } if crate::guest::is_page(&c) { self.pages.fetch_add(1, SeqCst); let _ = self.stop.compare_exchange(0, 1, SeqCst, SeqCst); } let _ = self.tx.send(c); }
 }
-impl Drop for Engine { fn drop(&mut self) { self.stop.store(2, Relaxed); let _ = self.tx.send(Cmd::Quit); } }
+impl Drop for Engine { fn drop(&mut self) { if let (Some(k), Some(g)) = (self.kid, crate::guest::get()) { g.end_kid(k); } self.stop.store(2, Relaxed); let _ = self.tx.send(Cmd::Quit); } }
 
 struct Doc {
     id: u64, url: Url, base: Url, dom: Dom, page: Option<Box<Script>>, dead: bool, born: Instant, deadline: Instant, shown: bool, dirty: bool, seen: u64, asap: bool, last: Instant, cost: Duration, frame: Instant, wait_img: usize,
@@ -101,10 +109,11 @@ struct Doc {
     calm: bool, later: Vec<(String, f32)>, /// плавная прокрутка вложенного блока
     glide: Option<(Id, f32, f32)>, rolled: Vec<Id>, /// встроенные страницы, версия документа, для которой они собраны, и те, до которых уже докрутили
     /// идут анимации: 1 — только бесконечные, 2 — есть переходы
-    anim: u8, workers: HashMap<u32, crate::js::work::Worker>, socks: HashMap<u32, crate::ws::Sock>, kids: Vec<Kid>, fver: u64, near: std::collections::HashSet<Id>, list: Option<Arc<List>>, policy: crate::js::bind::Csp, csp: Vec<String>,
+    anim: u8, workers: HashMap<u32, crate::js::work::Worker>, lone: Option<Option<crate::js::work::Lone>>, socks: HashMap<u32, crate::ws::Sock>, kids: Vec<Kid>, fver: u64, near: std::collections::HashSet<Id>, list: Option<Arc<List>>, policy: crate::js::bind::Csp, csp: Vec<String>,
 }
 
-struct Run<F: Fn(Ev) + Send + Sync + 'static> { tx: Sender<Cmd>, ev: Arc<F>, view: Rc<RefCell<View>>, o: Opts, vw: f32, vh: f32, gen: u64, id: u64, doc: Option<Doc>, blocked: u32, referrer: Option<Url>, hidden: bool, stop: Arc<AtomicU8>, eaten: bool, /// ползунок range, который сейчас тащат, и его значение до нажатия
+struct Run<F: Fn(Ev) + Send + Sync + 'static> { tx: Sender<Cmd>, ev: Arc<F>, view: Rc<RefCell<View>>, o: Opts, vw: f32, vh: f32, gen: u64, /// номер загрузки, которую вместо сети отдал Service Worker
+    night: u64, id: u64, doc: Option<Doc>, blocked: u32, referrer: Option<Url>, hidden: bool, stop: Arc<AtomicU8>, pages: Arc<AtomicU32>, eaten: bool, /// ползунок range, который сейчас тащат, и его значение до нажатия
     thumb: Option<(Id, String)>, moved: Option<(Mouse, f32, f32, u8)>, sized: Option<(f32, f32)>, /// когда в последний раз что-то делал человек
     stir: Instant, more: bool, clicks: u32, frame: Option<Frame>, /// встроенная страница с клавиатурой, с нажатой кнопкой мыши, под курсором, с открытым списком
     key: Option<u32>, grab: Option<u32>, over: Option<u32>, menu: Option<u32>, at: (f32, f32), veil: bool, far: bool, /// когда убрать за затихшей страницей
@@ -113,10 +122,16 @@ struct Run<F: Fn(Ev) + Send + Sync + 'static> { tx: Sender<Cmd>, ev: Arc<F>, vie
 
 impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
     fn run(&mut self, rx: Receiver<Cmd>) {
+        // Обычное ожидание в Windows идёт шагами по 15,6 мс, и анимации теряли каждый второй кадр. Точно умеет спать только отдельный поток; он появляется с первой анимацией
+        let mut bell: Option<std::sync::mpsc::Sender<Instant>> = None; let mut rung: Option<Instant> = None;
         loop {
-            let wait = self.wait();
+            let mut wait = self.wait();
+            if !wait.is_zero() && wait < Duration::from_millis(25) && !self.hidden {
+                let now = Instant::now(); let at = now + wait; if rung.is_none_or(|r| r > at || r <= now) { let b = bell.get_or_insert_with(|| { let (b, q) = std::sync::mpsc::channel::<Instant>(); let tx = self.tx.clone(); let _ = std::thread::Builder::new().stack_size(64 << 10).spawn(move || while let Ok(at) = q.recv() { std::thread::sleep(at.saturating_duration_since(Instant::now())); if tx.send(Cmd::Beat).is_err() { break; } }); b }); if b.send(at).is_ok() { rung = Some(at); } } wait += Duration::from_millis(20);
+            }
             let c = if wait.is_zero() { match rx.try_recv() { Ok(c) => Some(c), Err(TryRecvError::Empty) => None, Err(_) => return } } else { match rx.recv_timeout(wait) { Ok(c) => Some(c), Err(RecvTimeoutError::Timeout) => None, Err(_) => return } };
             // Очередь разбирается не дольше десятка миллисекунд подряд: иначе под потоком событий до рисования дело не дойдёт
+            if matches!(c, Some(Cmd::Beat)) { rung = None; }
             if let Some(c) = c { let t = Instant::now(); if matches!(c, Cmd::Mouse(..) | Cmd::Scroll(_) | Cmd::Wheel { .. } | Cmd::Resize(..) | Cmd::Press { .. }) { self.stir = t; } if !self.cmd(c) { return; } while t.elapsed() < Duration::from_millis(10) { let Ok(c) = rx.try_recv() else { break }; if !self.cmd(c) { return; } } }
             self.work();
         }
@@ -164,23 +179,27 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
             Cmd::Inner { url, base, html, csp } => { self.gen += 1; (self.ev)(Ev::Loading(url.clone())); let html = if base != url { format!("<base href=\"{}\">{html}", esc(&base.to_string())) } else { html }; self.start(url, html, csp); }
             Cmd::Quit => return false,
             Cmd::Eval(s) => { let r = self.js(|p| { let mut o = String::new(); p.enter(|vm| { o = match vm.eval(&s, "eval").and_then(|v| vm.string(&v)) { Ok(s) => s, Err(e) => vm.describe(&e) }; }); o }); (self.ev)(Ev::Say(r.unwrap_or_default())); self.now(); }
-            Cmd::Given { referrer, page } => { self.gen += 1; self.stop.store(0, Relaxed); self.referrer = referrer; return self.cmd(Cmd::Main(self.gen, Ok(page))); }
+            Cmd::Given { referrer, page } => { self.gen += 1; self.calm(); self.referrer = referrer; return self.cmd(Cmd::Main(self.gen, Ok(page))); }
             Cmd::Icon(u) => { let ev = self.ev.clone(); net::spawn(move || { let i = u.join("/favicon.ico").and_then(|f| net::sub(&Req { url: f, referrer: Some(u.clone()), top: Some(u.clone()), accept: "image/*", ..Default::default() }, 512 << 10).ok()).filter(|b| b.2.len() > 60).and_then(|b| Img::new(b.2.clone())).and_then(|i| i.decode(64, 64)).filter(|p| p.w <= 256 && p.h <= 256); ev(Ev::Icon(u.host, i)); }); }
             Cmd::Load { url, post, referrer, allow_http } => {
-                self.gen += 1; self.stop.store(0, Relaxed);
+                self.gen += 1; self.calm();
                 let (g, tx) = (self.gen, self.tx.clone());
                 (self.ev)(Ev::Loading(url.clone()));
                 self.referrer = referrer.clone(); let anc = self.frame.as_ref().map(|f| f.anc.clone()).unwrap_or_default(); let (top, outer) = (anc.first().cloned(), anc.last().cloned());
                 net::spawn(move || { let r = load(anc, Req { url, post, referrer, top, outer, accept: "text/html,application/xhtml+xml,image/avif,image/webp,*/*;q=0.8", allow_http, ..Default::default() }); let _ = tx.send(Cmd::Main(g, r)); });
             }
             Cmd::Html { url, html } => {
-                self.stop.store(0, Relaxed);
+                self.calm();
                 // Обновление той же встроенной страницы (например, прогресс загрузок) не теряет фокус ввода
                 let keep = self.doc.as_ref().filter(|d| d.url.without_fragment() == url.without_fragment()).and_then(|d| d.focus.as_ref()).is_some();
                 if keep { return true; }
                 self.gen += 1; self.start(url, html, vec![]);
             }
-            Cmd::Stop => { self.gen += 1; self.stop.store(0, Relaxed); if let Some(d) = &mut self.doc { for f in self.view.borrow_mut().css.files.values_mut() { if f.is_none() { *f = Some(None); } } d.wait_img = 0; d.dirty = true; if let Some(p) = &mut d.page { p.halt(); } } (self.ev)(Ev::Done); }
+            Cmd::Stop => { self.gen += 1; self.calm(); if let Some(d) = &mut self.doc { for f in self.view.borrow_mut().css.files.values_mut() { if f.is_none() { *f = Some(None); } } d.wait_img = 0; d.dirty = true; if let Some(p) = &mut d.page { p.halt(); } } (self.ev)(Ev::Done); }
+            Cmd::Main(g, Ok(Page::Doc { url, status: 0, .. })) if g == self.gen => {
+                self.night = g; let (tx, block) = (self.tx.clone(), self.o.block); net::spawn(move || { let r = crate::js::work::Lone::new(&url, block).and_then(|l| l.ask(&url, "document").recv_timeout(Duration::from_secs(20)).ok().flatten()); let get = |h: &[(String, String)], n: &str| h.iter().filter(|x| x.0 == n).map(|x| x.1.clone()).collect::<Vec<_>>();
+                    let _ = tx.send(Cmd::Main(g, r.map(|(_, h, body)| Page::Doc { url, status: 200, ctype: get(&h, "content-type").pop().unwrap_or_default(), csp: get(&h, "content-security-policy"), body }).ok_or(NetErr::Offline))); });
+            }
             Cmd::Main(g, r) if g == self.gen => match r {
                 Ok(Page::Doc { url, ctype, body, csp, .. }) => {
                     let main = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase(); let mut page = false;
@@ -218,8 +237,10 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
                 v.images.insert(u, info); v.relay();
                 d.dirty = true;
             },
+            Cmd::Beat => {}
             Cmd::Font(g, u, f) => if let Some(d) = self.doc.as_mut().filter(|d| d.id == g) { d.wait_img = d.wait_img.saturating_sub(1); if self.view.borrow_mut().font(&u, f) { d.dirty = true; } },
-            Cmd::Work(g, n, s) => if let Some(d) = self.doc.as_mut().filter(|d| d.id == g) { if s == "X" { d.workers.remove(&n); } else if d.workers.contains_key(&n) || s.starts_with('E') { self.js(|p| p.told(n, &s)); } },
+            Cmd::Miss(g, u, dest, tx) => if let Some(d) = self.doc.as_mut().filter(|d| d.id == g) { let third = self.frame.as_ref().is_some_and(|f| f.third(&d.url)); let block = self.o.block; if let Some(l) = d.lone.get_or_insert_with(|| if third { None } else { crate::js::work::Lone::new(&d.url, block) }) { let rx = l.ask(&u, dest); net::spawn(move || { let _ = tx.send(rx.recv_timeout(Duration::from_secs(15)).ok().flatten()); }); } },
+            Cmd::Work(g, n, s) => if let Some(d) = self.doc.as_mut().filter(|d| d.id == g) { if s == "X" { d.workers.remove(&n); self.js(|p| p.told(n, &s)); } else if d.workers.contains_key(&n) || s.starts_with('E') { self.js(|p| p.told(n, &s)); } },
             Cmd::Media(g, n, t) => self.told(g, n, t), Cmd::Full(on) => if !on { self.js(|p| p.js("unfull", &[])); self.tell(|| Cmd::Full(false)); self.now(); },
             Cmd::Sock(g, n, s) => if let Some(d) = self.doc.as_mut().filter(|d| d.id == g) { if let crate::ws::Say::Close(..) = s { d.socks.remove(&n); } else if let Some(k) = d.socks.get(&n) { k.took(&s); } else { return true; } self.js(|p| p.sock(n, s)); },
             Cmd::Net(g, n, r) => if self.doc.as_ref().is_some_and(|d| d.id == g) { { let _p = crate::perf("ответ сети"); self.js(|p| p.answer(n, r)); } },
@@ -280,6 +301,9 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
         if p.vm.killed { d.dead = true; let why = p.vm.why; drop(p); (self.ev)(Ev::Say(why.into())); (self.ev)(Ev::Done); d.done = true; d.dirty = true; return Some(r); }
         d.page = Some(p); for (n, a) in asks { self.ask(n, a); } for o in out { self.out(o); } Some(r)
     }
+    /// Очередная страница взята в работу. Если за ней уже просят следующую, её скрипты долго не проработают: просьбу остановиться стирать нельзя
+    fn calm(&self) { let _ = self.pages.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)); self.ease(); }
+    fn ease(&self) { let _ = self.stop.compare_exchange(1, 0, SeqCst, SeqCst); if self.pages.load(SeqCst) > 0 { let _ = self.stop.compare_exchange(0, 1, SeqCst, SeqCst); } }
     fn work_job(&mut self, n: u32, j: crate::js::work::Job) {
         use crate::js::work::*; let ok = match &j { Job::Start(b) => b.code.is_some() || self.allowed(&b.url), _ => true }; let (top, outer) = self.site(); let (block, frame) = (self.o.block, self.frame.clone()); let Some(d) = &mut self.doc else { return };
         let b = match j { Job::Start(b) => b, Job::Post(s) => { if let Some(w) = d.workers.get(&n) { w.post(s); } return; } Job::Stop => { d.workers.remove(&n); return; } };
@@ -291,7 +315,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
         let (page, outer) = self.site(); let block = self.o.block; let nofull = self.frame.as_ref().is_some_and(|f| f.nofull); let Some(d) = &mut self.doc else { return }; let (g, tx, ev, site) = (d.id, self.tx.clone(), self.ev.clone(), d.url.site()); let Some(p) = &mut d.page else { return };
         p.vm.host.nofull = nofull; p.vm.host.mk = Some(Rc::new(move |n| { let (tx, ev) = (tx.clone(), ev.clone()); let my = crate::sound::key(0, 0); crate::player::Media::new(move |id, t| { use crate::player::Tell; let far = crate::guest::get(); match t {
             Tell::Film(p) => match far { Some(g) => g.film(id, p), None => ev(Ev::Film(my | id as u64, p)) }, Tell::Sound(b) => match far { Some(g) => g.sound(id, b), None => crate::sound::push(my | id as u64, &b) }, Tell::Hush => match far { Some(g) => g.hush(id), None => crate::sound::hush(my | id as u64) }, t => { let _ = tx.send(Cmd::Media(g, n, t)); } } }) }));
-        p.vm.host.get = Some(Rc::new(move |u| { if block && crate::filter::blocked(&u.host, &site) { return None; } let q = Req { url: u.clone(), referrer: Some(page.clone()), top: Some(page.clone()), outer: outer.clone(), ..Default::default() }; Some(Arc::new(move |from, len| match net::part(&q, from, len) { Ok(p) => Some(p), Err(NetErr::Offline | NetErr::Dns | NetErr::Connect | NetErr::Timeout | NetErr::Cancelled) => None, Err(NetErr::Other(s)) if !s.starts_with("HTTP 4") => None, Err(_) => Some(crate::player::Piece { from: 0, total: None, data: vec![], whole: true }) })) }));
+        p.vm.host.get = Some(Rc::new(move |u, cors| { if block && crate::filter::blocked(&u.host, &site) { return None; } let q = Req { url: u.clone(), referrer: Some(page.clone()), top: Some(page.clone()), outer: outer.clone(), ..Default::default() }; Some(Arc::new(move |from, len| match net::part(&q, from, len, cors) { Ok(p) => Some(p), Err(NetErr::Offline | NetErr::Dns | NetErr::Connect | NetErr::Timeout | NetErr::Cancelled) => None, Err(NetErr::Other(s)) if !s.starts_with("HTTP 4") => None, Err(_) => Some(crate::player::Piece { from: 0, total: None, data: vec![], whole: true, away: false }) })) }));
     }
     fn told(&mut self, g: u64, n: Id, t: crate::player::Tell) {
         use crate::{js::vm::Value, player::Tell}; let Some(d) = self.doc.as_mut().filter(|d| d.id == g) else { return };
@@ -317,11 +341,11 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
         let (g, tx) = (d.id, self.tx.clone()); if !ok || d.socks.len() >= PER_PAGE || !d.page.as_ref().is_some_and(|p| p.vm.host.csp.socket(&url, &d.url)) { let _ = tx.send(Cmd::Sock(g, n, Say::Close(1006, String::new(), false))); return; }
         d.socks.insert(n, Sock::open(url, protocols, origin, left, top, outer, move |s| tx.send(Cmd::Sock(g, n, s)).is_ok()));
     }
-    fn ask(&mut self, n: u32, a: Ask) {
+    fn ask(&mut self, n: u32, a: Ask) { let night = self.night == self.gen;
         let u = match &a { Ask::Script { url, .. } | Ask::Module(url) => url.clone(), Ask::Fetch(r) => r.url.clone() }; let ok = self.allowed(&u); let Some(d) = &self.doc else { return }; let (g, tx) = (d.id, self.tx.clone()); let own = d.url.clone(); let (top, outer) = self.site();
         match a {
             Ask::Fetch(r) => { let ok = ok && d.page.as_ref().is_some_and(|p| p.vm.host.csp.connect(&r.url, &own)); let f = net::Fetch { url: r.url, method: r.method, headers: r.headers, body: r.body, mode: r.mode, creds: r.creds, redirect: r.redirect, page: top, outer }; if !ok { let _ = tx.send(Cmd::Net(g, n, Got::Data(None))); return; } net::spawn(move || { let r = net::fetch(&f, 64 << 20).ok(); let _ = tx.send(Cmd::Net(g, n, Got::Data(r))); }); }
-            a => { if !ok { let _ = tx.send(Cmd::Net(g, n, Got::Text(Err(())))); return; } net::spawn(move || { let module = matches!(a, Ask::Module(_)); let r = net::sub(&Req { url: u.clone(), referrer: Some(top.clone()), top: Some(top.clone()), outer, ..Default::default() }, 32 << 20).ok().and_then(|b| { let get = |n: &str| b.1.iter().find(|h| h.0 == n).map(|h| h.1.to_ascii_lowercase()).unwrap_or_default(); let ct = get("content-type"); let mime = ct.split(';').next().unwrap_or("").trim().to_string(); let good = mime.contains("javascript") || mime.contains("ecmascript"); if !good && (module || get("x-content-type-options").contains("nosniff") || mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/") || mime == "text/csv") { return None; } if let Ask::Script { integrity, cors, .. } = &a { if !integrity.trim().is_empty() && ((u.host != top.host && !cors) || !sri(integrity, &b.2)) { return None; } } Some(if ct.contains("charset") { decode(&b.2, &ct) } else { String::from_utf8_lossy(b.2.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b.2)).into_owned() }) }); let _ = tx.send(Cmd::Net(g, n, Got::Text(r.ok_or(())))); }); }
+            a => { if !ok { let _ = tx.send(Cmd::Net(g, n, Got::Text(Err(())))); return; } net::spawn(move || { let module = matches!(a, Ask::Module(_)); let r = sub(&tx, g, night, "script", &Req { url: u.clone(), referrer: Some(top.clone()), top: Some(top.clone()), outer, ..Default::default() }, 32 << 20).ok().and_then(|b| { let get = |n: &str| b.1.iter().find(|h| h.0 == n).map(|h| h.1.to_ascii_lowercase()).unwrap_or_default(); let ct = get("content-type"); let mime = ct.split(';').next().unwrap_or("").trim().to_string(); let good = mime.contains("javascript") || mime.contains("ecmascript"); if !good && (module || get("x-content-type-options").contains("nosniff") || mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/") || mime == "text/csv") { return None; } if let Ask::Script { integrity, cors, .. } = &a { if !integrity.trim().is_empty() && ((u.host != top.host && !cors) || !sri(integrity, &b.2)) { return None; } } Some(if ct.contains("charset") { decode(&b.2, &ct) } else { String::from_utf8_lossy(b.2.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b.2)).into_owned() }) }); let _ = tx.send(Cmd::Net(g, n, Got::Text(r.ok_or(())))); }); }
         }
     }
     fn out(&mut self, o: Out) {
@@ -343,7 +367,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
 
     fn start(&mut self, url: Url, html: String, csp: Vec<String>) {
         if self.doc.as_ref().is_some_and(|d| d.page.is_some()) { self.js(|p| p.js("leave", &[])); }
-        self.doc = None; self.stop.store(0, Relaxed); self.moved = None; self.eaten = false; self.key = None; self.grab = None; self.over = None; self.menu = None; self.sign = Default::default();
+        self.doc = None; self.ease(); self.moved = None; self.eaten = false; self.key = None; self.grab = None; self.over = None; self.menu = None; self.sign = Default::default();
         let mut js = self.o.js && !self.denies(frame::SCRIPTS) && url.is_web() && !csp.iter().any(|c| c == "script-src 'none'"); let mut dom = crate::html::parse_js(&html, js);
         // Скриптов нет — машина не нужна, а содержимое <noscript> пригодится
         if js && !crate::js::page::needed(&dom) { js = false; dom = crate::html::parse(&html); }
@@ -359,7 +383,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
         (self.ev)(Ev::Commit { url: url.clone(), title: title.clone() });
         self.blocked = 0; self.id += 1; let now = Instant::now(); self.view.borrow_mut().reset(base.clone());
         self.tidy = Some(now + Duration::from_secs(10));
-        self.doc = Some(Doc { id: self.id, url: url.clone(), base: base.clone(), dom, page: None, dead: false, born: now, deadline: now + Duration::from_millis(3500), shown: false, dirty: true, seen: 0, asap: false, last: now, cost: Duration::ZERO, frame: now, wait_img: 0, focus: None, active: None, before: String::new(), title, scroll: 0.0, scrolled: false, done: false, calm: false, later: vec![], glide: None, rolled: vec![], anim: 0, workers: HashMap::new(), socks: HashMap::new(), kids: vec![], fver: u64::MAX, near: Default::default(), list: None, policy: policy.clone(), csp });
+        self.doc = Some(Doc { id: self.id, url: url.clone(), base: base.clone(), dom, page: None, lone: None, dead: false, born: now, deadline: now + Duration::from_millis(3500), shown: false, dirty: true, seen: 0, asap: false, last: now, cost: Duration::ZERO, frame: now, wait_img: 0, focus: None, active: None, before: String::new(), title, scroll: 0.0, scrolled: false, done: false, calm: false, later: vec![], glide: None, rolled: vec![], anim: 0, workers: HashMap::new(), socks: HashMap::new(), kids: vec![], fver: u64::MAX, near: Default::default(), list: None, policy: policy.clone(), csp });
         if js { let r = self.referrer.as_ref().filter(|r| r.is_web()).map(|r| if r.host == url.host { r.without_fragment().to_string() } else { format!("{}://{}/", r.scheme, r.host) }).unwrap_or_default(); let d = self.doc.as_mut().unwrap(); let dom = std::mem::take(&mut d.dom); let mut p = Script::new(dom, self.view.clone(), url, base, policy, self.frame.clone(), r, self.stop.clone()); std::mem::swap(&mut d.dom, &mut p.vm.host.dom); d.page = Some(Box::new(p)); if self.veil { self.js(|p| p.js("show", &[crate::js::vm::Value::Bool(false)])); } }
         self.player(); self.env(); self.css(); self.js(|p| p.begin());
         if let Some(u) = refresh { (self.ev)(Ev::Navigate { url: u, post: None, replace: true }); }
@@ -379,7 +403,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
         let g = d.id; let (top, outer) = self.site();
         for u in need { let k = u.to_string(); { let c = &mut self.view.borrow_mut().css; if c.files.contains_key(&k) { continue; } c.count += 1; if c.count > 200 { continue; } }
             let ok = self.allowed(&u); { let c = &mut self.view.borrow_mut().css; c.files.insert(k.clone(), if ok { None } else { c.again = true; Some(None) }); } if !ok { continue; }
-            let (tx, top, outer) = (self.tx.clone(), top.clone(), outer.clone()); net::spawn(move || { let r = net::sub(&Req { url: u, referrer: Some(top.clone()), top: Some(top), outer, accept: "text/css,*/*;q=0.1", ..Default::default() }, 8 << 20); let _ = tx.send(Cmd::Css(g, k, r)); }); }
+            let night = self.night == self.gen; let (tx, top, outer) = (self.tx.clone(), top.clone(), outer.clone()); net::spawn(move || { let r = sub(&tx, g, night, "style", &Req { url: u, referrer: Some(top.clone()), top: Some(top), outer, accept: "text/css,*/*;q=0.1", ..Default::default() }, 8 << 20); let _ = tx.send(Cmd::Css(g, k, r)); }); }
     }
 
     fn render(&mut self) {
@@ -417,12 +441,13 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
         if self.doc.is_none() { return; } self.view.borrow_mut().images.insert(u.clone(), None);
         if !u.starts_with("data:") && !u.starts_with("blob:") { match Url::parse(&u) { Some(p) if self.allowed(&p) => {} _ => { if let Some(p) = self.doc.as_mut().and_then(|d| d.page.as_mut()) { p.pics.insert(u, false); } return } } }
         let d = self.doc.as_mut().unwrap();
-        d.wait_img += 1;
-        let (g, tx) = (d.id, self.tx.clone()); let (top, outer) = self.site();
+        d.wait_img += 1; let cors = self.view.borrow().cors.contains(&u);
+        let (g, tx) = (d.id, self.tx.clone()); let (top, outer) = self.site(); let night = self.night == self.gen;
         net::spawn(move || {
             let r = (|| {
                 let (b, ct) = if u.starts_with("data:") || u.starts_with("blob:") { data_url(&u)? }
-                    else { let b = net::sub(&Req { url: Url::parse(&u)?, referrer: Some(top.clone()), top: Some(top), outer, accept: "image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.8", ..Default::default() }, 24 << 20).ok()?; let ct = b.1.iter().find(|h| h.0 == "content-type").map(|h| h.1.clone()).unwrap_or_default(); (b.2.clone(), ct) };
+                    else if cors { let r = net::fetch(&net::Fetch { url: Url::parse(&u)?, method: "GET".into(), headers: vec![("accept".into(), "image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.8".into())], body: None, mode: 0, creds: 0, redirect: 0, page: top, outer }, 24 << 20).ok().filter(|r| r.status / 100 == 2)?; let ct = r.headers.iter().find(|h| h.0 == "content-type").map(|h| h.1.clone()).unwrap_or_default(); (r.body, ct) }
+                    else { let b = sub(&tx, g, night, "image", &Req { url: Url::parse(&u)?, referrer: Some(top.clone()), top: Some(top), outer, accept: "image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.8", ..Default::default() }, 24 << 20).ok()?; let ct = b.1.iter().find(|h| h.0 == "content-type").map(|h| h.1.clone()).unwrap_or_default(); (b.2.clone(), ct) };
                 if ct.contains("svg") || b.trim_ascii_start().starts_with(b"<svg") || b.trim_ascii_start().starts_with(b"<?xml") { return Some(Pic::Svg(String::from_utf8_lossy(&b).into_owned())); }
                 Img::new(b).map(Pic::Raster)
             })();
@@ -575,6 +600,12 @@ pub fn load(anc: Vec<Url>, rq: Req) -> std::result::Result<Page, NetErr> {
 }
 
 
+/// Файл страницы; когда сети нет — из запасов Service Worker
+fn sub(tx: &Sender<Cmd>, g: u64, night: bool, dest: &'static str, r: &Req, max: usize) -> Result<net::Body, NetErr> {
+    let spare = || { let (t, rx) = channel(); let _ = tx.send(Cmd::Miss(g, r.url.clone(), dest, t)); rx.recv_timeout(Duration::from_secs(16)).ok().flatten().map(Arc::new) };
+    // Страница сама пришла из запасов: её файлы искать там же, а не ждать отказа сети на каждом
+    if night { if let Some(b) = spare() { return Ok(b); } } match net::sub(r, max) { Err(e) if e.lost() && !night => spare().ok_or(e), r => r }
+}
 pub fn base64(s: &str) -> Option<Vec<u8>> {
     let mut o = Vec::with_capacity(s.len() * 3 / 4);
     let (mut b, mut n) = (0u32, 0);

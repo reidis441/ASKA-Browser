@@ -281,7 +281,7 @@ impl App {
             Ev::Sign(s) => self.sign(i, s),
             Ev::Focus(on) => { self.tabs[i].focus = on; if !on { self.tabs[i].field = None; } self.blink = Instant::now(); if on && i == self.cur { self.focus = None; self.sugg.clear(); } self.dirty = true; }
             Ev::Blocked(n) => { self.tabs[i].blocked = n; self.dirty = true; }
-            Ev::Post(_) | Ev::Top(..) => {}
+            Ev::Post(_) | Ev::Seal(..) | Ev::Top(..) => {}
             Ev::Pix(id, p) => { if let Some(p) = p { self.g.upload(id, &p); self.dirty = true; } }
             Ev::Film(id, p) => { self.g.film(id, p); if i == self.cur { self.dirty = true; } }
             Ev::Full(on) => if i == self.cur && (on || self.fpage) { if !on { self.fpage = false; } self.set_full(on, on); } else if on { if let Some(e) = &self.tabs[i].eng { e.send(Cmd::Full(false)); } },

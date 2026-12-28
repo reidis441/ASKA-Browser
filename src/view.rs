@@ -56,13 +56,15 @@ pub struct View {
     shift: u64, /// размер окна сменился: переключившиеся правила каждого набора
     fit: Vec<Vec<Index>>, styler: Option<Vec<Styler>>, styles: Option<((u64, u64), Styles)>, boxes: Option<((u64, u64), Option<LBox>, f32)>, /// прошлая вёрстка, если сама она уже не годится, и стили, по которым она сделана
     prev: Option<LBox>, last: Option<Styles>, /// узлы, перекрашенные с тех пор прямо в готовой вёрстке
-    dyed: HashSet<Id>, rects: HashMap<Id, R>, sizes: HashMap<Id, [f32; 4]>, fixed: std::collections::HashSet<Id>,
+    dyed: HashSet<Id>, /// таблицы, появившиеся и пропавшие с прошлого пересчёта стилей
+    swap: Vec<Rc<Sheet>>, rects: HashMap<Id, R>, sizes: HashMap<Id, [f32; 4]>, fixed: std::collections::HashSet<Id>,
     /// Прямоугольники узлов в порядке отрисовки — для поиска элемента под курсором
     pub hits: Vec<(R, R, u16, Id)>, /// версия страницы, для которой собраны hits
     hver: (u64, u64), sticks: Vec<Stick>,
     /// Прокрутка вложенных блоков
     pub motions: Motions, anew: bool, /// таблицы теневых деревьев и какой набор у какого корня
-    sets: Vec<Vec<Rc<Sheet>>>, of: HashMap<Id, usize>, pub scrolls: HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, crate::canvas::Canvas>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>, pub media: Media,
+    sets: Vec<Vec<Rc<Sheet>>>, of: HashMap<Id, usize>, pub scrolls: HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, crate::canvas::Canvas>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>, pub media: Media, /// чужие картинки, взятые по правилам CORS: их пиксели скрипту можно читать
+    pub cors: HashSet<String>,
 }
 /// Узлы, внутри которых с прошлой вёрстки не менялись ни стили, ни содержимое
 fn untouched(d: &Dom, a: &Styles, b: &Styles, wet: &std::collections::HashSet<Id>) -> Vec<bool> {
@@ -72,10 +74,10 @@ fn untouched(d: &Dom, a: &Styles, b: &Styles, wet: &std::collections::HashSet<Id
     let mut ok = vec![true; d.nodes.len()]; for n in l { let mut x = Some(n); while let Some(i) = x { let Some(o) = ok.get_mut(i as usize) else { break }; if !std::mem::replace(o, false) { break; } x = d.up(i); } } ok
 }
 impl View {
-    pub fn new(fonts: Fonts, env: Env) -> View { View { fonts, env, show: true, base: Url::default(), images: HashMap::new(), data: HashMap::new(), want: vec![], css: Css::default(), sheets: vec![], ver: 1, sver: 1, laid: 1, shift: 0, fit: vec![], styler: None, styles: None, boxes: None, prev: None, last: None, dyed: HashSet::new(), rects: HashMap::new(), sizes: HashMap::new(), fixed: Default::default(), hits: vec![], hver: (0, 0), sticks: vec![], motions: Motions::default(), anew: true, sets: vec![], of: HashMap::new(), scrolls: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), media: HashMap::new() } }
-    pub fn reset(&mut self, base: Url) { self.base = base; self.shift = 0; self.images.clear(); self.data.clear(); self.scrolls.clear(); self.canvas.clear(); self.media.clear(); self.frames.clear(); self.want.clear(); self.sheets.clear(); self.motions.clear(); self.sets.clear(); self.of.clear(); self.fonts.web = Default::default(); self.fonts.renew(); self.css = Css { again: true, ..Default::default() }; self.styler = None; self.touch(); }
+    pub fn new(fonts: Fonts, env: Env) -> View { View { fonts, env, show: true, base: Url::default(), cors: HashSet::new(), images: HashMap::new(), data: HashMap::new(), want: vec![], css: Css::default(), sheets: vec![], ver: 1, sver: 1, laid: 1, shift: 0, fit: vec![], styler: None, styles: None, boxes: None, prev: None, last: None, dyed: HashSet::new(), swap: vec![], rects: HashMap::new(), sizes: HashMap::new(), fixed: Default::default(), hits: vec![], hver: (0, 0), sticks: vec![], motions: Motions::default(), anew: true, sets: vec![], of: HashMap::new(), scrolls: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), media: HashMap::new() } }
+    pub fn reset(&mut self, base: Url) { self.base = base; self.shift = 0; self.images.clear(); self.data.clear(); self.scrolls.clear(); self.canvas.clear(); self.media.clear(); self.cors.clear(); self.frames.clear(); self.want.clear(); self.sheets.clear(); self.motions.clear(); self.sets.clear(); self.of.clear(); self.fonts.web = Default::default(); self.fonts.renew(); self.css = Css { again: true, ..Default::default() }; self.styler = None; self.touch(); }
     /// Изменились картинки или размеры — вёрстка устарела
-    pub fn touch(&mut self) { self.sver += 1; self.styles = None; self.fit.clear(); self.relay(); }
+    pub fn touch(&mut self) { self.sver += 1; self.styles = None; self.fit.clear(); self.swap.clear(); self.relay(); }
     /// Стили прежние, вёрстка — новая
     pub fn relay(&mut self) { self.ver += 1; self.boxes = None; self.prev = None; self.last = None; self.hits.clear(); }
     pub fn set_env(&mut self, e: Env, show: bool) { if e != self.env || show != self.show {
@@ -83,6 +85,13 @@ impl View {
         if e.dark == self.env.dark && e.js == self.env.js && show == self.show { if let Some(l) = &mut self.styler { self.env = e; let f: Option<Vec<Index>> = l.iter_mut().map(|s| s.resize(e)).collect(); match f { Some(f) => { self.fit.push(f); self.relay(); if self.fit.len() > 8 { self.touch(); } return; } None => {} } } }
         self.env = e; self.show = show; self.styler = None; self.touch(); } }
     pub fn set_sheets(&mut self, s: Vec<Rc<Sheet>>) { self.sheets = s; self.styler = None; self.touch(); let f: Vec<_> = self.sheets.iter().chain(self.sets.iter().flatten()).flat_map(|s| s.faces.iter().cloned()).collect(); self.fonts.web.set(f); self.fonts.renew(); }
+    /// То же, но если таблиц добавилось или убыло немного, прежние стили и вёрстка остаются в деле
+    fn trade(&mut self, new: Vec<Rc<Sheet>>) {
+        let (mut i, mut diff, mut tail) = (0, vec![], true); for (k, s) in new.iter().enumerate() { match self.sheets[i..].iter().position(|x| Rc::ptr_eq(x, s)) { Some(j) => { tail &= j == 0; diff.extend_from_slice(&self.sheets[i..i + j]); i += j + 1; } None => { tail &= k >= self.sheets.len(); diff.push(s.clone()); } } } tail &= i == self.sheets.len(); diff.extend_from_slice(&self.sheets[i..]);
+        if self.styler.is_none() && self.swap.is_empty() || self.styles.is_none() || !self.fit.is_empty() || diff.len() > 40 || !diff.iter().all(|s| simple(s)) { return self.set_sheets(new); }
+        match &mut self.styler { Some(l) if tail => for s in &new[self.sheets.len()..] { l[0].add(s, 1); }, _ => self.styler = None }
+        self.anew = true; self.sheets = new; self.swap.extend(diff); self.ver += 1; if let Some((_, Some(r), _)) = self.boxes.take() { self.prev = Some(r); } self.hits.clear();
+    }
     /// Файлы веб-шрифтов, нужные буквам страницы
     pub fn faces(&mut self, d: &Dom) -> Vec<String> {
         if !self.show || !self.fonts.web.idle() { return vec![]; }
@@ -120,7 +129,7 @@ impl View {
         let (mut sets, mut of): (Vec<Vec<Rc<Sheet>>>, HashMap<Id, usize>) = (vec![], HashMap::new()); let mut known: HashMap<Vec<*const Sheet>, usize> = HashMap::new(); for (r, l) in lists { let k = l.iter().map(Rc::as_ptr).collect(); let i = *known.entry(k).or_insert_with(|| { if sets.len() < 4000 { sets.push(l); } sets.len() }); of.insert(r, i); } texts.retain(|_, s| Rc::strong_count(s) > 1); c.texts = texts;
         let old = std::mem::take(&mut c.adopted); for t in adopted { let s = old.iter().find(|x| x.0 == *t).map(|x| x.1.clone()).unwrap_or_else(|| Rc::new(Sheet::parse(&absolutize(t, &base)))); list.push(s.clone()); c.adopted.push((t.clone(), s)); }
         if c.row > 0 && page && matches!(self.base.host.as_str(), "www.youtube.com" | "youtube.com") { let t = format!("ytd-rich-grid-renderer{{--ytd-rich-grid-items-per-row:{}!important}}", c.row); let s = old.iter().find(|x| x.0 == t).map(|x| x.1.clone()).unwrap_or_else(|| Rc::new(Sheet::parse(&t))); list.push(s.clone()); c.adopted.push((t, s)); }
-        c.own = own; self.css = c; if same(&list, &self.sheets) && sets.len() == self.sets.len() && sets.iter().zip(&self.sets).all(|(a, b)| same(a, b)) { let new = of != self.of; self.of = of; if new { self.touch(); } return new; } self.sets = sets; self.of = of; self.set_sheets(list); true
+        c.own = own; self.css = c; if same(&list, &self.sheets) && sets.len() == self.sets.len() && sets.iter().zip(&self.sets).all(|(a, b)| same(a, b)) { let new = of != self.of; self.of = of; if new { self.touch(); } return new; } if of == self.of && sets.len() == self.sets.len() && sets.iter().zip(&self.sets).all(|(a, b)| same(a, b)) { self.trade(list); return true; } self.sets = sets; self.of = of; self.set_sheets(list); true
     }
     fn styler(&mut self) -> &[Styler] { if self.styler.is_none() { let _p = crate::perf("правила"); self.anew = true; let v = std::iter::once(&self.sheets).chain(&self.sets).map(|l| { let mut st = Styler::new(self.env); for s in l { st.add(s, 1); } st }).collect(); self.styler = Some(v); } self.styler.as_ref().unwrap() }
     /// Курсор (0), нажатие (1) или фокус (2) перешли на другой узел
@@ -128,10 +137,12 @@ impl View {
     pub fn hovers(&mut self) -> bool { self.styler().iter().any(|s| s.hovers()) }
     fn styles(&mut self, d: &Dom) -> &Styles {
         let v = (d.ver, self.sver);
-        if self.styles.as_ref().map(|s| s.0) != Some(v) || !self.fit.is_empty() {
+        if self.styles.as_ref().map(|s| s.0) != Some(v) || !self.fit.is_empty() || !self.swap.is_empty() {
             self.styler(); let _p = crate::perf("стили");
+            // Что изменилось в документе, спрашиваем до смены имён в правилах: записи делались по прежним
+            let swap = std::mem::take(&mut self.swap); let since = self.styles.as_ref().filter(|s| (!self.anew || !swap.is_empty()) && s.0.1 == v.1).and_then(|s| d.since(s.0.0));
             let all = self.styler.as_ref().unwrap(); if self.anew { let mut s = Sens::default(); for a in all { let b = &a.sens; s.seen.extend(&b.seen); s.far.extend(&b.far); for (k, v) in &b.deep { s.deep.entry(*k).or_default().extend(v); } s.has.extend(&b.has); s.empty |= b.empty; s.rules.extend(b.rules.iter().cloned()); } s.loose = s.rules.iter().any(|r| r.loose); d.resens(s); }
-            let fit = std::mem::take(&mut self.fit); let f = &self.fonts; let fam = |l: &[String]| f.resolve(l); let part = self.styles.as_ref().filter(|s| !self.anew && s.0.1 == v.1).and_then(|s| Some((s, { let mut l = d.since(s.0.0)?; if !fit.is_empty() { l.extend(sized(all, &self.of, d, &s.1, &fit)); } l }))).and_then(|(s, r)| patch(all, &self.of, d, &fam, self.motions.plain(&s.1), r));
+            let fit = std::mem::take(&mut self.fit); let f = &self.fonts; let fam = |l: &[String]| f.resolve(l); let part = self.styles.as_ref().and_then(|s| Some((s, { let mut l = since?; if !swap.is_empty() { l.extend(touched(&swap, self.env, d, &s.1)); } if !fit.is_empty() { l.extend(sized(all, &self.of, d, &s.1, &fit)); } l }))).and_then(|(s, r)| patch(all, &self.of, d, &fam, self.motions.plain(&s.1), r));
             // Ничего не поменялось на вид: прежняя раскладка годится
             let state = self.styles.as_ref().is_some_and(|s| d.only_state(s.0.0)); let calm = state && part.as_ref().is_some_and(|p| !p.1); if !state { self.shift = d.ver; }
             let mut s = part.map(|p| p.0).unwrap_or_else(|| { let _p = crate::perf("стили целиком"); compute(all, &self.of, d, &fam) });
@@ -345,6 +356,12 @@ mod tests {
         for (x, y) in a.frags.iter().zip(&b.frags) { let g = |f: &Frag| match f { Frag::Text { x, y, w, h, text, node, .. } => (*x, *y, *w, *h, text.to_string(), *node), Frag::Bg { x, y, w, h, node, .. } => (*x, *y, *w, *h, String::new(), *node) }; let (x, y) = (g(x), g(y)); if x.4 != y.4 || x.5 != y.5 || [x.0 - y.0, x.1 - y.1, x.2 - y.2, x.3 - y.3].iter().any(|d| d.abs() > 0.02) { return e(format!("текст {way:?}: {x:?} / {y:?}")); } }
         for (x, y) in a.ch.iter().zip(&b.ch) { cmp(x, y, way)?; } way.pop(); Ok(())
     }
+    /// Строчное содержимое display:table складывается в одну ячейку, а не в столбцы
+    #[test] fn table_of_text() {
+        let mut v = View::new(Fonts::new().unwrap(), Env { vw: 300.0, vh: 500.0, dark: false, js: true }); v.set_sheets(vec![Rc::new(Sheet::parse("body{margin:0}p{display:table;margin:0}span{display:inline-block}"))]);
+        let d = crate::html::parse("<body><p>one two three four five <span id=a>six seven</span> eight nine ten eleven <a href=x>twelve</a> thirteen fourteen</p></body>"); v.layout(&d);
+        fn cells(b: &LBox) -> usize { (b.disp == Display::Cell) as usize + b.ch.iter().map(cells).sum::<usize>() } let r = v.boxes.as_ref().unwrap().1.as_ref().unwrap(); assert_eq!(cells(r), 1); fn wide(b: &LBox) -> f32 { b.ch.iter().map(wide).fold(b.w, f32::max) } assert!(wide(r) <= 300.0);
+    }
     /// Вёрстка с переносом нетронутых блоков обязана совпадать с вёрсткой с нуля
     #[test] fn partial_like_full() {
         let cls: Vec<&str> = CSS.split('}').filter_map(|r| r.split('{').next()?.strip_prefix('.')).map(|c| c.split([':', ' ']).next().unwrap()).collect();
@@ -352,6 +369,7 @@ mod tests {
             let mut seed = k * 7919; let mut rnd = move |n: usize| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed as usize % n };
             let env = Env { vw: 700.0, vh: 500.0, dark: false, js: true }; let mk = || { let mut v = View::new(Fonts::new().unwrap(), env); v.set_sheets(vec![Rc::new(Sheet::parse(CSS))]); v }; let mut out = vec![];
             for _ in 0..T {
+                let pool: Vec<Rc<Sheet>> = [".p{color:blue;margin:3px}", "b,span{padding:2px}", ".f>*{width:30px}", "div .m~*{font-size:19px}", ".rel::before{content:'k'}", ".g:has(b){height:70px}", "@media (min-width:600px){li{border:3px solid}}", "p{display:inline-block!important}", "*{--q:1px}", ".no{display:block}"].iter().map(|s| Rc::new(Sheet::parse(s))).collect();
                 let (mut v, mut w) = (mk(), mk()); let mut d = crate::html::parse("<html><body><div class='rel p'><p>one two</p><span>three</span></div><div class=f><div>a</div><div class=gr>b c d</div></div></body></html>"); v.layout(&d); let body = d.find_tag(0, "body").unwrap();
                 for step in 0..60 {
                     let mut did = vec![]; for _ in 0..1 + rnd(2) {
@@ -365,7 +383,9 @@ mod tests {
                             _ => { let t: Vec<Id> = d.descendants(body).into_iter().filter(|&n| matches!(d.node(n).data, crate::dom::Data::Text(_))).collect(); if !t.is_empty() { let n = t[rnd(t.len())]; did.push(format!("текст {n}")); d.set_text(n, ["q", "a longer line of text that wraps somewhere", "", "mid size"][rnd(4)].into()); } }
                         }
                     }
+                    if rnd(3) == 0 { let mut l = v.sheets.clone(); if l.len() > 1 && rnd(2) == 0 { let i = rnd(l.len()); l.remove(i); } else { let i = if rnd(2) == 0 { l.len() } else { rnd(l.len() + 1) }; l.insert(i, pool[rnd(pool.len())].clone()); } did.push(format!("таблиц {}", l.len())); w.set_sheets(l.clone()); v.trade(l); }
                     v.layout(&d); w.touch(); w.layout(&d.clone()); let (a, b) = (v.boxes.as_ref().unwrap(), w.boxes.as_ref().unwrap());
+                    let show = |s: &Rc<Style>| { let mut v: Vec<_> = s.vars.iter().map(|x| format!("{x:?}")).collect(); v.sort(); let mut s = (**s).clone(); s.vars = Default::default(); format!("{v:?}{s:?}") }; if step % 8 == 0 { let (x, y) = (&v.styles.as_ref().unwrap().1, &w.styles.as_ref().unwrap().1); for i in 0..y.node.len() { if x.node[i].as_ref().map(show) != y.node[i].as_ref().map(show) { out.push(format!("поток {k}, шаг {step} {did:?}: стиль узла {i}\n{}", html(&d, body))); break; } } }
                     let r = match (&a.1, &b.1) { (Some(x), Some(y)) => cmp(x, y, &mut vec![]), (None, None) => Ok(()), _ => Err("нет корня".into()) }; if let Err(e) = r { out.push(format!("поток {k}, шаг {step} {did:?}: {e}\n{}", html(&d, body))); break; }
                 }
             } out }) }).collect::<Vec<_>>().into_iter().flat_map(|h| h.join().unwrap()).collect());

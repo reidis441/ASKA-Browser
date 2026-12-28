@@ -8,6 +8,7 @@ pub mod regex;
 pub mod lib;
 pub mod bind;
 pub mod draw;
+pub mod gl;
 pub mod idb;
 pub mod page;
 pub mod work;

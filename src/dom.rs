@@ -81,10 +81,12 @@ impl Dom {
     fn above(&self, n: Id) -> Id { match self.parent(n) { None => n, Some(p) => self.hosts.get(&p).copied().unwrap_or(p) } }
     /// Правила :has: перемена внутри n может поменять вид предка, а с ним — и его соседей
     fn reach(&mut self, n: Id, s: &Sens, hit: impl Fn(&Dom, &HasRule) -> bool) {
-        let l = self.line(Some(n)); if !self.live(n) { let mut m = self.said.borrow_mut(); if !m.is_empty() { for a in l { m.remove(&a); } } return; } let mut top = None;
+        let l = self.line(Some(n)); if !self.live(n) { let mut m = self.said.borrow_mut(); if !m.is_empty() { for a in l { m.remove(&a); for c in self.children(a) { m.remove(c); } } } return; } let mut top = None;
         for (k, h) in s.rules.iter().enumerate() { if !(h.loose || hit(self, h)) { continue; }
             // Изменился ли сам ответ :has, выяснится перед пересчётом стилей
             if !h.side { for &a in &l { if h.host.matches(self, a) { self.asks.borrow_mut().push((k as u32, a)); } else if let Some(v) = self.said.borrow_mut().get_mut(&a) { v.retain(|x| x.0 != k as u32); } } continue; }
+            // Условие смотрит на соседей: спросим самих предков и всех, кто стоит рядом с ними
+            let near: Vec<Id> = l.iter().copied().chain(l.iter().flat_map(|&a| self.children(a)).copied()).filter(|&a| self.is_element(a)).take(601).collect(); if near.len() <= 600 { for a in near { if h.host.matches(self, a) { self.asks.borrow_mut().push((k as u32, a)); } else if let Some(v) = self.said.borrow_mut().get_mut(&a) { v.retain(|x| x.0 != k as u32); } } continue; }
             if let Some(i) = l.iter().rposition(|&a| h.host.matches(self, a) || h.side && self.children(a).iter().any(|&c| h.host.matches(self, c))) { top = top.max(Some(i)); } }
         if let Some(i) = top { let r = self.above(l[i]); self.hit(r); }
     }
@@ -92,7 +94,7 @@ impl Dom {
     pub fn alter(&mut self, n: Id, m: &[u32], s: &Sens, own: bool) { let far = m.iter().any(|x| s.far.contains(x)); if !own { self.alter_at(n, m, s, far, DEEP, &[0]); return; } let mut a: Vec<u32> = m.iter().filter_map(|x| s.deep.get(x)).flatten().copied().collect(); a.sort_unstable(); a.dedup(); self.alter_at(n, m, s, far, OWN, &a); }
     /// Перемена на n касается его самого (k) и потомков с именами из a. Их ищем сразу: обычно это единицы, а вся ветка — тысячи узлов
     fn aim(&mut self, n: Id, k: u8, a: &[u32]) {
-        if k == DEEP || a.contains(&0) { return self.mark(n, DEEP); } let l = if a.is_empty() { Some(vec![]) } else { let mut l = vec![]; self.aimed(n, a, &mut l); (l.len() <= 400).then_some(l) }; match l { Some(l) => { self.mark(n, k); for c in l { self.mark(c, k); } } None => self.mark(n, DEEP) } }
+        if k == DEEP || a.contains(&0) { return self.mark(n, DEEP); } let l = if a.is_empty() { Some(vec![]) } else { let mut l = vec![]; self.aimed(n, a, &mut l); (l.len() <= 1200).then_some(l) }; match l { Some(l) => { self.mark(n, k); for c in l { self.mark(c, k); } } None => self.mark(n, DEEP) } }
     /// Потомки с именами из a
     pub fn aimed(&self, n: Id, a: &[u32], o: &mut Vec<Id>) {
         let any = a.contains(&0); let mut w = vec![n]; while let Some(x) = w.pop() { if x != n && self.is_element(x) && (any || self.named(x, a)) { o.push(x); } w.extend(&self.nodes[x as usize].children); if !self.hosts.is_empty() { if let Some(r) = self.shadow.get(&x) { w.push(r.0); } } } }
@@ -106,7 +108,7 @@ impl Dom {
     fn settle(&self) -> Vec<(Id, u8)> {
         let mut q = std::mem::take(&mut *self.asks.borrow_mut()); if q.is_empty() { return vec![]; } let _p = crate::perf("вопросы :has"); q.sort_unstable(); q.dedup(); let s = self.sens.borrow().clone(); let mut o = vec![]; let mut m = self.said.borrow_mut();
         for (k, a) in q { let Some(h) = s.rules.get(k as usize) else { continue }; if !self.is_element(a) { continue; } let new = h.test.matches(self, a); let v = m.entry(a).or_default(); match v.iter_mut().find(|x| x.0 == k) { Some(x) if x.1 == new => continue, Some(x) => x.1 = new, None => v.push((k, new)) }
-            if h.far { o.push((self.above(a), DEEP)); } else if !h.deep { o.push((a, OWN)); } else { let mut l = vec![]; if h.aim != 0 { self.aimed(a, &[h.aim], &mut l); } match (h.aim != 0 && l.len() <= 400).then_some(l) { Some(l) => { o.push((a, OWN)); o.extend(l.into_iter().map(|c| (c, OWN))); } None => o.push((a, DEEP)) } } } o
+            if h.far { o.push((self.above(a), DEEP)); } else if !h.deep { o.push((a, OWN)); } else { let mut l = vec![]; if h.aim != 0 { self.aimed(a, &[h.aim], &mut l); } match (h.aim != 0 && l.len() <= 1200).then_some(l) { Some(l) => { o.push((a, OWN)); o.extend(l.into_iter().map(|c| (c, OWN))); } None => o.push((a, DEEP)) } } } o
     }
     /// Правила страницы сменились
     pub fn resens(&self, s: Sens) { self.asks.borrow_mut().clear(); self.said.borrow_mut().clear(); *self.sens.borrow_mut() = Arc::new(s); }
