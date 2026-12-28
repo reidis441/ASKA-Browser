@@ -3,6 +3,7 @@
 mod app;
 mod draw;
 mod input;
+mod who;
 use app::*;
 use std::cell::RefCell;
 use windows::core::*;
@@ -35,6 +36,7 @@ fn act(a: WinAct) {
             WinAct::Capture(false) => { let _ = ReleaseCapture(); }
             WinAct::Title(t) => { let _ = SetWindowTextW(h, &HSTRING::from(t)); }
             WinAct::PickDir => { if let Some(d) = pick_dir(h) { with(|a| a.set_dir(d)); } }
+            WinAct::File(k, save) => { if let Some(p) = pick_file(h, k, save) { with(|a| a.file(k, save, &p)); } }
             WinAct::Restart => { let _ = std::process::Command::new(aska::update::exe()).args(["--wait", "--restore"]).spawn(); let _ = DestroyWindow(h); }
         }
     }
@@ -44,6 +46,19 @@ unsafe fn pick_dir(h: HWND) -> Option<std::path::PathBuf> {
     let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
     d.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
     let _ = d.SetTitle(w!("Папка для загрузок"));
+    d.Show(h).ok()?;
+    let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as _)); s.map(Into::into)
+}
+/// Выбор файла для переноса: k — «marks» (закладки, HTML) или «pass» (пароли, CSV)
+unsafe fn pick_file(h: HWND, k: &str, save: bool) -> Option<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, *};
+    // При проверках системных окон не показываем: файл лежит в папке данных
+    #[cfg(lab)] if test() { return Some(aska::store::dir().join(if k == "marks" { "move.html" } else { "move.csv" })); }
+    let d: IFileDialog = if save { CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?.cast().ok()? } else { CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?.cast().ok()? };
+    d.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | if save { FOS_OVERWRITEPROMPT } else { FOS_FILEMUSTEXIST }).ok()?;
+    let (n, f, ext, name) = if k == "marks" { (w!("Закладки (HTML)"), w!("*.html;*.htm"), w!("html"), w!("Закладки ASKA.html")) } else { (w!("Пароли (CSV)"), w!("*.csv"), w!("csv"), w!("Пароли ASKA.csv")) };
+    let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: n, pszSpec: f }, COMDLG_FILTERSPEC { pszName: w!("Все файлы"), pszSpec: w!("*.*") }]); let _ = d.SetDefaultExtension(ext); if save { let _ = d.SetFileName(name); }
     d.Show(h).ok()?;
     let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
     let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as _)); s.map(Into::into)
@@ -198,11 +213,14 @@ fn main() -> Result<()> {
         APP.with(|s| *s.borrow_mut() = Some(a));
         with(|a| a.frame());
         let _ = ShowWindow(h, if test() { SW_SHOWNOACTIVATE } else if max { SW_SHOWMAXIMIZED } else { SW_SHOW });
+        // Обычный сон Windows округляет до 15,6 мс: для плавных кадров нужен точный таймер
+        let tick = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok();
         let mut m = MSG::default();
         loop {
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { if m.message == WM_QUIT { APP.with(|s| *s.borrow_mut() = None); return Ok(()); } let _ = TranslateMessage(&m); DispatchMessageW(&m); }
-            let w = with(|a| a.pump()).unwrap_or(50);
-            if w > 0 { MsgWaitForMultipleObjectsEx(None, w, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
+            let w = with(|a| a.pump()).unwrap_or(50_000);
+            if let (Some(t), 1..=30_000) = (tick, w) { let at = -(w as i64 * 10); if SetWaitableTimer(t, &at, 0, None, None, false).is_ok() { MsgWaitForMultipleObjectsEx(Some(&[t]), 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE); continue; } }
+            if w > 0 { MsgWaitForMultipleObjectsEx(None, w.div_ceil(1000).min(u32::MAX as u64 - 1) as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
         }
     }
 }

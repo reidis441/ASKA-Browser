@@ -33,8 +33,8 @@ pub const ENGINES: [(&str, &str, &str); 4] = [
 ];
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Cfg { pub engine: usize, pub dark: bool, pub block: bool, pub images: bool, pub js: bool, pub history: bool, pub session: bool, pub art: bool, pub clock: bool, pub tiles: bool, pub updates: bool, pub passwords: bool, pub dir: PathBuf, pub win: Option<(i32, i32, i32, i32, bool)> }
-impl Default for Cfg { fn default() -> Self { Cfg { engine: 0, dark: true, block: true, images: true, js: true, history: true, session: false, art: true, clock: true, tiles: true, updates: true, passwords: true, dir: known(&FOLDERID_Downloads), win: None } } }
+pub struct Cfg { pub engine: usize, pub dark: bool, pub block: bool, pub images: bool, pub js: bool, pub history: bool, pub session: bool, pub art: bool, pub clock: bool, pub tiles: bool, pub updates: bool, pub passwords: bool, pub hello: bool, pub sites: bool, pub dir: PathBuf, pub win: Option<(i32, i32, i32, i32, bool)> }
+impl Default for Cfg { fn default() -> Self { Cfg { engine: 0, dark: true, block: true, images: true, js: true, history: true, session: false, art: true, clock: true, tiles: true, updates: true, passwords: true, hello: true, sites: true, dir: known(&FOLDERID_Downloads), win: None } } }
 impl Cfg {
     pub fn load() -> Cfg {
         let mut c = Cfg::default();
@@ -47,11 +47,11 @@ impl Cfg {
         }
         c
     }
-    pub fn flag(&mut self, k: &str) -> Option<&mut bool> { Some(match k { "dark" => &mut self.dark, "block" => &mut self.block, "images" => &mut self.images, "js" => &mut self.js, "history" => &mut self.history, "session" => &mut self.session, "art" => &mut self.art, "clock" => &mut self.clock, "tiles" => &mut self.tiles, "passwords" => &mut self.passwords, "updates" => &mut self.updates, _ => return None }) }
+    pub fn flag(&mut self, k: &str) -> Option<&mut bool> { Some(match k { "dark" => &mut self.dark, "block" => &mut self.block, "images" => &mut self.images, "js" => &mut self.js, "history" => &mut self.history, "session" => &mut self.session, "art" => &mut self.art, "clock" => &mut self.clock, "tiles" => &mut self.tiles, "passwords" => &mut self.passwords, "updates" => &mut self.updates, "sites" => &mut self.sites, "hello" => &mut self.hello, _ => return None }) }
     pub fn save(&self) {
         let mut c = self.clone();
         let mut o = format!("engine={}\ndir={}\n", self.engine, self.dir.display());
-        for k in ["dark", "block", "images", "js", "history", "session", "art", "clock", "tiles", "updates", "passwords"] { o += &format!("{k}={}\n", *c.flag(k).unwrap() as u8); }
+        for k in ["dark", "block", "images", "js", "history", "session", "art", "clock", "tiles", "updates", "passwords", "hello", "sites"] { o += &format!("{k}={}\n", *c.flag(k).unwrap() as u8); }
         if let Some(w) = self.win { o += &format!("win={},{},{},{},{}\n", w.0, w.1, w.2, w.3, w.4 as u8); }
         write("settings.txt", o.as_bytes());
     }
@@ -93,6 +93,8 @@ impl Store {
         keep("bookmarks.dat", &dump(&self.marks));
         !had
     }
+    /// Закладки из файла: сколько добавлено, сколько уже было
+    pub fn take_marks(&mut self, l: Vec<Rec>) -> (usize, usize) { let (n, all) = (self.marks.len(), l.len()); let mut had: std::collections::HashSet<String> = self.marks.iter().map(|r| r.url.clone()).collect(); for r in l { if had.insert(r.url.clone()) { self.marks.push(r); } } let add = self.marks.len() - n; if add > 0 { keep("bookmarks.dat", &dump(&self.marks)); } (add, all - add) }
     pub fn save_tiles(&self) { keep("tiles.dat", &if self.tiles.is_empty() { "\n".into() } else { dump(&self.tiles) }); }
     pub fn save_notes(&mut self, s: &str) { self.notes = s.into(); keep("notes.dat", s); }
     pub fn suggest(&self, q: &str) -> Vec<(String, String, bool)> {

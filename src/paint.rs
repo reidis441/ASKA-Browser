@@ -30,7 +30,8 @@ pub enum Item {
     Path { d: Arc<str>, m: M, fill: Option<Color>, stroke: Option<Color>, sw: f32, evenodd: bool },
     Caret { r: R, c: Color }, /// встроенная страница и её прокрутка
     Frame { r: R, list: Arc<List>, sy: f32 }, /// видео: кадры приходят отдельно
-    Video { r: R, dest: R, id: u64, rad: [f32; 4] },
+    Video { r: R, dest: R, id: u64, rad: [f32; 4] }, /// backdrop-filter: размыть уже нарисованное под блоком
+    Frost { r: R, blur: f32, rad: [f32; 4] },
 }
 #[derive(Clone, Debug)]
 pub struct DItem { pub y0: f32, pub y1: f32, pub clip: u32, /// 0 — едет со страницей, 1 — закреплён в окне, дальше — «липкие» блоки List::sticks
@@ -51,13 +52,16 @@ pub struct List { /// скриптам нужны события мыши, дв�
     pub js: bool, /// у страницы нет своего фона
     pub clear: bool, /// места встроенных страниц: узел, рамка, клип, слой
     pub frames: Vec<(Id, R, u32, u16)>, pub moves: bool, pub keys: bool, /// колесо: 1 — страница слушает, 2 — и может отменить прокрутку
-    pub wheel: u8, /// рамки узлов для поиска элемента под курсором
+    pub wheel: u8, /// места блоков, которые могут отменить прокрутку: рамка в окне прокрутки и слой
+    pub grabs: Vec<(R, u16)>, /// рамки узлов для поиска элемента под курсором
     pub boxes: Vec<(R, u32, u16, Id)>, pub sticks: Vec<Stick>, pub areas: Vec<Area>, pub vh: f32, pub items: Vec<DItem>, pub clips: Vec<(R, f32)>, pub hits: Vec<Hit>, pub w: f32, pub h: f32, pub bg: Color, pub anchors: HashMap<String, f32> }
 
 pub fn off(sticks: &[Stick], vh: f32, layer: u16, sy: f32) -> f32 {
     match layer { 0 => sy, 1 => 0.0, k => { let Some(s) = sticks.get(k as usize - 2) else { return sy }; let mut d = 0f32; if let Some(b) = s.bottom { d = d.min(sy + vh - b - s.h - s.y); } if let Some(t) = s.top { d = d.max(sy + t - s.y); } sy - d.clamp(-s.up, s.down) } }
 }
 impl List {
+    /// Надо ли спросить страницу, прежде чем крутить колесом в этой точке
+    pub fn grabbed(&self, x: f32, y: f32, sy: f32) -> bool { self.wheel == 2 || self.wheel > 0 && self.grabs.iter().any(|(r, l)| r.has(x, y + self.off(*l, sy))) }
     /// Прокрутка, с которой рисуется слой
     pub fn off(&self, layer: u16, sy: f32) -> f32 { off(&self.sticks, self.vh, layer, sy) }
     /// Самый верхний прокручиваемый блок под точкой, которому есть куда ехать
@@ -229,6 +233,7 @@ impl<'a> Painter<'a> {
             let q = R::new(r.x + s.x - s.spread, r.y + s.y - s.spread, r.w + 2.0 * s.spread, r.h + 2.0 * s.spread);
             self.push(q.y - s.blur, q.y + q.h + s.blur, pc, Item::Shadow { r: q, cut: r, c: s.color, rad: rad[0] + s.spread.max(0.0), blur: s.blur });
         }
+        if st.frost > 0.0 { self.push(r.y, r.y + r.h, pc, Item::Frost { r, blur: st.frost, rad }); }
         if let Some(m) = &st.mask {
             if m.is_empty() { return; } // тонкая рамка через вычитание масок
             // Иконка через mask-image: рисуем контур цветом фона

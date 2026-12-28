@@ -36,13 +36,17 @@ impl App {
     /// Точка окна → координаты страницы (без прокрутки)
     fn local(&self, p: (f32, f32)) -> (f32, f32) { let z = self.tab().zoom; (p.0 / z, (p.1 - self.top()) / z) }
     pub fn hover_page(&mut self, p: (f32, f32)) {
+        self.under(p);
+        let on = self.hover == Hot::Page && self.menu.is_none() || self.held; let k = if on { Mouse::Move } else { Mouse::Leave };
+        if (on || self.inside) && self.tab().list.as_ref().is_some_and(|l| l.moves || l.js && self.held) { self.inside = on; let m = if self.held { 16 } else { 0 }; self.tell(k, p, 0, m, 1); }
+    }
+    /// Что под курсором, без сообщения странице
+    pub fn under(&mut self, p: (f32, f32)) {
         let old = self.phit;
         self.phit = None;
         let (x, y) = self.local(p); let t = self.tab();
         if self.hover == Hot::Page && !t.stale { if let Some(l) = &t.list { self.phit = l.hits.iter().rposition(|h| { let q = y + l.off(h.layer, t.sy); h.r.has(x, q) && l.clips.get(h.clip as usize).is_none_or(|c| c.0.has(x, q)) }); } }
         if self.phit != old { self.dirty = true; }
-        let on = self.hover == Hot::Page && self.menu.is_none() || self.held; let k = if on { Mouse::Move } else { Mouse::Leave };
-        if (on || self.inside) && self.tab().list.as_ref().is_some_and(|l| l.moves || l.js && self.held) { self.inside = on; let m = if self.held { 16 } else { 0 }; self.tell(k, p, 0, m, 1); }
     }
     /// Событие мыши для страницы со скриптами
     fn tell(&self, k: Mouse, p: (f32, f32), b: u8, m: u8, n: u32) { let (x, y) = self.local(p); if let (Some(e), true) = (&self.tab().eng, self.held || self.tab().scripted || matches!(k, Mouse::Move | Mouse::Leave)) { e.send(Cmd::Mouse(k, x, y, b, m, n)); } }
@@ -124,12 +128,12 @@ impl App {
     pub fn click(&mut self, h: Hot, m: Mods) {
         let r = self.hots.iter().rev().find(|q| q.0 == h).map(|q| q.1).unwrap_or_default();
         match h {
-            Hot::TabX(id) => self.close(id), Hot::NewTab => self.run(Do::New), Hot::Ver => self.upgrade(), Hot::Gear => self.page("settings"),
+            Hot::TabX(id) => self.close(id), Hot::NewTab => self.run(Do::New), Hot::Ver => self.news(), Hot::Gear => self.page("settings"),
             Hot::Theme => { self.cfg.dark = !self.cfg.dark; self.applied("dark"); self.say(if self.cfg.dark { "Тёмная тема" } else { "Светлая тема" }); }
             Hot::Min => self.acts.push(WinAct::Min), Hot::Max => self.acts.push(WinAct::Max), Hot::Close => self.acts.push(WinAct::Close),
             Hot::Back => self.hist_step(-1), Hot::Fwd => self.hist_step(1), Hot::Reload => self.reload(), Hot::Home => { let i = self.cur; self.internal(i, Url::parse("aska://start").unwrap(), Nav::New); }
             Hot::Star => self.run(Do::Mark), Hot::Dl => self.page("downloads"), Hot::Marks | Hot::MarksB => self.page("bookmarks"), Hot::Hist => self.page("history"), Hot::NotesB => self.page("notes"),
-            Hot::Shield => { self.cfg.block = !self.cfg.block; self.applied("block"); let s = if self.cfg.block { "Защита от трекеров включена, обновите страницу" } else { "Защита от трекеров выключена, обновите страницу" }; self.say(s); }
+            Hot::Shield => self.shield_menu(r),
             Hot::Menu => self.main_menu(r), Hot::Tune => { let f = |t: &str, k: &'static str, on| Mi { on: Some(on), ..mi(t, "", Do::Flag(k)) }; let v = vec![f("Анимация", "art", self.cfg.art), f("Часы", "clock", self.cfg.clock), f("Плитки сайтов", "tiles", self.cfg.tiles), Mi { sep: true, ..mi("Все настройки", "", Do::Page("settings")) }]; self.open_menu(v, r.x + r.w, r.y - 8.0, true, h); if let Some(m) = &mut self.menu { m.up = true; } }
             Hot::Engine => { let v = ENGINES.iter().enumerate().map(|(i, e)| Mi { on: Some(i == self.cfg.engine), ..mi(e.0, "", Do::Engine(i)) }).collect(); self.open_menu(v, r.x, r.y + r.h + 8.0, false, h); }
             Hot::Go => { let s = self.ed[1].text(); self.enter(&s, m.ctrl); }
@@ -163,9 +167,17 @@ impl App {
     fn main_menu(&mut self, r: R) {
         let s = |m: Mi| Mi { sep: true, ..m };
         let z = format!("Масштаб: {:.0}%", self.tab().zoom * 100.0);
-        let mut v = vec![mi("Новая вкладка", "Ctrl+T", Do::New), mi("Вернуть закрытую вкладку", "Ctrl+Shift+T", Do::Reopen), s(mi("Загрузки", "Ctrl+J", Do::Page("downloads"))), mi("История", "Ctrl+H", Do::Page("history")), mi("Закладки", "Ctrl+Shift+O", Do::Page("bookmarks")), mi("Заметки", "", Do::Page("notes")), mi("Пароли", "", Do::Page("passwords")), s(mi("Найти на странице", "Ctrl+F", Do::Find)), mi("Крупнее", "Ctrl +", Do::Zoom(1)), mi("Мельче", "Ctrl −", Do::Zoom(-1)), mi(&z, "Ctrl+0", Do::Zoom(0)), s(mi("Проверить обновления", "", Do::Update)), mi("Настройки", "", Do::Page("settings")), mi("Сообщить об ошибке", "", Do::Bugs), s(mi("Закрыть ASKA", "Alt+F4", Do::Quit))];
+        let mut v = vec![mi("Новая вкладка", "Ctrl+T", Do::New), mi("Вернуть закрытую вкладку", "Ctrl+Shift+T", Do::Reopen), s(mi("Загрузки", "Ctrl+J", Do::Page("downloads"))), mi("История", "Ctrl+H", Do::Page("history")), mi("Закладки", "Ctrl+Shift+O", Do::Page("bookmarks")), mi("Заметки", "", Do::Page("notes")), mi("Пароли", "", Do::Page("passwords")), s(mi("Найти на странице", "Ctrl+F", Do::Find)), mi("Крупнее", "Ctrl +", Do::Zoom(1)), mi("Мельче", "Ctrl −", Do::Zoom(-1)), mi(&z, "Ctrl+0", Do::Zoom(0)), s(mi("Центр обновлений", "", Do::Update)), mi("Настройки", "", Do::Page("settings")), mi("Сообщить об ошибке", "", Do::Bugs), s(mi("Закрыть ASKA", "Alt+F4", Do::Quit))];
         if self.closed.is_empty() { v.remove(1); }
         self.open_menu(v, r.x + r.w, r.y + r.h + 6.0, true, Hot::Menu);
+    }
+    /// Щит: что заблокировано, выключатель и данные открытого сайта
+    fn shield_menu(&mut self, r: R) {
+        let (n, web, on) = (self.tab().blocked, self.tab().url.is_web(), self.cfg.block);
+        let t = if !on { "Реклама и трекеры не блокируются".into() } else if !web { "Блокирует рекламу и слежку на сайтах".into() } else if n == 0 { "На этой странице блокировать нечего".into() } else { format!("Заблокировано на странице: {n}") };
+        let mut v = vec![mi(&t, "", Do::None), Mi { sep: true, on: Some(on), ..mi("Блокировать рекламу и трекеры", "", Do::Flag("block")) }];
+        if web { v.push(Mi { sep: true, ..mi("Стереть данные этого сайта", "", Do::ClearSite) }); }
+        self.open_menu(v, r.x + r.w, r.y + r.h + 6.0, true, Hot::Shield);
     }
     /// Ключ в адресной строке: входы и правила открытого сайта
     fn key_menu(&mut self, r: R) {
@@ -207,9 +219,10 @@ impl App {
             Do::CloseTab(id) => self.close(id), Do::CloseOthers(id) => { let v: Vec<u64> = self.tabs.iter().map(|t| t.id).filter(|&t| t != id).collect(); for x in v { self.close(x); } }
             Do::Dup(id) => if let Some(t) = self.tabs.iter().find(|t| t.id == id) { let x = t.hist[t.at].url.clone(); let i = self.add(home, false); if x.host != "start" { self.go(i, x, None, None, false, Nav::New); } },
             Do::Login(l) => { let c = self.cur; self.login(c, l, false); } Do::Rule(k) => if let Some(s) = self.pw_site(self.cur) { let mut u = self.vault.rule(&s); if let Some(b) = u.flag(k) { *b = !*b; } let ok = self.vault.set_rule(&s, u); self.kept(ok); if ok { self.say(match k { "save" => "Предложение сохранить: настройка этого сайта изменена", "hint" => "Подсказка: настройка этого сайта изменена", _ => "Подстановка: настройка этого сайта изменена" }); } },
+            Do::ClearSite => self.clear_site(),
             Do::Bugs => self.click(Hot::Bugs, Mods::default()),
             Do::Invent => { let p = aska::pass::invent(18); self.copy_secret(&p); }
-            Do::Update => self.upgrade(), Do::DelTile(i) => if i < self.st.tiles.len() { self.st.tiles.remove(i); self.st.save_tiles(); }, Do::SearchFor(q) => { let x = self.cfg.search(&q); let i = self.add(home, false); self.go(i, x, None, None, false, Nav::New); }
+            Do::Update => self.news(), Do::DelTile(i) => if i < self.st.tiles.len() { self.st.tiles.remove(i); self.st.save_tiles(); }, Do::SearchFor(q) => { let x = self.cfg.search(&q); let i = self.add(home, false); self.go(i, x, None, None, false, Nav::New); }
         }
         self.dirty = true;
     }
@@ -317,7 +330,7 @@ impl App {
     /// Прокрутка колесом: блок под курсором, а если ему некуда ехать — вся страница
     pub fn roll(&mut self, dx: f32, dy: f32) {
         let (x, y) = self.local(self.mouse); let t = self.tab(); let z = t.zoom;
-        if self.hover == Hot::Page && !t.stale { if let (Some(l), Some(e)) = (&t.list, &t.eng) { if l.wheel > 0 { e.send(Cmd::Roll(x, y, dx / z, dy / z, 0)); if l.wheel == 2 { return; } } if let Some(a) = l.area(x, y, t.sy, dx, dy) { e.send(Cmd::Wheel(a.node, dx / z, dy / z)); return; } } }
+        if self.hover == Hot::Page && !t.stale { if let (Some(l), Some(e)) = (&t.list, &t.eng) { if l.wheel > 0 { e.send(Cmd::Roll(x, y, dx / z, dy / z, 0)); if l.grabbed(x, y, t.sy) { let own = l.area(x, y, t.sy, dx, dy).is_some(); let t = self.tabm(); if t.rolls.len() < 1000 { t.rolls.push_back((Instant::now(), if own { 0.0 } else { dy }, false)); } return; } } if let Some(a) = l.area(x, y, t.sy, dx, dy) { e.send(Cmd::Wheel(a.node, dx / z, dy / z)); return; } } }
         if dy != 0.0 { self.scroll(dy); }
     }
 

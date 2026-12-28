@@ -621,7 +621,7 @@ pub fn supports(q: &str) -> bool {
     let Some((p, v)) = x.split_once(':') else { return false };
     let (p, v) = (p.trim(), v.trim());
     if v.contains("subgrid") || v.contains("lab(") || v.contains("lch") || v.contains("color(") { return false; }
-    matches!(p, "display" | "position" | "gap" | "width" | "height" | "min-width" | "max-width" | "color" | "background" | "background-color" | "margin" | "padding" | "object-fit" | "aspect-ratio" | "flex" | "grid" | "grid-template-columns" | "overflow" | "opacity" | "inset" | "box-shadow") && !(p == "position" && v.contains("sticky"))
+    matches!(p, "display" | "position" | "gap" | "width" | "height" | "min-width" | "max-width" | "color" | "background" | "background-color" | "margin" | "padding" | "object-fit" | "aspect-ratio" | "flex" | "grid" | "grid-template-columns" | "overflow" | "opacity" | "inset" | "box-shadow" | "backdrop-filter" | "-webkit-backdrop-filter") && !(p == "position" && v.contains("sticky"))
         || p.starts_with("--")
 }
 

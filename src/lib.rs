@@ -29,6 +29,7 @@ pub mod update;
 pub mod install;
 pub mod store;
 pub mod pass;
+pub mod moves;
 pub mod pages;
 pub mod jail;
 pub mod wire;

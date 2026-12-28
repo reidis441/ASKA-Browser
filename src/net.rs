@@ -169,11 +169,32 @@ fn once(rq: &Req, u: &Url, post: &Option<(String, Vec<u8>)>) -> std::result::Res
     }
 }
 
-// ---------- Cookies: только в памяти, исчезают при закрытии ----------
+// ---------- Cookies: сеансовые живут до закрытия браузера, остальные хранятся зашифрованными ----------
 
 struct Cookie { name: String, val: String, domain: String, host_only: bool, path: String, secure: bool, http: bool, exp: Option<SystemTime> }
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+static FRESH: AtomicBool = AtomicBool::new(false);
 fn jar() -> &'static Mutex<Vec<Cookie>> { static J: Mutex<Vec<Cookie>> = Mutex::new(Vec::new()); &J }
-pub fn clear_cookies() { jar().lock().unwrap().clear(); }
+pub fn clear_cookies() { jar().lock().unwrap().clear(); FRESH.store(true, Relaxed); }
+/// Стирает cookies сайта вместе с поддоменами
+pub fn clear_site(site: &str) { jar().lock().unwrap().retain(|c| crate::url::site_of(&c.domain) != site); FRESH.store(true, Relaxed); }
+const JAR: &str = "cookies.dat";
+/// Сохранить, если что-то изменилось; on = false — не хранить и стереть прежнее
+pub fn save_cookies(on: bool) {
+    if !on { FRESH.store(true, Relaxed); let _ = std::fs::remove_file(crate::store::dir().join(JAR)); return; } if !FRESH.swap(false, Relaxed) { return; }
+    let s = dump(&jar().lock().unwrap()); if !crate::store::keep(JAR, &s) { FRESH.store(true, Relaxed); }
+}
+pub fn load_cookies() { *jar().lock().unwrap() = undump(&crate::store::secret(JAR)); }
+fn dump(j: &[Cookie]) -> String {
+    use crate::pass::esc; j.iter().filter_map(|c| { let e = c.exp?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs(); Some(format!("{}\t{}\t{}\t{}\t{}{}{}\t{e}\n", esc(&c.name), esc(&c.val), esc(&c.domain), esc(&c.path), c.host_only as u8, c.secure as u8, c.http as u8)) }).collect()
+}
+fn undump(s: &str) -> Vec<Cookie> {
+    let now = SystemTime::now(); s.lines().filter_map(|l| {
+        let p: Vec<String> = l.split('\t').map(crate::url::percent_decode).collect(); if p.len() != 6 || p.iter().any(|x| x.contains(['\r', '\n', '\0'])) { return None; }
+        let f = p[4].clone().into_bytes(); let (3, Ok(e)) = (f.len(), p[5].parse::<u64>()) else { return None }; let exp = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(e)).filter(|e| *e > now)?;
+        let mut p = p.into_iter(); Some(Cookie { name: p.next()?, val: p.next()?, domain: p.next()?, path: p.next()?, host_only: f[0] == b'1', secure: f[1] == b'1', http: f[2] == b'1', exp: Some(exp) })
+    }).take(3000).collect()
+}
 fn cookies(u: &Url) -> String { cookie_list(u, false) }
 /// document.cookie не видит cookies с пометкой HttpOnly
 pub fn doc_cookies(u: &Url) -> String { if let Some(g) = crate::guest::get() { return g.cookies(u); } if u.is_web() { cookie_list(u, true) } else { String::new() } }
@@ -207,7 +228,7 @@ fn put_cookie(u: &Url, s: &str, doc: bool) {
     if c.secure && u.scheme != "https" { return; }
     if c.name.starts_with("__Secure-") && !c.secure { return; }
     if c.name.starts_with("__Host-") && (!c.secure || !c.host_only || c.path != "/") { return; }
-    let mut j = jar().lock().unwrap();
+    let mut j = jar().lock().unwrap(); if c.exp.is_some() { FRESH.store(true, Relaxed); }
     let old = |x: &Cookie| x.name == c.name && x.domain == c.domain && x.path == c.path; if doc && j.iter().any(|x| x.http && old(x)) { return; }
     j.retain(|x| !(x.name == c.name && x.domain == c.domain && x.path == c.path));
     if c.val.len() < 8192 && c.exp.map(|e| e > SystemTime::now()).unwrap_or(true) { j.push(c); if j.len() > 3000 { j.remove(0); } }
@@ -342,6 +363,14 @@ mod tests {
         assert_eq!(cookies(&Url::parse("https://shop.com.evil.net/").unwrap()), "");
         set_cookie(&u, "t=; Domain=shop.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
         assert_eq!(cookies(&u), "s=1");
+    }
+    #[test] fn cookies_survive_restart() {
+        let u = Url::parse("https://keep.example.net/").unwrap(); set_cookie(&u, "id=a%09;b"); set_cookie(&u, "k=v%25\u{44f}; Max-Age=1000; Secure; HttpOnly; Path=/"); set_cookie(&u, "d=1; Domain=example.net; Max-Age=1000; Path=/");
+        let mine = |c: &Cookie| c.domain.ends_with("example.net"); let v: Vec<Cookie> = undump(&dump(&jar().lock().unwrap())).into_iter().filter(mine).collect();
+        // Сеансовая не сохраняется, пометки и значение остаются прежними
+        assert_eq!(v.len(), 2); let k = v.iter().find(|c| c.name == "k").unwrap(); assert_eq!((k.val.as_str(), k.host_only, k.secure, k.http), ("v%25\u{44f}", true, true, true)); assert!(!v.iter().find(|c| c.name == "d").unwrap().host_only);
+        assert!(undump("a\tb\n\nx\ty\tz\t/\t111\t1\nx\ty\tz\t/\t1\t99999999999\nx\ty%0D%0AX: 1\tz\t/\t111\t99999999999").is_empty()); undump("x\ty\tz\t/\t111\t18446744073709551615");
+        clear_site("example.net"); assert!(!jar().lock().unwrap().iter().any(mine));
     }
     #[test] fn script_cookies() {
         let u = Url::parse("https://js.cookies.org/").unwrap(); set_cookie(&u, "sid=1; HttpOnly; Path=/"); set_doc_cookie(&u, "a=2; path=/"); set_doc_cookie(&u, "sid=9; path=/"); set_doc_cookie(&u, "x=1; HttpOnly");

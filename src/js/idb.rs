@@ -1,4 +1,4 @@
-//! IndexedDB: упорядоченные таблицы «ключ → значение» по источникам. Только в памяти, как cookies и localStorage.
+//! IndexedDB: упорядоченные таблицы «ключ → значение» по источникам. Только в памяти.
 use super::bind::dom_err;
 use super::vm::*;
 use crate::wire::Ans;
@@ -14,6 +14,7 @@ struct Db { ver: f64, meta: String, recs: HashMap<u32, BTreeMap<String, String>>
 struct Home { dbs: BTreeMap<String, Db>, size: usize }
 fn all() -> &'static Mutex<HashMap<String, Home>> { static S: OnceLock<Mutex<HashMap<String, Home>>> = OnceLock::new(); S.get_or_init(Default::default) }
 pub fn clear() { all().lock().unwrap().clear(); }
+pub fn clear_site(site: &str) { all().lock().unwrap().retain(|o, _| crate::url::Url::parse(o).is_none_or(|u| u.site() != site)); }
 
 /// Действие, база, таблица и его данные. 0 — список баз, 1 — описание базы, 2 — записать описание, 3 — удалить базу, 4 — взять, 5 — положить (вернёт прежнее), 6 — убрать, 7 — промежуток [с, до), 8 — сколько в нём, 9 — удалить таблицу
 pub fn call(vm: &mut Vm, a: Args) -> R {

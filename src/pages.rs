@@ -3,6 +3,7 @@ use crate::download::{Dl, State};
 use crate::engine::esc;
 use crate::net::{NetErr, VERSION};
 use crate::pass::Vault;
+use crate::update::{newer, notes as log, Note, Release, LOG};
 use crate::store::*;
 use crate::url::{form_encode, Url};
 use std::fmt::Write;
@@ -24,7 +25,7 @@ textarea{width:100%;height:380px;box-sizing:border-box;background:var(--c);color
 button{padding:9px 20px;border-radius:99px;background:var(--w);color:var(--b);border:0;font:600 14px 'Segoe UI'}
 .h{display:flex;align-items:flex-end;gap:12px;margin-bottom:22px}.tm{width:44px;color:var(--a);font-size:13px;flex:none}
 .i{width:100%;box-sizing:border-box;background:var(--c);color:var(--f);border:1px solid var(--e);border-radius:99px;padding:10px 18px;font:15px 'Segoe UI'}.f{display:flex;gap:10px;align-items:center;margin:10px 0}.f .i{flex:1;min-width:0}
-.s{background:var(--c);border:1px solid var(--l);border-radius:18px;padding:16px 18px;margin:12px 0}.s .f{margin:12px 0 0}.n{font-weight:600}.r{border-top:1px solid var(--l);margin-top:14px;padding-top:4px}.r label{padding:9px 0}pre{white-space:pre-wrap;background:var(--c);border:1px solid var(--l);border-radius:14px;padding:14px 18px;font:13px/1.5 'Segoe UI';color:var(--d)}";
+.s{background:var(--c);border:1px solid var(--l);border-radius:18px;padding:16px 18px;margin:12px 0}.s .f{margin:12px 0 0}.n{font-weight:600}.u{margin:10px 0 2px;padding-left:20px}.u li{margin:5px 0}.r{border-top:1px solid var(--l);margin-top:14px;padding-top:4px}.r label{padding:9px 0}pre{white-space:pre-wrap;background:var(--c);border:1px solid var(--l);border-radius:14px;padding:14px 18px;font:13px/1.5 'Segoe UI';color:var(--d)}";
 fn page(title: &str, body: &str) -> String { format!("<!doctype html><title>{0}</title><style>{CSS}</style><body>{body}", esc(title)) }
 fn head(t: &str, sub: &str, act: &str) -> String { format!("<div class=h><div class=g><h1>{t}</h1><p class=dim>{sub}</p></div>{act}</div>") }
 
@@ -68,7 +69,7 @@ pub fn history(s: &Store, key: &str, q: &str) -> String {
     page("История", &o)
 }
 pub fn bookmarks(s: &Store, key: &str) -> String {
-    let mut o = head("Закладки", "Добавить открытую страницу: звёздочка в адресной строке или Ctrl+D", "");
+    let mut o = head("Закладки", "Добавить открытую страницу: звёздочка в адресной строке или Ctrl+D", &format!("<a class=b href='aska://do/{key}/marks-in'>Импорт</a><a class=b href='aska://do/{key}/marks-out'>Экспорт</a>"));
     if s.marks.is_empty() { o += "<div class=e>Закладок пока нет</div>"; }
     for r in s.marks.iter().rev() { let _ = write!(o, "<div class=row><a class='g t' href='{0}'>{1}<div class='dim sm t'>{2}</div></a><a class=x href='aska://do/{key}/unmark?u={3}'>✕</a></div>", esc(&r.url), esc(&r.title), esc(&Url::parse(&r.url).map(|u| u.display()).unwrap_or_default()), form_encode(&r.url)); }
     page("Закладки", &o)
@@ -84,14 +85,14 @@ pub fn settings(c: &Cfg, key: &str, upd: &str) -> String {
         let _ = write!(o, "<h2>{t}</h2>");
         for (k, n, d) in l { let on = *c.flag(k).unwrap(); let _ = write!(o, "<form action='aska://do/{key}/set'><input type=hidden name=k value={k}><div class=row><label><span class=g>{n}<div class='dim sm'>{d}</div></span><input type=checkbox name=v{}></label></div></form>", if on { " checked" } else { "" }); }
     };
-    sec(&mut o, "Безопасность и приватность", &[("block", "Блокировать трекеры и рекламу", "Сторонние счётчики не загружаются вовсе: страницы открываются быстрее"), ("history", "Сохранять историю", "Нужна для подсказок в адресной строке"), ("passwords", "Менеджер паролей", "Предлагает сохранить пароль и подставить его при входе. Хранятся зашифрованными на этом компьютере"), ("session", "Открывать прошлые вкладки при запуске", "Адреса хранятся зашифрованными")]);
-    let _ = write!(o, "<div class=row><span class=g>Данные сайтов<div class='dim sm'>Cookie живут только в памяти и исчезают при закрытии браузера</div></span><a class=b href='aska://do/{key}/clear-data'>Очистить сейчас</a></div>");
+    sec(&mut o, "Безопасность и приватность", &[("block", "Блокировать трекеры и рекламу", "Сторонние счётчики не загружаются вовсе: страницы открываются быстрее"), ("history", "Сохранять историю", "Нужна для подсказок в адресной строке"), ("passwords", "Менеджер паролей", "Предлагает сохранить пароль и подставить его при входе. Хранятся зашифрованными на этом компьютере"), ("hello", "Подтверждать показ паролей", "Перед показом и копированием пароля Windows попросит PIN, отпечаток или лицо, если они настроены"), ("sites", "Не выходить из аккаунтов", "Данные сайтов хранятся зашифрованными на этом компьютере. Если выключить, они исчезнут при закрытии браузера"), ("session", "Открывать прошлые вкладки при запуске", "Адреса хранятся зашифрованными")]);
+    let _ = write!(o, "<div class=row><span class=g>Данные сайтов<div class='dim sm'>Входы на сайты, их настройки и cookie. Данные одного сайта стираются в меню щита</div></span><a class=b href='aska://do/{key}/clear-data'>Очистить сейчас</a></div>");
     let _ = write!(o, "<div class=row><span class=g>Пароли<div class='dim sm'>Сохранённые входы и отдельные правила для каждого сайта</div></span><a class=b href='aska://passwords'>Открыть</a></div>");
     sec(&mut o, "Страницы", &[("dark", "Тёмная тема", "Для браузера и сайтов, которые её поддерживают. Выключите — всё станет светлым"), ("images", "Показывать картинки", "Выключите, чтобы сэкономить трафик"), ("js", "Выполнять JavaScript", "Без него страницы открываются быстрее, но часть сайтов не работает. Действует после обновления страницы")]);
     sec(&mut o, "Стартовая страница", &[("art", "Анимация", "Останавливается сама, когда окно не активно"), ("clock", "Часы", "Время и дата в углу"), ("tiles", "Плитки сайтов", "Быстрый доступ под строкой поиска")]);
     let _ = write!(o, "<h2>Загрузки</h2><div class=row><span class=g>Папка<div class='dim sm t'>{}</div></span><a class=b href='aska://do/{key}/pick-dir'>Изменить</a></div>", folder);
     sec(&mut o, "О программе", &[("updates", "Проверять обновления", "Раз в 6 часов на GitHub, больше никуда")]);
-    let _ = write!(o, "<div class=row><span class=g>ASKA {VERSION}<div class='dim sm'>{}</div></span><a class=b href='aska://do/{key}/update'>Проверить</a></div>", esc(upd));
+    let _ = write!(o, "<div class=row><span class=g>ASKA {VERSION}<div class='dim sm'>{}</div></span><a class=b href='aska://updates'>Центр обновлений</a></div>", esc(upd));
     page("Настройки", &o)
 }
 pub fn error(target: &Url, e: &NetErr, key: &str) -> String {
@@ -114,11 +115,25 @@ mod tests { use super::*;
 }
 
 // ---------- Пароли ----------
+/// Центр обновлений. up — состояние словами, new — найденная версия, load — сколько скачано, ready — осталось перезапустить
+pub fn updates(key: &str, up: &str, new: Option<&Release>, load: Option<(u64, u64)>, ready: bool) -> String {
+    let card = |n: &Note, tag: &str| format!("<div class=s><div class=f style='margin:0'><span class=g><span class=n>ASKA {}</span>{}</span><span class='dim sm'>{}</span></div><p class='dim sm'>{}</p><ul class=u>{}</ul></div>", esc(&n.version), if n.title.is_empty() { String::new() } else { format!(" — {}", esc(&n.title)) }, tag, esc(&n.date), n.items.iter().map(|i| format!("<li>{}</li>", esc(i))).collect::<String>());
+    let btn = |c: &str, t: &str, w: &str| format!("<a class='b{w}' href='aska://do/{key}/{c}'>{t}</a>");
+    let mut o = head("Центр обновлений", &format!("У вас ASKA {VERSION}"), "");
+    let (act, bar) = match (load, ready) { (Some((a, b)), _) => (String::new(), format!("<div class=bar><div style='width:{}%'></div></div><div class='dim sm' style='margin-top:6px'>{} из {}</div>", a * 100 / b.max(1), size(a), size(b))), (_, true) => (btn("upgrade", "Перезапустить", " w"), String::new()), _ if new.is_some() => (btn("upgrade", "Обновить", " w"), String::new()), _ => (btn("update", "Проверить", ""), String::new()) };
+    let _ = write!(o, "<div class=row><span class=g>{}{bar}<div class='dim sm'>{}</div></span>{act}</div>", esc(up), if ready { "Открытые вкладки вернутся на место" } else { "Каждое обновление подписано. Файл с неверной подписью ASKA не установит" });
+    let mine = log(LOG);
+    if let Some(r) = new { let l: Vec<&Note> = r.notes.iter().filter(|n| newer(&n.version, VERSION) && !newer(&n.version, &r.version)).collect(); let _ = write!(o, "<h2>Что даст обновление</h2>"); for n in &l { o += &card(n, "Новая"); } if l.is_empty() { let _ = write!(o, "<div class=s>ASKA {}</div>", esc(&r.version)); } }
+    o += "<h2>Сейчас у вас</h2>"; for n in mine.iter().filter(|n| n.version == VERSION) { o += &card(n, "Установлена"); }
+    o += "<h2>Прошлые версии</h2>"; for n in mine.iter().filter(|n| newer(VERSION, &n.version)) { o += &card(n, ""); }
+    page("Центр обновлений", &o)
+}
 fn input(name: &str, val: &str, hint: &str) -> String { format!("<input class=i name={name} value='{}' placeholder='{hint}' autocomplete=off spellcheck=false>", esc(val)) }
 /// q — параметры адреса: q — поиск, show — показанная запись, edit — правка, new — добавление, set — открытые правила сайта
 pub fn passwords(v: &Vault, key: &str, q: &dyn Fn(&str) -> String, on: bool) -> String {
     let (find, set) = (q("q"), q("set")); let num = |k: &str| q(k).parse::<u64>().ok(); let (show, edit) = (num("show"), num("edit"));
-    let mut o = head("Пароли", "Зашифрованы вашей учётной записью Windows и никуда не отправляются", "<a class='b w' href='aska://passwords?new=1'>Добавить</a>");
+    let mut o = head("Пароли", "Зашифрованы вашей учётной записью Windows и никуда не отправляются", "<a class=b href='aska://passwords?move=1'>Перенос</a><a class='b w' href='aska://passwords?new=1'>Добавить</a>");
+    if q("move") == "1" { let _ = write!(o, "<div class=s><div class=n>Перенос паролей</div><p class='dim sm'>Импорт берёт файл CSV, который сохраняют Chrome, Edge, Firefox и менеджеры паролей. Уже сохранённые входы не меняются.</p><p class='dim sm'>Экспорт записывает такой же файл. Он не зашифрован: любой, кто его откроет, увидит все пароли. Удалите его сразу после переноса.</p><div class=f><a class='b w' href='aska://do/{key}/pw-in'>Импорт из файла</a><a class=b href='aska://do/{key}/pw-out'>Экспорт в файл</a><a class=b href='aska://passwords'>Закрыть</a></div></div>"); }
     if !on { let _ = write!(o, "<div class=row><span class=g>Менеджер паролей выключен<div class='dim sm'>Сохранённое на месте, но на сайтах пароли не предлагаются</div></span><a class=b href='aska://settings'>Настройки</a></div>"); }
     if v.broken { o += "<div class=row><span class=g>Файл паролей не читается<div class='dim sm'>Он зашифрован другой учётной записью Windows. ASKA его не изменяет, новые пароли пока не сохраняются</div></span></div>"; }
     if q("new") == "1" { let _ = write!(o, "<form class=s method=post action='aska://do/{key}/pw-add'><div class=n>Новый пароль</div><div class=f>{}</div><div class=f>{}</div><div class=f>{}</div><p class='dim sm'>Пароль уже придуман: случайный и надёжный. Можно вписать свой</p><div class=f><button>Сохранить</button><a class=b href='aska://passwords'>Отмена</a></div></form>", input("s", &q("s"), "Адрес сайта"), input("n", "", "Имя, почта или телефон"), input("p", &crate::pass::invent(18), "Пароль")); }
@@ -132,7 +147,7 @@ pub fn passwords(v: &Vault, key: &str, q: &dyn Fn(&str) -> String, on: bool) -> 
         for p in l {
             let id = p.id; if edit == Some(id) { let _ = write!(o, "<form method=post action='aska://do/{key}/pw-edit'><input type=hidden name=id value={id}><div class=f>{}{}</div><div class=f><button>Сохранить</button><a class=b href='aska://passwords'>Отмена</a><span class=g></span><a class=b href='aska://do/{key}/pw-del?id={id}'>Удалить</a></div></form>", input("n", &p.user, "Имя"), input("p", &p.pass, "Пароль")); continue; }
             let seen = show == Some(id); let user = if p.user.is_empty() { "Без имени" } else { &p.user };
-            let _ = write!(o, "<div class=f><a class='g t' href='aska://do/{key}/pw-name?id={id}'>{}<div class='dim sm t'>{}</div></a><a class=b href='aska://passwords{}'>{}</a><a class=b href='aska://do/{key}/pw-copy?id={id}'>Копировать</a><a class=b href='aska://passwords?edit={id}'>Изменить</a><a class=b href='aska://do/{key}/pw-open?id={id}'>Открыть сайт</a></div>", esc(user), if seen { esc(&p.pass) } else { "••••••••".into() }, if seen { String::new() } else { format!("?show={id}") }, if seen { "Скрыть" } else { "Показать" });
+            let _ = write!(o, "<div class=f><a class='g t' href='aska://do/{key}/pw-name?id={id}'>{}<div class='dim sm t'>{}</div></a><a class=b href='{}'>{}</a><a class=b href='aska://do/{key}/pw-copy?id={id}'>Копировать</a><a class=b href='aska://do/{key}/pw-see?id={id}&k=edit'>Изменить</a><a class=b href='aska://do/{key}/pw-open?id={id}'>Открыть сайт</a></div>", esc(user), if seen { esc(&p.pass) } else { "••••••••".into() }, if seen { "aska://passwords".into() } else { format!("aska://do/{key}/pw-see?id={id}&k=show") }, if seen { "Скрыть" } else { "Показать" });
         }
         if open { o += "<div class=r>"; for (k, n, d, on) in [("save", "Предлагать сохранить пароль", "Вопрос появляется после входа", rule.save), ("hint", "Подсказывать под полем входа", "Пароль попадёт на страницу, только когда вы его выберете", rule.hint), ("auto", "Подставлять сразу при открытии", "Быстрее, но пароль получит любая страница этого сайта с полем входа", rule.auto)] { if k == "auto" && !crate::pass::safe(s) { continue; } let _ = write!(o, "<form action='aska://do/{key}/pw-rule'><input type=hidden name=s value='{}'><input type=hidden name=k value={k}><label><span class=g>{n}<div class='dim sm'>{d}</div></span><input type=checkbox name=v{}></label></form>", esc(s), if on { " checked" } else { "" }); } o += "</div>"; }
         o += "</div>";

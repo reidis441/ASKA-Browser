@@ -50,7 +50,9 @@ impl App {
         let now = Instant::now(); let dt = (now - self.last).as_secs_f32().min(0.05); self.last = now; self.dirty = false;
         self.ui.start(dt, self.mouse);
         // Плавная прокрутка
-        { let t = &mut self.tabs[self.cur]; if t.sy != t.to { t.sy += (t.to - t.sy) * (1.0 - (-dt * 17.0).exp()); if (t.sy - t.to).abs() < 0.4 { t.sy = t.to; } else { self.ui.moving = true; } } if (t.sent - t.sy).abs() >= 1.0 || t.sy == t.to && t.sent != t.sy { t.sent = t.sy; if let Some(e) = &t.eng { e.send(aska::engine::Cmd::Scroll(t.sy)); } let m = self.mouse; self.hover_page(m); } }
+        // Первый кадр после покоя не прыгает, а пока страница едет, рисуем с частотой монитора
+        { let sd = if self.anim { dt } else { dt.min(0.010) }; let go = self.tabs[self.cur].sy != self.tabs[self.cur].to; self.g.interval = if go { 1 } else { (self.hz / 100.0).floor().clamp(1.0, 4.0) as u32 };
+          let t = &mut self.tabs[self.cur]; if t.sy != t.to { t.sy += (t.to - t.sy) * (1.0 - (-sd * 17.0).exp()); if (t.sy - t.to).abs() < 0.4 { t.sy = t.to; } else { self.ui.moving = true; } } if (t.sent - t.sy).abs() >= 1.0 || t.sy == t.to && t.sent != t.sy { t.sent = t.sy; if let Some(e) = &t.eng { e.send(aska::engine::Cmd::Scroll(t.sy)); } let end = t.sy == t.to; let m = self.mouse; if end { self.hover_page(m); } else { self.under(m); } } }
         let v = self.view(); let start = self.tab().start();
         if start {
             if self.cfg.art && self.active { let (mx, my) = self.mouse; let look = if mx < -100.0 { (0.0, 0.0) } else { ((mx / self.w - 0.27) * 1.7, (my / self.hh - 0.45) * 1.8) }; self.art.step(dt, look); }
@@ -213,8 +215,11 @@ impl App {
         if let Some((a, b)) = sel { mark(a, b, if dark { 0x9fb8ffff } else { 0x3b6cffff }, 0.32); }
         for (i, h) in self.fhits.iter().enumerate() { mark(h.0, h.1, if i == self.fcur { 0xff9a2eff } else { 0xffe14dff }, if i == self.fcur { 0.55 } else { 0.38 }); }
         // Подсветка ссылки под курсором перетекает так же, как у кнопок
-        let link = if stale || self.menu.is_some() || self.hover != Hot::Page { None } else { self.phit.and_then(|i| l.hits.get(i)).filter(|h| matches!(h.kind, HitKind::Link(_)) || (matches!(h.kind, HitKind::Node(_)) && !h.edit)).map(|h| { let y = h.r.y - l.off(h.layer, sy); R::new(vz.x + h.r.x - 4.0, vz.y + y - 2.0, h.r.w + 8.0, h.r.h + 4.0) }) };
-        self.ui.glide(&self.g, "links", link.filter(|r| r.h < 160.0), 7.0, self.press == Hot::Page, if dark { 0xffffffff } else { 0x2b4bffff }, 0.075);
+        let mut lr = 7.0; let link = if stale || self.menu.is_some() || self.hover != Hot::Page { None } else { self.phit.and_then(|i| l.hits.get(i)).filter(|h| matches!(h.kind, HitKind::Link(_)) || (matches!(h.kind, HitKind::Node(_)) && !h.edit)).map(|h| l.hits.iter().find(|x| x.kind == h.kind && x.layer == h.layer && x.r.x <= h.r.x + 1.0 && x.r.y <= h.r.y + 1.0 && x.r.x + x.r.w >= h.r.x + h.r.w - 1.0 && x.r.y + x.r.h >= h.r.y + h.r.h - 1.0 && x.r.h < 160.0).unwrap_or(h)).map(|h| {
+            // У кнопки со своим фоном подсветка повторяет её форму
+            let near = |r: &R| (r.x - h.r.x).abs() + (r.y - h.r.y).abs() + (r.w - h.r.w).abs() + (r.h - h.r.h).abs() < 2.0; let own = l.items.iter().find_map(|i| match &i.it { Item::Rect { r, rad, .. } | Item::Gradient { r, rad, .. } | Item::Border { r, rad, .. } if near(r) => Some(rad[0].min(r.w / 2.0).min(r.h / 2.0)), _ => None });
+            let (a, b) = if own.is_some() { (0.0, 0.0) } else { (4.0, 2.0) }; lr = own.unwrap_or(7.0); let y = h.r.y - l.off(h.layer, sy); R::new(vz.x + h.r.x - a, vz.y + y - b, h.r.w + 2.0 * a, h.r.h + 2.0 * b) }) };
+        self.ui.glide(&self.g, "links", link.filter(|r| r.h < 160.0), lr, self.press == Hot::Page, if dark { 0xffffffff } else { 0x2b4bffff }, 0.075);
         self.g.unclip(); self.g.set(root);
         // Полоса прокрутки
         let ch = l.h * z;
@@ -273,7 +278,7 @@ impl App {
 
     // ---------- Всплывающее ----------
     fn draw_status(&mut self, v: R) {
-        let s = if self.hover == Hot::Page && self.menu.is_none() { self.link().map(|l| l.display()) } else { None };
+        let s = if self.hover == Hot::Page && self.menu.is_none() { self.link().filter(|l| l.scheme != "aska").map(|l| l.display()) } else { None };
         let a = self.ui.on("status", s.is_some()); if let Some(s) = &s { self.typed_status(s); }
         if a > 0.0 { let s = self.status(); let w = (self.g.measure(&s, &f().small).0 + 26.0).min(v.w * 0.6); let r = R::new(10.0, v.y + v.h - 36.0 + 6.0 * (1.0 - a), w, 26.0); self.g.fill(r, 13.0, pop(), 0.96 * a); self.g.stroke(r, 13.0, 1.0, ink(), 0.10 * a); self.g.label(&s, R::new(r.x + 13.0, r.y, r.w - 24.0, r.h), &f().small, dim(), a, Al::L); }
     }

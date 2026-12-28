@@ -46,8 +46,8 @@ fn hover_restyles() {
 #[test]
 fn page_takes_drag_and_wheel() {
     let mut step = 0; let mut seen = vec![]; page("<style>body{margin:0}</style><div id=m style='height:200px'></div><div style='height:3000px'></div><script>m.addEventListener('mousedown',e=>e.preventDefault());m.addEventListener('wheel',e=>{e.preventDefault();document.title='w'+e.deltaY})</script>", 10, |e, v| { match v {
-        Ev::List(l) if step == 0 && l.wheel == 2 => { step = 1; e.send(Cmd::Mouse(Mouse::Down, 20.0, 15.0, 0, 0, 1)); } Ev::Held => { seen.push("взято".into()); e.send(Cmd::Roll(20.0, 15.0, 0.0, 120.0, 0)); e.send(Cmd::Roll(20.0, 400.0, 0.0, 60.0, 0)); } Ev::Title(t) => seen.push(t.clone()), Ev::Roll(_, y) => { seen.push(format!("прокрутка {y}")); return seen.len() >= 3; } _ => {} } false });
-    seen.sort(); assert_eq!(seen, ["w120", "взято", "прокрутка 60"]);
+        Ev::List(l) if step == 0 && l.grabbed(20.0, 15.0, 0.0) && !l.grabbed(20.0, 400.0, 0.0) => { step = 1; e.send(Cmd::Mouse(Mouse::Down, 20.0, 15.0, 0, 0, 1)); } Ev::Held => { seen.push("взято".into()); e.send(Cmd::Roll(20.0, 15.0, 0.0, 120.0, 0)); e.send(Cmd::Roll(20.0, 400.0, 0.0, 60.0, 0)); } Ev::Title(t) => seen.push(t.clone()), Ev::Roll(_, y) => { seen.push(format!("прокрутка {y}")); return seen.len() >= 3; } _ => {} } false });
+    seen.sort(); assert_eq!(seen, ["w120", "взято", "прокрутка 0"]);
 }
 /// Страница ушла — её фоновые скрипты тоже; испорченный или бесконечный модуль не роняет вкладку
 #[test]
@@ -118,6 +118,22 @@ fn listeners_and_request_bodies() {
 #[test]
 fn flex_and_images_keep_size() {
     titled("<body style=margin:0><div id=d style='display:flex;flex-direction:column;max-height:200px;width:100px'><div style='height:20px;flex:none'></div><div id=c style='overflow:auto'><p style='height:500px;margin:0'></p></div></div><img id=i style='width:50px;height:40px'><img id=j><button id=b style='height:90px;padding:0;border:0'><i id=t>к</i></button><script>const r=t.getBoundingClientRect(),q=b.getBoundingClientRect();document.title=[d.offsetHeight,c.offsetHeight,c.scrollHeight,i.offsetWidth,i.offsetHeight,j.offsetWidth,Math.abs(r.y+r.height/2-q.y-45)<4].join()</script>", "200,180,500,50,40,0,true");
+}
+
+/// Раскладка, на которой спотыкались YouTube, eBay, Tagesschau и heise
+#[test]
+fn layout_of_real_sites() {
+    titled("<style>body{margin:0;font:16px Arial}*{box-sizing:border-box}</style><div style='display:inline-flex'><i id=a style='width:12px;height:12px;display:flex'><b id=b style='width:24px;display:block'><svg viewBox='0 0 24 24' style='width:100%;height:100%;display:block'></svg></b></i>x</div><div style='width:150px'><svg id=c viewBox='0 0 300 60' style='display:block'></svg></div><div style='width:200px;line-height:10px'><span style='display:inline-block;height:20px;width:50px'></span><p id=d style='float:left;width:100%;margin:0'>z</p></div><div style='display:flex;clear:both'><div style='flex:1;height:44px'><input id=e style='height:100%'></div></div><div style='width:10px'><button id=f style='display:flex;padding:0;border:0;white-space:nowrap'>Длинная кнопка</button></div><div id=g></div><script>g.style.width='calc(100px - 2px';g.style.height='9px';const y=d.getBoundingClientRect().top-d.parentNode.getBoundingClientRect().top;document.title=[b.offsetWidth,c.getBoundingClientRect().width,c.getBoundingClientRect().height,y,e.offsetHeight,f.offsetWidth>60,g.offsetWidth,g.offsetHeight].join()</script>", "12,150,30,20,44,true,98,9");
+}
+/// Анимация удалённого элемента заканчивается уже после того, как он забыт: новые элементы от этого не страдают
+#[test]
+fn removed_elements_do_not_spoil_new_ones() {
+    titled("<style>i{display:block;width:9px;height:9px;transition:opacity 50ms}</style><body><div id=p></div><script>const p=document.getElementById('p');p.innerHTML='<i></i>'.repeat(20);let once=0;p.addEventListener('transitionend',()=>{if(once++)return;p.textContent='';for(let i=0,a;i<200000;i++)a={i};setTimeout(()=>{let ok=0;for(let i=0;i<60;i++){const d=document.createElement('div');if(d.style&&d.setAttribute&&d instanceof HTMLDivElement)ok++}document.title='целых '+ok},50)});setTimeout(()=>{for(const x of p.children)x.style.opacity=0},100)</script>", "целых 60");
+}
+/// Поля, которые страница дописала поверх объекта Request, не меняют сам запрос
+#[test]
+fn small_web_apis() {
+    titled("<script>(async()=>{const q=new Request('data:text/plain,свой');Object.defineProperty(q,'url',{get:()=>'https://nowhere.invalid/'});Object.defineProperty(q,'method',{get:()=>'POST'});const t=await (await fetch(q)).text();const d=new Date(2020,1,2);d.setYear(99);const n=document.body.animate([{opacity:0},{opacity:1}],1000);n.startTime=5;document.title=[t,q.url,d.getFullYear(),n.startTime,'track' in document.createElement('track')&&!!document.createElement('track').track,URL.canParse('https://a/'),URL.canParse('x'),URL.canParse.length].join()})()</script><body>", "свой,https://nowhere.invalid/,1999,5,true,true,false,1");
 }
 
 /// На странице без скриптов нажимается и сама надпись на кнопке, а не только её края

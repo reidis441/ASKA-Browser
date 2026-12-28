@@ -63,11 +63,33 @@ const H: usize = 5;
 /// Меньше стольких объектов мусор не собирается
 const GC_MIN: usize = 50_000;
 
+/// Таблица объектов. Адреса под неё только зарезервированы, память берётся блоками по 256 ячеек: при росте ничего не копируется, опустевшие блоки возвращаются системе
+struct Heap { at: *mut Option<Obj>, on: Vec<bool> }
+const BLOCK: usize = 256;
+const CELL: usize = std::mem::size_of::<Option<Obj>>();
+const CELLS: usize = 24 << 20;
+// Блок занимает целое число страниц памяти
+const _: () = assert!(BLOCK * CELL % 4096 == 0 && std::mem::align_of::<Option<Obj>>() <= 4096);
+impl Heap {
+    fn new() -> Heap { use windows::Win32::System::Memory::*; let at = unsafe { VirtualAlloc(None, CELLS * CELL, MEM_RESERVE, PAGE_READWRITE) } as *mut Option<Obj>; if at.is_null() { std::alloc::handle_alloc_error(std::alloc::Layout::new::<Obj>()); } Heap { at, on: vec![] } }
+    fn take(&mut self, b: usize) {
+        use windows::Win32::System::Memory::*; assert!(b < CELLS / BLOCK, "js heap"); if b == self.on.len() { self.on.push(false); } if self.on[b] { return; }
+        // Ячейки взятого блока сразу заполняются пустыми значениями
+        unsafe { let p = self.at.add(b * BLOCK); if VirtualAlloc(Some(p as _), BLOCK * CELL, MEM_COMMIT, PAGE_READWRITE).is_null() { std::alloc::handle_alloc_error(std::alloc::Layout::new::<[Obj; BLOCK]>()); } for i in 0..BLOCK { p.add(i).write(None); } } self.on[b] = true;
+    }
+    /// Блок пуст: все его ячейки None, поэтому терять нечего
+    fn give(&mut self, b: usize) { use windows::Win32::System::Memory::*; if self.on[b] { unsafe { let _ = VirtualFree(self.at.add(b * BLOCK) as _, BLOCK * CELL, MEM_DECOMMIT); } self.on[b] = false; } }
+    fn block(&mut self, b: usize) -> Option<&mut [Option<Obj>]> { self.on[b].then(|| unsafe { std::slice::from_raw_parts_mut(self.at.add(b * BLOCK), BLOCK) }) }
+}
+impl std::ops::Index<usize> for Heap { type Output = Option<Obj>; #[inline] fn index(&self, i: usize) -> &Option<Obj> { assert!(i < self.on.len() * BLOCK, "js heap"); unsafe { &*self.at.add(i) } } }
+impl std::ops::IndexMut<usize> for Heap { #[inline] fn index_mut(&mut self, i: usize) -> &mut Option<Obj> { assert!(i < self.on.len() * BLOCK, "js heap"); unsafe { &mut *self.at.add(i) } } }
+impl Drop for Heap { fn drop(&mut self) { for b in 0..self.on.len() { if let Some(s) = self.block(b) { for o in s { *o = None; } } } unsafe { let _ = windows::Win32::System::Memory::VirtualFree(self.at as _, 0, windows::Win32::System::Memory::MEM_RELEASE); } } }
+
 #[derive(Default, Clone)]
 pub struct Protos { /// async, генератор, async-генератор
     pub kinds: [Option<Gc>; 3], pub obj: Option<Gc>, pub fun: Option<Gc>, pub arr: Option<Gc>, pub str: Option<Gc>, pub num: Option<Gc>, pub boo: Option<Gc>, pub sym: Option<Gc>, pub big: Option<Gc>, pub err: Option<Gc>, pub errs: HashMap<&'static str, Gc>, pub gen: Option<Gc>, pub agen: Option<Gc>, pub iter: Option<Gc>, pub prom: Option<Gc>, pub re: Option<Gc>, pub date: Option<Gc>, pub map: Option<Gc>, pub set: Option<Gc>, pub weak: Option<Gc>, pub buf: Option<Gc>, pub typed: Vec<Gc>, pub it: Option<Gc>, pub view: Option<Gc> }
 pub struct Vm {
-    objs: Vec<Option<Obj>>, free: Vec<u32>, live: usize, next_gc: usize, str_gc: usize, pub stack: Vec<Value>, temps: Vec<Gc>, nat: u32, depth: u32,
+    objs: Heap, free: Vec<u32>, live: usize, next_gc: usize, str_gc: usize, pub stack: Vec<Value>, temps: Vec<Gc>, nat: u32, depth: u32,
     pub global: Gc, pub lex: HashMap<Atom, (Value, bool)>, pub pr: Protos, pub syms: Vec<(Option<JStr>, bool)>, pub symreg: HashMap<JStr, u32>, pub jobs: VecDeque<Job>, pub keep: Vec<Value>, tpls: HashMap<usize, (Rc<Tplt>, Value)>,
     pub deadline: Option<Instant>, /// 1 — поторопить, 2 — остановить
     pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>, begun: Option<Instant>, fuel: u32, pub killed: bool, /// причина остановки скриптов
@@ -107,13 +129,13 @@ pub fn to_i32(n: f64) -> i32 { if n.abs() < 2147483648.0 { return n as i32; } if
 
 impl Vm {
     pub fn new(host: super::bind::Host) -> Vm {
-        let mut v = Vm { objs: vec![], free: vec![], live: 0, next_gc: GC_MIN, str_gc: 32 << 20, stack: Vec::with_capacity(1024), temps: vec![], nat: 1, depth: 0, global: Gc(0), lex: HashMap::new(), pr: Protos::default(), syms: SYMS.iter().map(|s| (Some(JStr::new(&format!("Symbol.{s}"))), false)).collect(), symreg: HashMap::new(), jobs: VecDeque::new(), keep: vec![], tpls: HashMap::new(), deadline: None, stop: None, last: None, begun: None, fuel: 0, killed: false, wasm: Default::default(), why: "Скрипты страницы остановлены: они работали слишком долго", nt: Undef, me: Gc(0), frames: vec![], unhandled: vec![], host, mods: Default::default(), a: Names::new() };
+        let mut v = Vm { objs: Heap::new(), free: vec![], live: 0, next_gc: GC_MIN, str_gc: 32 << 20, stack: Vec::with_capacity(1024), temps: vec![], nat: 1, depth: 0, global: Gc(0), lex: HashMap::new(), pr: Protos::default(), syms: SYMS.iter().map(|s| (Some(JStr::new(&format!("Symbol.{s}"))), false)).collect(), symreg: HashMap::new(), jobs: VecDeque::new(), keep: vec![], tpls: HashMap::new(), deadline: None, stop: None, last: None, begun: None, fuel: 0, killed: false, wasm: Default::default(), why: "Скрипты страницы остановлены: они работали слишком долго", nt: Undef, me: Gc(0), frames: vec![], unhandled: vec![], host, mods: Default::default(), a: Names::new() };
         super::lib::install(&mut v); super::bind::install(&mut v); v.nat = 0; v.temps.clear(); v
     }
     // ---------- Куча ----------
     pub fn alloc(&mut self, k: Kind, proto: Option<Gc>) -> Gc {
         let o = Obj { proto, p: Props::default(), k, ext: true, frozen: false, mark: false }; self.live += 1;
-        let g = match self.free.pop() { Some(i) => { self.objs[i as usize] = Some(o); Gc(i) } None => { let n = self.objs.len(); if n == self.objs.capacity() { self.objs.reserve_exact((n / 4).max(4096)); } self.objs.push(Some(o)); Gc(n as u32) } };
+        let i = match self.free.pop() { Some(i) => i, None => { let n = self.objs.on.len() * BLOCK; self.free.extend((n as u32 + 1..(n + BLOCK) as u32).rev()); n as u32 } }; if !self.objs.on.get(i as usize / BLOCK).copied().unwrap_or(false) { self.objs.take(i as usize / BLOCK); } self.objs[i as usize] = Some(o); let g = Gc(i);
         if self.nat > 0 { self.temps.push(g); } g
     }
     #[inline] pub fn o(&self, g: Gc) -> &Obj { self.objs[g.0 as usize].as_ref().expect("js heap") }
@@ -124,7 +146,7 @@ impl Vm {
     /// Удерживает объект до возврата из текущей встроенной функции
     pub fn hold(&mut self, v: &Value) { if let (Obj(g), true) = (v, self.nat > 0) { self.temps.push(*g); } }
     /// Страница затихла: убрать мусор и деревья функций, которые так и не позвали
-    pub fn tidy(&mut self) { if self.nat == 0 && self.depth == 0 { parse::flush(0); self.stack.shrink_to(4096); self.gc(); } }
+    pub fn tidy(&mut self) { if self.nat == 0 && self.depth == 0 { parse::flush(0); self.stack.shrink_to(4096); self.gc(); for b in 0..self.objs.on.len() { for o in self.objs.block(b).into_iter().flatten().flatten() { if o.p.v.capacity() > o.p.v.len() { o.p.v.shrink_to_fit(); } if let Kind::Array(a) = &mut o.k { if a.capacity() > a.len() + 4 { a.shrink_to_fit(); } } } } } }
     pub fn gc(&mut self) {
         let mut w: Vec<Gc> = vec![self.global, self.me]; let mut strs = 0usize;
         fn v(w: &mut Vec<Gc>, x: &Value) { if let Obj(g) = x { w.push(*g); } }
@@ -147,16 +169,17 @@ impl Vm {
             }
         }
         // Слабые таблицы: значение живо, только пока жив ключ
-        let hot = |s: &[Option<Obj>], x: &Value| match x { Obj(g) => s[g.0 as usize].as_ref().is_some_and(|o| o.mark), _ => true };
+        let hot = |s: &Heap, x: &Value| match x { Obj(g) => s[g.0 as usize].as_ref().is_some_and(|o| o.mark), _ => true };
         for g in &weak { if let Some(Kind::Weak(m)) = self.objs[g.0 as usize].as_ref().map(|o| &o.k) { for (a, b) in m.e.iter().flatten() { if hot(&self.objs, a) && !hot(&self.objs, b) { v(&mut w, b); } } } }
         if w.is_empty() { for g in &weak { let dead: Vec<HKey> = match self.objs[g.0 as usize].as_ref().map(|o| &o.k) { Some(Kind::Weak(m)) => m.e.iter().flatten().filter(|e| !hot(&self.objs, &e.0)).map(|e| e.0.hkey()).collect(), _ => vec![] }; if let Some(Kind::Weak(m)) = self.objs[g.0 as usize].as_mut().map(|o| &mut o.k) { for k in dead { m.del(&k); } if m.m.len() * 2 < m.e.len() { m.pack(); } } } break; }
         }
         if self.host.page { let o = &self.objs; self.host.sweep(&|g| o[g.0 as usize].as_ref().is_some_and(|o| o.mark)); }
-        let mut live = 0; for s in &mut self.objs { if let Some(o) = s { if o.mark { o.mark = false; live += 1; } else { *s = None; } } }
-        // Пустой хвост отдаётся системе, новые объекты занимают сначала младшие ячейки
-        while let Some(None) = self.objs.last() { self.objs.pop(); } let n = self.objs.len(); if self.objs.capacity() > n + n / 2 + 8192 { self.objs.shrink_to(n + n / 8); }
-        self.free.clear(); self.free.extend((0..n as u32).rev().filter(|i| self.objs[*i as usize].is_none())); self.free.shrink_to(n);
-        self.live = live; self.next_gc = (live * 2).max(GC_MIN); let held = STR_BYTES.with(|b| b.get()); self.str_gc = (held * 2).max(32 << 20);
+        let mut live = 0; let mut left = vec![0u16; self.objs.on.len()];
+        for b in 0..left.len() { if let Some(l) = self.objs.block(b) { for s in l { if let Some(o) = s { if o.mark { o.mark = false; left[b] += 1; } else { *s = None; } } } } live += left[b] as usize; }
+        // Опустевшие блоки отдаются системе, кроме небольшого запаса; новые объекты занимают сначала младшие ячейки уже взятых блоков
+        self.free.clear(); let mut spare = 32; for b in 0..left.len() { if left[b] == 0 && self.objs.on[b] { if spare > 0 { spare -= 1; } else { self.objs.give(b); } } }
+        for full in [false, true] { for b in (0..left.len()).rev().filter(|&b| self.objs.on[b] == full) { for i in (0..BLOCK).rev().map(|i| b * BLOCK + i) { if !full || self.objs[i].is_none() { self.free.push(i as u32); } } } }
+        self.free.shrink_to(self.free.len() * 2); self.live = live; self.next_gc = (live + live.min(200_000)).max(GC_MIN); let held = STR_BYTES.with(|b| b.get()); self.str_gc = (held * 2).max(32 << 20);
         // Предел памяти страницы: 1 ГБ
         if live * 100 + strs + held > 1 << 30 { self.killed = true; }
     }

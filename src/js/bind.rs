@@ -44,7 +44,7 @@ pub struct Host {
     pub dom: Dom, pub view: Option<Rc<RefCell<View>>>, pub url: Url, pub base: Url, pub out: Vec<Out>, pub csp: Csp, pub dollar: Option<Gc>, pub page: bool, pub dark: bool,
     wrap: HashMap<Id, Gc>, protos: HashMap<&'static str, Gc>, tpl: HashMap<Id, Id>, docs: HashSet<Id>, seen: HashSet<Id>, sels: HashMap<String, Rc<Vec<Selector>>>, ids: HashMap<String, Id>,
     pub timers: BTreeMap<(Instant, u32), Timer>, tkeys: HashMap<u32, Instant>, tseq: u32, pub raf: Vec<(u32, Value)>, pub nest: u32, rec: Vec<Rec>, watch: bool, ce: bool, up: Vec<Value>,
-    pub scroll: (f32, f32), pub focus: Option<Id>, pub title: String, pub listen: HashSet<String>, pub started: HashSet<Id>, pub cur: Option<Id>, wbuf: Option<String>, wpos: [Option<(Id, Option<Id>)>; 2], pub written: HashSet<Id>, pub active: Option<Instant>, pub extra: HashMap<Id, Vec<String>>, pub adopted: Vec<String>, pub session: Store, pub t0: Option<Instant>, pub inline: u32, /// холст изменился
+    pub scroll: (f32, f32), pub focus: Option<Id>, pub title: String, pub listen: HashSet<String>, pub grabs: HashSet<Id>, pub started: HashSet<Id>, pub cur: Option<Id>, wbuf: Option<String>, wpos: [Option<(Id, Option<Id>)>; 2], pub written: HashSet<Id>, pub active: Option<Instant>, pub extra: HashMap<Id, Vec<String>>, pub adopted: Vec<String>, pub session: Store, pub t0: Option<Instant>, pub inline: u32, /// холст изменился
     /// адреса blob:, созданные страницей
     blobs: Vec<String>, pub worker: bool, pub paint: bool, /// таблицы стилей теневых деревьев, их тексты, содержимое <slot> при последней проверке
     pub roots: HashMap<Id, Vec<Rc<str>>>, texts: HashMap<u32, Rc<str>>, filled: HashMap<Id, Vec<Id>>, left: HashMap<u32, std::sync::Arc<std::sync::atomic::AtomicUsize>>, refill: HashSet<Id>, pub frame: Option<crate::engine::frame::Frame>, /// номера встроенных страниц
@@ -58,7 +58,7 @@ impl Host {
         for (n, g) in &self.wrap { if self.dom.live(*n) { f(&Obj(*g)); } }
     }
     /// Узлы, которые держит не JavaScript: записи наблюдателей, содержимое шаблонов документа, выполняемые скрипты
-    pub fn pins(&self) -> Vec<Id> { let mut v: Vec<Id> = self.tpl.iter().filter(|(t, _)| self.dom.live(**t)).map(|x| *x.1).collect(); for r in &self.rec { v.push(r.target); v.extend(&r.add); v.extend(&r.del); } v.extend(self.cur); v.extend(self.focus); if let Some(w) = &self.view { v.extend(w.borrow().media.iter().filter(|m| m.1.play).map(|m| *m.0)); } for o in &self.out { match o { Out::Script(n) | Out::Act(n) | Out::Focus(Some(n)) => v.push(*n), Out::Submit(a, b) => v.extend([*a, *b].iter().filter(|x| **x != NONE)), _ => {} } } v }
+    pub fn pins(&self) -> Vec<Id> { let mut v: Vec<Id> = self.tpl.iter().filter(|(t, _)| self.dom.live(**t)).map(|x| *x.1).collect(); for r in &self.rec { v.push(r.target); v.extend(&r.add); v.extend(&r.del); v.extend([r.prev, r.next].iter().filter(|x| **x != NONE)); } v.extend(self.cur); v.extend(self.focus); if let Some(w) = &self.view { v.extend(w.borrow().media.iter().filter(|m| m.1.play).map(|m| *m.0)); } for o in &self.out { match o { Out::Script(n) | Out::Act(n) | Out::Focus(Some(n)) => v.push(*n), Out::Submit(a, b) => v.extend([*a, *b].iter().filter(|x| **x != NONE)), _ => {} } } v }
     /// Живой узел удерживает всё своё дерево
     pub fn reach(&mut self, n: Id, w: &mut Vec<Gc>) { if self.dom.live(n) { return; } let r = self.dom.root_of(n); if !self.seen.insert(r) { return; } if let Some(&h) = self.dom.hosts.get(&r) { self.reach(h, w); } let mut v = self.dom.descendants(r); v.push(r); for x in v { if let Some(&(s, _)) = self.dom.shadow.get(&x) { self.reach(s, w); } w.extend(self.wrap.get(&x)); if let Some(&t) = self.tpl.get(&x) { self.reach(t, w); } } }
     pub fn sweep(&mut self, live: &dyn Fn(Gc) -> bool) {
@@ -102,7 +102,8 @@ fn proto_name(h: &Host, n: Id) -> &'static str {
         Data::Element { tag, .. } => { if in_svg(&h.dom, n) { return match &**tag { "svg" => "SVGSVGElement", "path" => "SVGPathElement", "a" => "SVGAElement", _ => "SVGGraphicsElement" }; } tag_iface(tag) } }
 }
 fn tag_iface(tag: &str) -> &'static str { static N: OnceLock<HashMap<&'static str, String>> = OnceLock::new(); N.get_or_init(|| TAGS.iter().map(|(t, n)| (*t, format!("HTML{}Element", n.trim_start_matches('*')))).collect()).get(tag).map(|s| s.as_str()).unwrap_or("HTMLElement") }
-pub fn wrap(vm: &mut Vm, n: Id) -> Value { if n == NONE { return Null; } if let Some(g) = vm.host.wrap.get(&n) { let v = Obj(*g); vm.hold(&v); return v; } let p = vm.host.protos.get(proto_name(&vm.host, n)).copied(); let g = vm.alloc(Kind::Node(n), p); vm.host.wrap.insert(n, g); Obj(g) }
+/// Освобождённого узла для страницы нет: его номер скоро достанется другому элементу, и чужая оболочка испортила бы его
+pub fn wrap(vm: &mut Vm, n: Id) -> Value { if n == NONE || matches!(vm.host.dom.node(n).data, Data::Free) { return Null; } if let Some(g) = vm.host.wrap.get(&n) { let v = Obj(*g); vm.hold(&v); return v; } let p = vm.host.protos.get(proto_name(&vm.host, n)).copied(); let g = vm.alloc(Kind::Node(n), p); vm.host.wrap.insert(n, g); Obj(g) }
 fn wraps(vm: &mut Vm, v: &[Id]) -> Value { let v = v.iter().map(|&n| wrap(vm, n)).collect(); vm.array(v) }
 fn opt(vm: &mut Vm, n: Option<Id>) -> R { Ok(match n { Some(n) => wrap(vm, n), None => Null }) }
 pub fn nid(vm: &Vm, v: &Value) -> Option<Id> { match v { Obj(g) if *g == vm.global => Some(0), Obj(g) => if let Kind::Node(n) = vm.o(*g).k { Some(n) } else { None }, _ => None } }
@@ -217,15 +218,43 @@ fn style_get(d: &Dom, n: Id, p: &str) -> String {
     for (sh, i) in [("top", 0), ("right", 1), ("bottom", 2), ("left", 3)] { if let Some(b) = p.strip_suffix(sh).and_then(|b| b.strip_suffix('-')) { if matches!(b, "margin" | "padding") { if let Some((_, x)) = v.iter().rev().find(|x| x.0 == b) { let w: Vec<String> = strip(x).split_ascii_whitespace().map(|s| s.to_string()).collect(); if !w.is_empty() { return w[match (w.len(), i) { (1, _) => 0, (2, i) => i % 2, (3, 3) => 1, (_, i) => i.min(w.len() - 1) }].clone(); } } } } }
     if p == "background-color" { if let Some((_, x)) = v.iter().rev().find(|x| x.0 == "background") { return strip(x); } } if matches!(p, "overflow-x" | "overflow-y") { if let Some((_, x)) = v.iter().rev().find(|x| x.0 == "overflow") { return strip(x); } } String::new()
 }
-fn style_set(vm: &mut Vm, n: Id, p: &str, val: &str, imp: bool) -> R<()> { let val = val.trim(); if val.contains([';', '{', '}']) && !val.contains(['"', '\'', '(']) { return Ok(()); } let mut v = decls(vm.host.dom.attr(n, "style").unwrap_or("")); let new = if imp { format!("{val} !important") } else { val.to_string() }; if val.is_empty() { let l = v.len(); let pre = format!("{p}-"); v.retain(|x| x.0 != p && !x.0.starts_with(&pre)); if v.len() == l { return Ok(()); } } else { if val.len() < 200 && matches!(p, "width" | "height" | "left" | "top" | "right" | "bottom") && tokenize(val).iter().all(|t| matches!(t, crate::css::Tok::Num(x) if *x != 0.0)) { return Ok(()); } match v.iter_mut().find(|x| x.0 == p) { Some(x) => { if x.1 == new { return Ok(()); } x.1 = new; } None => v.push((p.into(), new)) } } let s = v.iter().map(|(k, v)| format!("{k}: {v};")).collect::<Vec<_>>().join(" "); set_attr(vm, n, "style", if s.is_empty() && vm.host.dom.attr(n, "style").is_none() { None } else { Some(&s) }) }
+/// Незакрытые скобки и кавычки в конце значения закрываются, как при разборе правил
+fn close(v: &str) -> String {
+    let (mut st, mut q, mut esc) = (vec![], None, false);
+    for c in v.chars() { if esc { esc = false; continue; } match (c, q) { ('\\', _) => esc = true, (c, Some(x)) => if c == x { q = None; }, ('"' | '\'', None) => q = Some(c), ('(', None) => st.push(')'), ('[', None) => st.push(']'), (')' | ']', None) => if st.last() == Some(&c) { st.pop(); }, _ => {} } }
+    let mut o = v.to_string(); o.extend(q); o.extend(st.iter().rev()); o
+}
+fn style_set(vm: &mut Vm, n: Id, p: &str, val: &str, imp: bool) -> R<()> { let val = close(val.trim()); let val = val.as_str(); if val.contains([';', '{', '}']) && !val.contains(['"', '\'', '(']) { return Ok(()); } let mut v = decls(vm.host.dom.attr(n, "style").unwrap_or("")); let new = if imp { format!("{val} !important") } else { val.to_string() }; if val.is_empty() { let l = v.len(); let pre = format!("{p}-"); v.retain(|x| x.0 != p && !x.0.starts_with(&pre)); if v.len() == l { return Ok(()); } } else { if val.len() < 200 && matches!(p, "width" | "height" | "left" | "top" | "right" | "bottom") && tokenize(val).iter().all(|t| matches!(t, crate::css::Tok::Num(x) if *x != 0.0)) { return Ok(()); } match v.iter_mut().find(|x| x.0 == p) { Some(x) => { if x.1 == new { return Ok(()); } x.1 = new; } None => v.push((p.into(), new)) } } let s = v.iter().map(|(k, v)| format!("{k}: {v};")).collect::<Vec<_>>().join(" "); set_attr(vm, n, "style", if s.is_empty() && vm.host.dom.attr(n, "style").is_none() { None } else { Some(&s) }) }
 
 // ---------- Хранилище ----------
-/// Только в памяти: исчезает при закрытии браузера, как и cookies
+static FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn local() -> &'static Mutex<HashMap<String, Vec<(String, String)>>> { static S: OnceLock<Mutex<HashMap<String, Vec<(String, String)>>>> = OnceLock::new(); S.get_or_init(Default::default) }
 /// Весь localStorage источника и запись в него: для закрытых процессов
 pub fn stored(o: &str) -> Vec<(String, String)> { local().lock().unwrap().get(o).cloned().unwrap_or_default() }
-pub fn write(o: &str, op: u8, k: &str, v: &str) { if matches!(op, 1..=3) { let _ = store_op(&mut local().lock().unwrap(), o, op, k, v); } }
-pub fn clear_storage() { super::idb::clear(); local().lock().unwrap().clear(); }
+pub fn write(o: &str, op: u8, k: &str, v: &str) { if matches!(op, 1..=3) { let _ = store_op(&mut local().lock().unwrap(), o, op, k, v); fresh(); } }
+fn fresh() { FRESH.store(true, std::sync::atomic::Ordering::Relaxed); }
+pub fn clear_storage() { super::idb::clear(); local().lock().unwrap().clear(); fresh(); }
+/// Стирает данные сайта вместе с поддоменами; ответ — чьи
+pub fn clear_site(site: &str) -> Vec<String> { super::idb::clear_site(site); let mine = |o: &String| Url::parse(o).is_some_and(|u| u.site() == site); let mut m = local().lock().unwrap(); let v = m.keys().filter(|o| mine(o)).cloned().collect(); m.retain(|o, _| !mine(o)); fresh(); v }
+const DISK: &str = "storage.dat";
+/// localStorage переживает закрытие; больше 32 МБ не храним, первыми отбрасываются самые большие
+pub fn save_storage(on: bool) {
+    if !on { fresh(); let _ = std::fs::remove_file(crate::store::dir().join(DISK)); return; } if !FRESH.swap(false, std::sync::atomic::Ordering::Relaxed) { return; }
+    let s = dump_storage(&local().lock().unwrap(), 32 << 20); if !crate::store::keep(DISK, &s) { fresh(); }
+}
+pub fn load_storage() { *local().lock().unwrap() = undump_storage(&crate::store::secret(DISK)); }
+fn dump_storage(m: &HashMap<String, Vec<(String, String)>>, max: usize) -> String {
+    use crate::pass::esc; let mut v: Vec<String> = m.iter().filter(|(o, l)| !l.is_empty() && Url::parse(o).is_some_and(|u| u.is_web())).map(|(o, l)| l.iter().map(|(k, x)| format!("{}\t{}\t{}\n", esc(o), esc(k), esc(x))).collect()).collect();
+    v.sort_by_key(|s| s.len()); let mut o = String::new(); for s in v { if o.len() + s.len() > max { break; } o += &s; } o
+}
+fn undump_storage(s: &str) -> HashMap<String, Vec<(String, String)>> { let mut m: HashMap<String, Vec<(String, String)>> = HashMap::new(); for l in s.lines() { let mut p = l.split('\t').map(crate::url::percent_decode); if let (Some(o), Some(k), Some(v), None) = (p.next(), p.next(), p.next(), p.next()) { m.entry(o).or_default().push((k, v)); } } m }
+#[cfg(test)]
+mod disk { use super::*;
+    #[test] fn storage_survives_restart() {
+        let m = HashMap::from([("https://a.example".to_string(), vec![("ключ\t%".to_string(), "стр\nока".to_string()), (String::new(), String::new())]), ("https://big.example".to_string(), vec![("k".into(), "x".repeat(5000))]), ("null".into(), vec![("k".into(), "v".into())])]);
+        let l = undump_storage(&dump_storage(&m, 1000)); assert_eq!(l.len(), 1); assert_eq!(l["https://a.example"], m["https://a.example"]); assert_eq!(undump_storage(&dump_storage(&m, 1 << 20)).len(), 2); assert!(undump_storage("a\tb\n\n\t").is_empty());
+    }
+}
 fn store_op(m: &mut HashMap<String, Vec<(String, String)>>, o: &str, op: u8, k: &str, v: &str) -> Result<Option<Vec<String>>, ()> { let e = m.entry(o.into()).or_default(); Ok(match op { 0 => e.iter().find(|x| x.0 == k).map(|x| vec![x.1.clone()]), 1 => { let n: usize = e.iter().filter(|x| x.0 != k).map(|x| x.0.len() + x.1.len()).sum(); if n + k.len() + v.len() > 5 << 20 { return Err(()); } match e.iter_mut().find(|x| x.0 == k) { Some(x) => x.1 = v.into(), None => e.push((k.into(), v.into())) } None } 2 => { e.retain(|x| x.0 != k); None } 3 => { e.clear(); None } _ => Some(e.iter().map(|x| x.0.clone()).collect()) }) }
 
 /// Время с точностью 0,1 мс: точнее страницам знать незачем
@@ -374,7 +403,7 @@ pub fn install(vm: &mut Vm) {
     f!("blob", |vm, _, a| { let u = st(vm, a, 0)?; match vm.arg(a, 1) { Undef | Null => { crate::engine::blobs().lock().unwrap().remove(&u); } v => { let b = super::lib::bytes(vm, &v).unwrap_or_default(); let t = st(vm, a, 2)?; vm.host.blobs.push(u.clone()); crate::engine::blobs().lock().unwrap().insert(u, (b, t)); } } Ok(Undef) });
     super::wasm::install(vm, d); f!("idb", |vm, _, a| super::idb::call(vm, a)); f!("cookie", |vm, _, a| { let v = vm.arg(a, 0); if vm.host.third() { return if let Undef = v { sv("") } else { Ok(Undef) }; } if let Undef = v { return sv(&crate::net::doc_cookies(&vm.host.url)); } let s = vm.string(&v)?; crate::net::set_doc_cookie(&vm.host.url, &s); Ok(Undef) });
     f!("store", |vm, _, a| { let ses = vm.arg(a, 0).truthy() || vm.host.third(); let op = num(vm, a, 1)? as u8; let (k, v) = (st(vm, a, 2)?, st(vm, a, 3)?); let o = vm.host.origin(); let r = if ses { store_op(&mut vm.host.session.borrow_mut(), &o, op, &k, &v) } else if let Some(g) = crate::guest::get() { g.store(&o, op, &k, &v, |m| store_op(m, &o, op, &k, &v)) } else { store_op(&mut local().lock().unwrap(), &o, op, &k, &v) }; match r { Err(()) => dom_err(vm, "QuotaExceededError", "The quota has been exceeded."), Ok(None) => Ok(Null), Ok(Some(l)) if op == 0 => sv(&l[0]), Ok(Some(l)) => { let l = l.iter().map(|s| Value::s(s)).collect(); Ok(vm.array(l)) } } });
-    f!("log", |vm, _, a| { if vm.host.log { let s = st(vm, a, 0)?; eprintln!("[console] {s}"); } Ok(Undef) }); f!("watch", |vm, _, a| { vm.host.watch = vm.arg(a, 0).truthy(); Ok(Undef) }); f!("eyes", |vm, _, a| { vm.host.eyes = vm.arg(a, 0).truthy(); Ok(Undef) }); f!("listen", |vm, _, a| { let s = st(vm, a, 0)?; vm.host.listen.insert(s); Ok(Undef) });
+    f!("log", |vm, _, a| { if vm.host.log { let s = st(vm, a, 0)?; eprintln!("[console] {s}"); } Ok(Undef) }); f!("watch", |vm, _, a| { vm.host.watch = vm.arg(a, 0).truthy(); Ok(Undef) }); f!("eyes", |vm, _, a| { vm.host.eyes = vm.arg(a, 0).truthy(); Ok(Undef) }); f!("grab", |vm, _, a| { let n = node(vm, a, 0)?; if vm.host.grabs.len() < 10_000 { vm.host.grabs.insert(n); } Ok(Undef) }); f!("listen", |vm, _, a| { let s = st(vm, a, 0)?; vm.host.listen.insert(s); Ok(Undef) });
     f!("recs", |vm, _, _| { let v = std::mem::take(&mut vm.host.rec); let mut o = vec![]; for r in v { let (t, ad, de, p, n) = (wrap(vm, r.target), wraps(vm, &r.add), wraps(vm, &r.del), wrap(vm, r.prev), wrap(vm, r.next)); let l = vec![Num(r.ty as f64), t, ad, de, p, n, if r.ty == 1 { Value::s(&r.name) } else { Null }, r.old.map(|s| Value::s(&s)).unwrap_or(Null)]; o.push(vm.array(l)); } Ok(vm.array(o)) });
     f!("write", |vm, _, a| { let s = st(vm, a, 0)?; if let (Some(b), true) = (&mut vm.host.wbuf, vm.host.cur.is_some()) { b.push_str(&s); let n = vm.host.cur.unwrap(); if whole(b) { let t = std::mem::take(b); write_out(vm, n, &t); } } else { log(vm, "document.write после загрузки страницы пропущен"); } Ok(Undef) });
     f!("ceOn", |vm, _, a| { vm.host.ce = true; let t = st(vm, a, 0)?; vm.host.dom.defined.insert(t.as_str().into()); if vm.host.dom.sens.borrow().seen.contains(&mark(4, "defined")) { vm.host.dom.ver += 1; } let v = customs(&vm.host.dom, &[0]); Ok(wraps(vm, &v)) }); f!("ceMake", |vm, _, a| { let (n, c) = (vm.arg(a, 0), vm.arg(a, 1)); vm.host.up.push(n.clone()); let r = vm.construct(&c, &[], None); vm.host.up.pop(); r?; Ok(n) });

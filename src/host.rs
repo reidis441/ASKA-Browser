@@ -37,6 +37,7 @@ fn stale(origin: &str, but: u64) {
 }
 /// Пользователь стёр данные сайтов
 pub fn cleared() { stale("", 0); }
+pub fn cleared_at(o: &str) { stale(o, 0); }
 
 /// Процесс, который запущен, но ещё ничей
 struct Fresh { jail: Jail, tx: Sender<Vec<u8>>, rx: Hd }

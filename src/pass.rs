@@ -19,7 +19,7 @@ impl Rule { pub fn flag(&mut self, k: &str) -> Option<&mut bool> { Some(match k 
 
 /// Адрес, которому принадлежит пароль: протокол, имя и порт целиком. Похожий сайт и поддомен — уже другой адрес.
 pub fn site(u: &Url) -> Option<String> { u.is_web().then(|| crate::js::bind::origin(u)) }
-fn esc(s: &str) -> String { let mut o = String::new(); for c in s.chars() { if matches!(c, '%' | '\t' | '\n' | '\r') { o += &format!("%{:02X}", c as u32); } else { o.push(c); } } o }
+pub(crate) fn esc(s: &str) -> String { let mut o = String::new(); for c in s.chars() { if matches!(c, '%' | '\t' | '\n' | '\r') { o += &format!("%{:02X}", c as u32); } else { o.push(c); } } o }
 
 #[derive(Default)]
 pub struct Vault { pub logins: Vec<Login>, pub rules: Vec<(String, Rule)>, /// файл есть, но не читается: перезаписывать его нельзя
@@ -61,6 +61,8 @@ impl Vault {
         match self.logins.iter_mut().find(|l| l.site == site && l.user == user) { Some(l) => { l.pass = pass.into(); l.time = time; } None => { let id = self.logins.iter().map(|l| l.id).max().unwrap_or(0) + 1; self.logins.push(Login { id, site: site.into(), user: user.into(), pass: pass.into(), time }); } }
         self.save()
     }
+    /// Входы из файла. Уже сохранённые не меняются. Сколько добавлено и сколько уже было; None — записать не удалось
+    pub fn take(&mut self, l: Vec<(String, String, String)>) -> Option<(usize, usize)> { let (n, all) = (self.logins.len(), l.len()); let mut id = self.logins.iter().map(|l| l.id).max().unwrap_or(0); let time = now(); let mut had: std::collections::HashSet<(String, String)> = self.logins.iter().map(|l| (l.site.clone(), l.user.clone())).collect(); for (site, user, pass) in l { if had.insert((site.clone(), user.clone())) { id += 1; self.logins.push(Login { id, site, user, pass, time }); } } let add = self.logins.len() - n; if add > 0 && !self.save() { self.logins.truncate(n); return None; } Some((add, all - add)) }
     /// Правка записи; одинаковых имён на одном сайте не остаётся
     pub fn edit(&mut self, id: u64, user: &str, pass: &str) -> bool { let Some(s) = self.get(id).map(|l| l.site.clone()) else { return false }; self.logins.retain(|l| l.id == id || l.site != s || l.user != user); if let Some(l) = self.logins.iter_mut().find(|l| l.id == id) { l.user = user.into(); l.pass = pass.into(); l.time = now(); } self.save() }
     pub fn remove(&mut self, id: u64) -> bool { self.logins.retain(|l| l.id != id); self.save() }

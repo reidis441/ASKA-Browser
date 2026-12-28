@@ -227,8 +227,8 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
             Cmd::Mouse(k, x, y, b, m, n) => { self.moves(); if k == Mouse::Up && b == 0 { self.sent(); } if self.mouse(k, x, y, b, m, n) { return true; } if self.frame.is_some() && k == Mouse::Up && self.doc.as_ref().is_some_and(|d| d.page.is_none()) { self.plain(x, y, b, m); return true; } if k == Mouse::Down { self.clicks = n; let h = self.doc.as_ref().and_then(|d| d.dom.chain[0].first().copied()); self.turn(1, h); } else { self.turn(1, None); } let dbl = k == Mouse::Up && self.clicks == 2; let ok = self.js(|p| { let r = p.mouse(if k == Mouse::Down { "down" } else { "up" }, x, y, b, m); if dbl { p.mouse("dbl", x, y, b, m); } r }); if k == Mouse::Down && ok == Some(false) { (self.ev)(Ev::Held); } self.now(); }
             Cmd::Scroll(y) => if let Some(d) = &mut self.doc { if d.scroll != y { d.scroll = y; d.anim = self.view.borrow_mut().busy(&d.dom, y); d.scrolled = d.page.as_ref().is_some_and(|p| p.hears(&["scroll"]) || p.watching()); } if d.later.iter().any(|x| x.1 < y + self.vh * 3.0) { let v = self.lazy(vec![]); for u in v { self.picture(u); } } self.near(); self.films(); },
             Cmd::Wheel(n, dx, dy) => if !self.wheel(n, dx, dy) { if let Some(d) = &mut self.doc { if let Some(s) = ((n as usize) < d.dom.nodes.len()).then(|| self.view.borrow_mut().scroller(&d.dom, n)).flatten() { let (x, y) = match d.glide { Some((m, x, y)) if m == n => (x, y), _ => (s[0], s[1]) }; d.glide = Some((n, (x + dx).clamp(0.0, s[2]), (y + dy).clamp(0.0, s[3]))); } } },
-            Cmd::Roll(x, y, dx, dy, m) => { self.moves(); let l = self.doc.as_ref().and_then(|d| d.list.clone().map(|l| (l, d.scroll))); let block = l.as_ref().is_some_and(|l| l.0.wheel == 2); let ok = self.js(|p| p.wheel(x, y, dx, dy, m)).unwrap_or(true);
-                if block && ok { match l.and_then(|(l, sy)| l.area(x, y, sy, dx, dy).map(|a| a.node)) { Some(n) => { let _ = self.tx.send(Cmd::Wheel(n, dx, dy)); } None => (self.ev)(Ev::Roll(dx, dy)) } } self.now(); }
+            Cmd::Roll(x, y, dx, dy, m) => { self.moves(); let l = self.doc.as_ref().and_then(|d| d.list.clone().map(|l| (l, d.scroll))); let block = l.as_ref().is_some_and(|l| l.0.grabbed(x, y, l.1)); let ok = self.js(|p| p.wheel(x, y, dx, dy, m)).unwrap_or(true);
+                if block && ok { match l.and_then(|(l, sy)| l.area(x, y, sy, dx, dy).map(|a| a.node)) { Some(n) => { let _ = self.tx.send(Cmd::Wheel(n, dx, dy)); (self.ev)(Ev::Roll(0.0, 0.0)) } None => (self.ev)(Ev::Roll(dx, dy)) } } else if block { (self.ev)(Ev::Roll(0.0, 0.0)) } self.now(); }
             Cmd::Far(f) => { self.far = f; self.hidden = f || self.veil; self.films(); if f { self.tidy = Some(Instant::now() + Duration::from_secs(3)); } if !f { self.now(); } }
             Cmd::Show(on) => { if self.veil == on { self.veil = !on; self.hidden = self.veil || self.far; if !on { self.tidy = Some(Instant::now() + Duration::from_secs(3)); } self.films(); self.tell(|| Cmd::Show(on)); self.js(|p| { p.js("show", &[crate::js::vm::Value::Bool(on)]); }); if on { self.now(); } } }
             Cmd::Pop(u, i) => { if let Some(d) = &mut self.doc { let old = std::mem::replace(&mut d.url, u.clone()); self.js(|p| { p.vm.host.url = u.clone(); p.js("pop", &[crate::js::vm::Value::Num(i as f64), crate::js::vm::Value::s(&old.to_string()), crate::js::vm::Value::s(&u.to_string())]); }); } self.now(); }
@@ -274,11 +274,11 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
     fn told(&mut self, g: u64, n: Id, t: crate::player::Tell) {
         use crate::{js::vm::Value, player::Tell}; let Some(d) = self.doc.as_mut().filter(|d| d.id == g) else { return };
         match t {
-            Tell::Buf(k, bad) => { self.js(|p| { let x = p.node(Some(n)); p.js("avBuf", &[x, Value::Num(k as f64), Value::Bool(bad)]) }); }
+            Tell::Buf(k, bad) => { self.js(|p| { let x = p.node(Some(n)); if !matches!(x, crate::js::vm::Value::Null) { p.js("avBuf", &[x, Value::Num(k as f64), Value::Bool(bad)]); } }); }
             Tell::Ev(e) => {
                 let mut v = self.view.borrow_mut(); let Some(m) = v.media.get_mut(&n) else { return }; match e { "playing" => m.started = true, "pause" => m.play = false, "error" => { m.play = false; m.started = true; } _ => {} }
                 let panel = d.dom.attr(n, "controls").is_some() || m.full || matches!(e, "loadeddata" | "playing" | "error"); if e == "resize" { let s = m.core.st.lock().unwrap(); let z = (s.w as f32, s.h as f32); drop(s); if d.dom.film.insert(n, z) != Some(z) { v.relay(); d.dirty = true; } } drop(v); if panel { d.dirty = true; }
-                self.js(|p| { let x = p.node(Some(n)); p.js("avEv", &[x, Value::s(e)]) });
+                self.js(|p| { let x = p.node(Some(n)); if !matches!(x, crate::js::vm::Value::Null) { p.js("avEv", &[x, Value::s(e)]); } });
             }
             _ => {}
         }
@@ -287,7 +287,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
     fn films(&mut self) {
         let vh = self.vh; let off = self.hidden || self.veil; let Some(d) = &mut self.doc else { return }; let mut v = self.view.borrow_mut(); if v.media.is_empty() { return; } let mut on: Vec<u64> = vec![]; if let (Some(l), false) = (&d.list, off) { for i in &l.items { if let Item::Video { r, id, .. } = &i.it { let y = r.y - l.off(i.layer, d.scroll); if y < vh + 100.0 && y + r.h > -100.0 && r.w > 1.0 { on.push(*id); } } } }
         let mut gone = vec![]; for (n, m) in v.media.iter_mut() { let see = on.contains(&(m.core.id as u64)); if m.core.seen.swap(see, Relaxed) != see && see { m.m.send(crate::player::Do::Show); } let live = d.dom.live(*n); if std::mem::replace(&mut m.live, live) && !live && m.play { gone.push(*n); } }
-        drop(v); for n in gone { self.js(|p| { let x = p.node(Some(n)); p.js("avGone", &[x]) }); }
+        drop(v); for n in gone { self.js(|p| { let x = p.node(Some(n)); if !matches!(x, crate::js::vm::Value::Null) { p.js("avGone", &[x]); } }); }
     }
     fn sock(&mut self, n: u32, o: crate::ws::Op) {
         use crate::ws::*; let ok = match &o { Op::Open { url, .. } => self.allowed(url), _ => true }; let (top, outer) = self.site(); let Some(d) = &mut self.doc else { return };
@@ -366,7 +366,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
         if let Some((n, x, y)) = d.glide { let mut v = self.view.borrow_mut(); let s = v.scroller(&d.dom, n).unwrap_or([x, y, 0.0, 0.0]); let k = 1.0 - (-(d.last.elapsed().as_secs_f32().min(0.05)) * 17.0).exp(); let (a, b) = (s[0] + (x - s[0]) * k, s[1] + (y - s[1]) * k); let end = (a - x).abs() < 0.5 && (b - y).abs() < 0.5; let ok = v.scroll(&d.dom, n, if end { x } else { a }, if end { y } else { b }); if end || !ok { d.glide = None; } if ok && d.page.is_some() { d.rolled.push(n); } }
         d.dirty = false; d.shown = true; d.asap = false; d.seen = d.dom.ver; d.calm = d.page.as_ref().is_some_and(|p| p.stage >= 2);
         let mut v = self.view.borrow_mut(); v.tick(&d.dom); let mut list = { let h = v.hovers(); if v.turn(&mut d.dom, 2, d.active) { d.seen = d.dom.ver; } let mut l = v.paint(&d.dom, d.focus.as_ref(), d.page.is_some() || h || !d.kids.is_empty()); l.moves = h || !d.kids.is_empty(); l.keys = typing; l }; d.anim = v.busy(&d.dom, d.scroll);
-        if let Some(p) = &d.page { list.js = true; list.moves |= p.hears(&["mousemove", "mouseover", "mouseout", "mouseenter", "mouseleave", "pointermove", "pointerover", "pointerout", "pointerenter", "pointerleave"]); list.wheel = if p.hears(&["wheel!"]) { 2 } else { p.hears(&["wheel"]) as u8 }; list.keys |= p.hears(&["keydown", "keyup", "keypress"]) || d.active.is_some(); }
+        if let Some(p) = &d.page { list.js = true; list.moves |= p.hears(&["mousemove", "mouseover", "mouseout", "mouseenter", "mouseleave", "pointermove", "pointerover", "pointerout", "pointerenter", "pointerleave"]); list.wheel = if p.hears(&["wheel!"]) { 2 } else { p.hears(&["wheel"]) as u8 }; if list.wheel == 1 && !p.vm.host.grabs.is_empty() { list.grabs = v.under(&d.dom, &p.vm.host.grabs); } list.keys |= p.hears(&["keydown", "keyup", "keypress"]) || d.active.is_some(); }
         let w: Vec<String> = std::mem::take(&mut v.want).into_iter().filter(|u| !v.images.contains_key(u)).collect(); drop(v);
         let t = d.page.is_some(); let faces = self.view.borrow_mut().faces(&d.dom); d.cost = t0.elapsed();
         d.last = Instant::now();
@@ -377,7 +377,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
     }
     /// transitionend, animationend и другие
     fn moved_events(&mut self) {
-        let l = std::mem::take(&mut self.view.borrow_mut().motions.fired); if l.is_empty() { return; } self.js(|p| for f in l { if f.js == 0 && !p.hears(&[f.kind]) { continue; } let n = p.node(Some(f.key.0)); p.js("moved", &[n, crate::js::vm::Value::s(f.kind), crate::js::vm::Value::s(&f.name), crate::js::vm::Value::Num(f.time as f64), crate::js::vm::Value::Num(f.key.1 as f64), crate::js::vm::Value::Num(f.js as f64)]); });
+        let l = std::mem::take(&mut self.view.borrow_mut().motions.fired); if l.is_empty() { return; } self.js(|p| for f in l { if f.js == 0 && !p.hears(&[f.kind]) { continue; } let n = p.node(Some(f.key.0)); /* элемент уже удалён и забыт */ if matches!(n, crate::js::vm::Value::Null) { continue; } p.js("moved", &[n, crate::js::vm::Value::s(f.kind), crate::js::vm::Value::s(&f.name), crate::js::vm::Value::Num(f.time as f64), crate::js::vm::Value::Num(f.key.1 as f64), crate::js::vm::Value::Num(f.js as f64)]); });
     }
     /// Картинки с loading=lazy грузятся, только когда до них осталось около двух экранов
     fn lazy(&mut self, w: Vec<String>) -> Vec<String> {

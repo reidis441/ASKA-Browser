@@ -142,8 +142,8 @@ impl Enc {
     pub fn find(&self, id: u64) -> Option<Arc<Img>> { self.imgs.get(&id).map(|x| x.0.clone()).or_else(|| self.prev.get(&id).cloned()) }
     fn write(&mut self, l: &Arc<List>, out: &mut Vec<u8>, im: &mut HashMap<u64, (Arc<Img>, u64)>, ls: &mut HashMap<usize, (Arc<List>, u32)>, deep: u32) {
         let mut f = Fonts::default(); let mut b = Vec::with_capacity(l.items.len() * 64 + 256); let o = &mut b;
-        let List { js, clear, frames, moves, keys, wheel, boxes, sticks, areas, vh, items, clips, hits, w, h, bg, anchors } = &**l;
-        js.put(o); clear.put(o); frames.put(o); moves.put(o); keys.put(o); wheel.put(o); boxes.put(o); sticks.put(o); areas.put(o); vh.put(o); clips.put(o); hits.put(o); w.put(o); h.put(o); bg.put(o);
+        let List { js, clear, frames, moves, keys, wheel, grabs, boxes, sticks, areas, vh, items, clips, hits, w, h, bg, anchors } = &**l;
+        js.put(o); clear.put(o); frames.put(o); moves.put(o); keys.put(o); wheel.put(o); grabs.put(o); boxes.put(o); sticks.put(o); areas.put(o); vh.put(o); clips.put(o); hits.put(o); w.put(o); h.put(o); bg.put(o);
         (anchors.len() as u32).put(o); for (k, v) in anchors { k.put(o); v.put(o); }
         (items.len() as u32).put(o);
         for i in items {
@@ -156,7 +156,7 @@ impl Enc {
                     o.push(5); r.put(o); dest.put(o); rad.put(o); tile.put(o); img.id.put(o);
                     if im.get(&img.id).or_else(|| self.imgs.get(&img.id)).is_some_and(|x| x.1 == img.ver) { o.push(0); } else { o.push(1); img.w.put(o); img.h.put(o); img.raw.put(o); }
                     im.insert(img.id, (img.clone(), img.ver)); }
-                Item::Path { d, m, fill, stroke, sw, evenodd } => { o.push(6); d.put(o); m.put(o); fill.put(o); stroke.put(o); sw.put(o); evenodd.put(o); } Item::Caret { r, c } => { o.push(7); r.put(o); c.put(o); } Item::Video { r, dest, id, rad } => { o.push(9); r.put(o); dest.put(o); (*id as u32).put(o); rad.put(o); }
+                Item::Path { d, m, fill, stroke, sw, evenodd } => { o.push(6); d.put(o); m.put(o); fill.put(o); stroke.put(o); sw.put(o); evenodd.put(o); } Item::Caret { r, c } => { o.push(7); r.put(o); c.put(o); } Item::Video { r, dest, id, rad } => { o.push(9); r.put(o); dest.put(o); (*id as u32).put(o); rad.put(o); } Item::Frost { r, blur, rad } => { o.push(10); r.put(o); blur.put(o); rad.put(o); }
                 Item::Frame { r, list, sy } => {
                     o.push(8); r.put(o); sy.put(o); let p = Arc::as_ptr(list) as usize;
                     if deep >= DEEP { o.push(2); } else if let Some(n) = ls.get(&p).map(|x| x.1) { o.push(0); n.put(o); }
@@ -190,7 +190,7 @@ impl Dec {
         if deep > DEEP { return None; } let (mut own, mut kids) = (vec![], vec![]);
         let n = u32::get(r)? as usize; if n > r.left() { return None; } let mut fonts = Vec::with_capacity(n.min(256));
         for _ in 0..n { let k = FontKey { family: (mk.font)(Wire::get(r)?), size: u32::get(r)?.clamp(1, 64 * 4000), weight: u16::get(r)?.clamp(1, 999), italic: Wire::get(r)? }; fonts.push(Arc::new(k)); }
-        let (js, clear, frames, moves, keys, wheel) = (Wire::get(r)?, Wire::get(r)?, Vec::<(u32, R, u32, u16)>::get(r)?, Wire::get(r)?, Wire::get(r)?, Wire::get(r)?);
+        let (js, clear, frames, moves, keys, wheel, grabs) = (Wire::get(r)?, Wire::get(r)?, Vec::<(u32, R, u32, u16)>::get(r)?, Wire::get(r)?, Wire::get(r)?, Wire::get(r)?, Vec::<(R, u16)>::get(r)?);
         let (boxes, sticks, areas, vh, clips, hits) = (Vec::<(R, u32, u16, u32)>::get(r)?, Vec::<Stick>::get(r)?, Vec::<Area>::get(r)?, f32::get(r)?, Vec::<(R, f32)>::get(r)?, Vec::<Hit>::get(r)?); let (w, h, bg) = (Wire::get(r)?, Wire::get(r)?, Wire::get(r)?);
         let k = clips.len() as u32; if k == 0 || frames.iter().any(|x| x.2 >= k) || boxes.iter().any(|x| x.1 >= k) || areas.iter().any(|x| x.clip >= k) || hits.iter().any(|x| x.clip >= k) { return None; }
         // Границы сдвига липких блоков попадают в clamp, который не прощает перепутанных концов
@@ -209,6 +209,7 @@ impl Dec {
                     own.push(id); im.insert(id, img.clone()); Item::Image { r: q, dest, img, rad, tile }
                 }
                 6 => Item::Path { d: { let s = get_str(r)?; let d = match self.paths.get_key_value(s) { Some(x) => x.0.clone(), None => s.into() }; self.paths.insert(d.clone(), self.turn); d }, m: Wire::get(r)?, fill: Wire::get(r)?, stroke: Wire::get(r)?, sw: Wire::get(r)?, evenodd: Wire::get(r)? }, 7 => Item::Caret { r: Wire::get(r)?, c: Wire::get(r)? }, 9 => Item::Video { r: Wire::get(r)?, dest: Wire::get(r)?, id: crate::sound::key(mk.own, u32::get(r)?), rad: Wire::get(r)? },
+                10 => Item::Frost { r: Wire::get(r)?, blur: f32::get(r)?.clamp(0.0, 200.0), rad: Wire::get(r)? },
                 8 => {
                     let (q, sy) = (Wire::get(r)?, Wire::get(r)?);
                     let list = match u8::get(r)? { 0 => { let n = u32::get(r)?; kids.push(n); match ls.get(&n) { Some(l) => l.0.clone(), None => { let l = self.lists.get(&n)?.clone(); self.keep(&l.1, im, ls); ls.insert(n, l.clone()); l.0 } } } 1 => { let n = u32::get(r)?; kids.push(n); let l = self.read(r, mk, im, ls, deep + 1)?; ls.insert(n, l.clone()); l.0 } _ => continue };
@@ -218,7 +219,7 @@ impl Dec {
             };
             items.push(DItem { y0, y1, clip, layer, alpha, it });
         }
-        Some((Arc::new(List { js, clear, frames, moves, keys, wheel, boxes, sticks, areas, vh, items, clips, hits, w, h, bg, anchors }), Arc::new((own, kids))))
+        Some((Arc::new(List { js, clear, frames, moves, keys, wheel, grabs, boxes, sticks, areas, vh, items, clips, hits, w, h, bg, anchors }), Arc::new((own, kids))))
     }
     /// То же множество, что и у пишущей стороны: всё, на что ссылается оставленный список
     fn keep(&self, l: &(Vec<u64>, Vec<u32>), im: &mut HashMap<u64, Arc<Img>>, ls: &mut Lists) {

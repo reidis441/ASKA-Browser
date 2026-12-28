@@ -29,4 +29,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/aska.exe dist/ASKA-Setup.exe --verify-tag --title "ASKA ${GITHUB_REF_NAME#v}" --notes "Для установки скачайте и запустите ASKA-Setup.exe. Файл aska.exe — сам браузер, он работает и без установки. Нужна 64-разрядная Windows 10 или 11."
+        run: |
+          # Список изменений этой версии из docs/CHANGELOG.md
+          v="${GITHUB_REF_NAME#v}"
+          { tr -d '\r' < docs/CHANGELOG.md | awk -v v="$v" '/^## /{on=($2==v);next} on'; echo "Для установки скачайте и запустите ASKA-Setup.exe. Файл aska.exe — сам браузер, он работает и без установки. Нужна 64-разрядная Windows 10 или 11."; } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/aska.exe dist/ASKA-Setup.exe --verify-tag --title "ASKA $v" --notes-file notes.md

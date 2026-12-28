@@ -194,6 +194,16 @@ impl View {
         self.hits = std::mem::take(&mut l.boxes).into_iter().map(|(r, c, f, n)| (r, l.clips[c as usize].0, f, n)).collect(); self.sticks = l.sticks.clone();
         l
     }
+    /// Рамки узлов из набора и их потомков, вылезающих наружу
+    pub fn under(&self, d: &Dom, set: &std::collections::HashSet<Id>) -> Vec<(R, u16)> {
+        let mut memo: HashMap<Id, bool> = HashMap::new(); let mut o: Vec<(R, u16)> = vec![];
+        for (r, c, l, n) in &self.hits {
+            let (mut p, mut way, mut yes) = (Some(*n), vec![], false);
+            while let Some(x) = p { if let Some(k) = memo.get(&x) { yes = *k; break; } way.push(x); if set.contains(&x) { yes = true; break; } p = d.up(x); }
+            for x in way { memo.insert(x, yes); }
+            let q = r.intersect(c); if yes && q.w > 0.0 && q.h > 0.0 && o.len() < 5000 && !o.last().is_some_and(|(b, m)| m == l && b.intersect(&q) == q) { o.push((q, *l)); }
+        } o
+    }
     /// Узел под точкой (x, y) документа при прокрутке (sx, sy)
     pub fn hit(&mut self, d: &Dom, x: f32, y: f32, sx: f32, sy: f32) -> Option<Id> {
         self.hits.iter().rev().find(|(r, c, f, n)| { let (x, y) = (x - sx, y - sy + off(&self.sticks, self.env.vh, *f, sy)); r.has(x, y) && c.has(x, y) && (*n as usize) < d.nodes.len() && d.is_element(*n) && d.live(*n) }).map(|h| h.3)

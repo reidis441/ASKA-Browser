@@ -62,15 +62,15 @@ impl Page {
     }
     pub fn js(&mut self, name: &str, a: &[Value]) -> Value { self.enter(|vm| match js(vm, name, a) { Ok(v) => v, Err(e) => { report(vm, e); Undef } }) }
     pub fn node(&mut self, n: Option<Id>) -> Value { match n { Some(n) => wrap(&mut self.vm, n), None => Null } }
-    pub fn fire(&mut self, n: Id, ty: &str) { let t = self.node(Some(n)); self.js("fire", &[t, Value::s(ty)]); }
-    pub fn fire_up(&mut self, n: Id, ty: &str) { let t = self.node(Some(n)); let o = self.vm.object(); self.vm.keep.push(Obj(o)); self.vm.set_s(o, "bubbles", Bool(true)); self.js("fire", &[t, Value::s(ty), Obj(o)]); self.vm.keep.pop(); }
+    pub fn fire(&mut self, n: Id, ty: &str) { let t = self.node(Some(n)); if matches!(t, Null) { return; } self.js("fire", &[t, Value::s(ty)]); }
+    pub fn fire_up(&mut self, n: Id, ty: &str) { let t = self.node(Some(n)); if matches!(t, Null) { return; } let o = self.vm.object(); self.vm.keep.push(Obj(o)); self.vm.set_s(o, "bubbles", Bool(true)); self.js("fire", &[t, Value::s(ty), Obj(o)]); self.vm.keep.pop(); }
     pub fn focus_from(&mut self, n: Option<Id>, old: Option<Id>) { let (a, b) = (self.node(n), self.node(old)); self.js("focusFrom", &[a, b]); }
     pub fn told(&mut self, n: u32, s: &str) { self.js("heard", &[Value::s(s), Num(n as f64)]); }
     pub fn sock(&mut self, n: u32, s: crate::ws::Say) {
         use crate::ws::Say; self.enter(|vm| { let k = vm.keep.len(); let a = match s { Say::Open(p) => vec![Num(0.0), Value::s(&p)], Say::Text(t) => vec![Num(1.0), Value::s(&t)], Say::Bin(b) => { let b = u8a(vm, b); vm.keep.push(b.clone()); vec![Num(2.0), b] } Say::Close(c, w, ok) => vec![Num(3.0), Num(c as f64), Value::s(&w), Bool(ok)] };
             let mut v = vec![Num(n as f64)]; v.extend(a); let r = js(vm, "socked", &v); vm.keep.truncate(k); if let Err(e) = r { report(vm, e); } });
     }
-    pub fn input(&mut self, n: Id, data: Option<&str>, ty: &str) { let t = self.node(Some(n)); self.js("input", &[t, data.map(Value::s).unwrap_or(Null), Value::s(ty)]); }
+    pub fn input(&mut self, n: Id, data: Option<&str>, ty: &str) { let t = self.node(Some(n)); if matches!(t, Null) { return; } self.js("input", &[t, data.map(Value::s).unwrap_or(Null), Value::s(ty)]); }
     /// Есть ли наблюдатели видимости и размеров
     pub fn watching(&self) -> bool { self.vm.host.eyes }
     /// Заявки, появившиеся за время работы скрипта

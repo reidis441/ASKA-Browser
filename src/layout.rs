@@ -493,7 +493,7 @@ impl<'a> Ctx<'a> {
         let (he, ve) = (b.hedge(), b.vedge());
         // Ширина
         let avail = (cw - b.m[1] - b.m[3]).max(0.0);
-        let shrink = is_inline(b.disp) || st.float != Side::None || st.out_of_flow() || matches!(b.disp, Display::Table | Display::InlineTable);
+        let shrink = is_inline(b.disp) || st.float != Side::None || st.out_of_flow() || matches!(b.disp, Display::Table | Display::InlineTable) || b.node != NONE && !matches!(b.disp, Display::Cell) && self.dom.tag(b.node) == "button";
         let lim = |s: &Self, b: &mut LBox, w: f32| -> f32 {
             let mut w = w;
             match st.maxw { L::Auto => {} L::MinC => { let m = s_int(s, b).0; w = w.min(m) } L::MaxC | L::FitC => { let m = s_int(s, b).1; w = w.min(m) } ref l => if let Some(m) = l.px(Some(cw)) { w = w.min(if st.border_box { m.max(he) } else { m + he }) } }
@@ -508,6 +508,8 @@ impl<'a> Ctx<'a> {
         if b.replaced() {
             let w0 = fw.or(st.w.px(Some(cw)).map(|w| self.to_border(b, w)));
             let h0 = fh.or(hpx);
+            // У рисунка SVG с одним viewBox своего размера нет: он занимает всю ширину
+            let w0 = w0.or_else(|| matches!(&b.kind, Kind::Svg(s) if s.w.is_none() && s.h.is_none() && s.vb.is_some() && h0.is_none() && fh.is_none()).then(|| (cw - b.m[1] - b.m[3]).max(he)));
             let (nw, nh) = self.natural(b, w0.map(|w| w - he), h0.map(|h| h - ve));
             let mut w = w0.unwrap_or(nw + he); let mut h = h0.unwrap_or(nh + ve);
             if fw.is_none() { let l = lim(self, b, w); if l != w { if h0.is_none() && !matches!(b.kind, Kind::Ctl(_)) && w > he { h = (l - he) * (h - ve) / (w - he) + ve; } w = l; } }
@@ -542,11 +544,11 @@ impl<'a> Ctx<'a> {
                 let (ol, ot) = (b.ol(), b.ot());
                 if own {
                     let mut f = Bfc::default();
-                    let h = if b.inl.is_empty() { self.flow(b, iw, ih, &mut f, ol, ot, true) } else { self.inline(b, iw, &mut f, ol, ot) };
+                    let h = if b.inl.is_empty() { self.flow(b, iw, ih, &mut f, ol, ot, true) } else { self.inline(b, iw, ih, &mut f, ol, ot) };
                     h.max(f.bottom() - ot)
                 } else {
                     let (f, ox, oy) = bfc.unwrap();
-                    if b.inl.is_empty() { self.flow(b, iw, ih, f, ox + ol, oy + ot, false) } else { self.inline(b, iw, f, ox + ol, oy + ot) }
+                    if b.inl.is_empty() { self.flow(b, iw, ih, f, ox + ol, oy + ot, false) } else { self.inline(b, iw, ih, f, ox + ol, oy + ot) }
                 }
             }
         };
@@ -703,6 +705,8 @@ pub fn image_src(dom: &Dom, n: Id) -> Option<String> {
     src.map(Into::into)
 }
 
+/// Есть ли внутри строка, на которую можно выровнять; у пустого блока на строке стоит нижний край
+fn lined(b: &LBox) -> bool { b.replaced() || !matches!(b.disp, Display::Block | Display::InlineBlock | Display::ListItem) || if b.inl.is_empty() { b.ch.iter().any(|c| !c.st.out_of_flow() && c.st.float == Side::None && lined(c)) } else { b.base != b.ot() } }
 pub fn is_cjk(c: char) -> bool { matches!(c as u32, 0x2e80..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff | 0xff00..=0xffef | 0x20000..=0x3ffff) }
 
 // ---------- Строки ----------
@@ -720,7 +724,7 @@ impl<'a> Ctx<'a> {
         let half = (lh - d.asc - d.desc) / 2.0;
         (f, d.asc + half, d.desc + half)
     }
-    fn inline(&mut self, b: &mut LBox, iw: f32, bfc: &mut Bfc, ox: f32, oy: f32) -> f32 {
+    fn inline(&mut self, b: &mut LBox, iw: f32, ih: Option<f32>, bfc: &mut Bfc, ox: f32, oy: f32) -> f32 {
         let st = b.st.clone();
         let (ol, ot) = (b.ol(), b.ot());
         let mut frags = vec![];
@@ -835,13 +839,13 @@ impl<'a> Ctx<'a> {
                 }
                 Inl::Box(k) => {
                     if ch[*k].st.out_of_flow() { ch[*k].x = ol + ln.lo + ln.x; ch[*k].y = ot + ln.y; if !matches!(ch[*k].st.display, Display::Inline | Display::InlineBlock | Display::InlineFlex) && ln.any { ch[*k].x = ol; ch[*k].y = ot + ln.y + strut.0 + strut.1; } continue; }
-                    self.layout(&mut ch[*k], iw, None, None, None, None);
+                    self.layout(&mut ch[*k], iw, ih, None, None, None);
                     let c = &mut ch[*k];
                     let (ow, oh) = (c.w + c.m[1] + c.m[3], c.h + c.m[0] + c.m[2]);
                     if c.st.float != Side::None {
                         let left = c.st.float == Side::Left;
                         let fits = ln.x + ow <= ln.hi - ln.lo || !ln.any;
-                        let mut y = oy + ln.y + if fits { 0.0 } else { strut.0 + strut.1 };
+                        let mut y = oy + ln.y + if fits { 0.0 } else { let (a, d) = ln.p.iter().filter(|p| !matches!(p.k, PK::Open(..) | PK::Close(_))).fold(strut, |s, p| (s.0.max(p.asc - p.shift), s.1.max(p.desc + p.shift))); a + d };
                         if c.st.clear != Side::None { y = y.max(bfc.clear(c.st.clear)); }
                         let (x, y) = bfc.place(left, ow, oh, y, ox, ox + iw);
                         c.x = x - ox + ol + c.m[3]; c.y = y - oy + ot + c.m[0];
@@ -857,7 +861,7 @@ impl<'a> Ctx<'a> {
                     }
                     let c = &ch[*k];
                     let (sh, va) = match c.st.valign { VAlign::Baseline => { let s = shifts.last().unwrap(); (s.0, s.1) } v => (shifts.last().unwrap().0, v) };
-                    let base = if c.replaced() && !matches!(c.kind, Kind::Ctl(_)) || c.st.clips() { c.h + c.m[2] } else { c.base };
+                    let base = if c.replaced() && !matches!(c.kind, Kind::Ctl(_)) || c.st.clips() || !lined(c) { c.h + c.m[2] } else { c.base };
                     let f = self.fonts.id(&st);
                     let xh = self.fonts.get(f).xh;
                     let (mut asc, mut desc, mut shift) = (c.m[0] + base, oh - c.m[0] - base, sh);
@@ -1030,7 +1034,7 @@ impl<'a> Ctx<'a> {
                 Some(v) => cv(self, c, v),
                 None => if cs.clips() { if col { ve } else { he } } else if col {
                     if basis.px(avail).is_some() { let w = cross_w(self, c); self.layout(c, iw, ih, Some(w), None, None); let nh = c.natural_h; match cs.h.px(ih) { Some(h) => nh.min(self.to_border_h(c, h)), None => nh } } else if c.replaced() { ve } else { base }
-                } else { let m = self.intrinsic(c).0; self.edges(c, iw); match cs.w.px(avail) { Some(w) => m.min(self.to_border(c, w)), None => m } },
+                } else { let m = if !c.replaced() && cs.w.px(None).is_some() && !matches!(c.disp, Display::Table | Display::InlineTable) { self.edges(c, 0.0); self.intrinsic_content(c).0 + c.hedge() } else { self.intrinsic(c).0 }; self.edges(c, iw); match cs.w.px(avail) { Some(w) => m.min(self.to_border(c, w)), None => m } },
             };
             let max = (if col { &cs.maxh } else { &cs.maxw }).px(avail).map(|v| cv(self, c, v)).unwrap_or(f32::INFINITY);
             let main = base.min(max).max(min);

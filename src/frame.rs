@@ -114,6 +114,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
             Ev::Sign(_) => {}
             Ev::Focus(on) => if self.key == Some(id) { (self.ev)(Ev::Focus(on)); },
             Ev::Held => if self.grab == Some(id) { (self.ev)(ev); },
+            Ev::Roll(_, 0.0) => {}
             Ev::Roll(_, dy) => { let m = k.max(); if m > 0.0 { k.goal = Some((k.goal.unwrap_or(k.sy) + dy).clamp(0.0, m)); d.dirty = true; } else { (self.ev)(ev); } }
             Ev::Blocked(n) => { k.blocked = n; self.total(); }
             Ev::Download { url, name, size, referrer } => { self.loaded(i); if touched { (self.ev)(Ev::Download { url, name, size, referrer }); } }
@@ -169,7 +170,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
     }
     pub(super) fn wheel(&mut self, n: Id, dx: f32, dy: f32) -> bool {
         let Some(i) = self.at_node(n) else { return false }; let (x, y) = self.inside(i, self.at.0, self.at.1); let d = self.doc.as_mut().unwrap(); let k = &mut d.kids[i];
-        let w = k.list.as_ref().map(|l| l.wheel).unwrap_or(0); if w > 0 { k.eng.send(Cmd::Roll(x, y, dx, dy, 0)); if w == 2 { return true; } }
+        if let Some(l) = k.list.as_ref().filter(|l| l.wheel > 0) { let g = l.grabbed(x, y, k.sy); k.eng.send(Cmd::Roll(x, y, dx, dy, 0)); if g { return true; } }
         if let Some(a) = k.list.as_ref().and_then(|l| l.area(x, y, k.sy, dx, dy)) { k.eng.send(Cmd::Wheel(a.node, dx, dy)); } else { let m = k.max(); k.goal = Some((k.goal.unwrap_or(k.sy) + dy).clamp(0.0, m)); d.dirty = true; } true
     }
     pub(super) fn keys(&self) -> bool { self.key.and_then(|i| self.at_id(i)).is_some_and(|i| self.doc.as_ref().unwrap().kids[i].list.as_ref().is_some_and(|l| l.keys)) }

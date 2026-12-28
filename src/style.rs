@@ -92,7 +92,7 @@ pub struct Style {
     pub gc: (GLine, GLine), pub gr: (GLine, GLine), pub tr: Option<(L, L, f32)>, pub shadow: Vec<Shadow>, pub content: Option<Rc<[Tok]>>, pub fit: Fit,
     pub ratio: Option<f32>, pub fixed_table: bool, /// scrollbar-width: none
     pub nobar: bool, pub hidden_clip: bool, pub columns: u32, /// filter: blur()
-    pub blur: f32, /// переходы и анимации
+    pub blur: f32, pub frost: f32, pub deco_own: bool, /// переходы и анимации
     pub motion: Option<Rc<crate::anim::Motion>>,
 }
 
@@ -108,7 +108,7 @@ impl Style {
             valign: VAlign::Baseline, ofx: Overflow::Visible, ofy: Overflow::Visible, ellipsis: false, clamp: 0, opacity: 1.0, z: None, inset: [L::Auto, L::Auto, L::Auto, L::Auto],
             fdir_col: false, frev: false, fwrap: false, grow: 0.0, shrink: 1.0, basis: L::Auto, order: 0, jc: Al::Normal, ai: Al::Normal, aself: Al::Auto, ac: Al::Normal, ji: Al::Normal, jself: Al::Auto, gap: (L::Px(0.0), L::Px(0.0)),
             cols: Default::default(), rows: Default::default(), areas: Default::default(), acols: vec![], arows: vec![], gflow_col: false, dense: false,
-            gc: (GLine::Auto, GLine::Auto), gr: (GLine::Auto, GLine::Auto), tr: None, shadow: vec![], content: None, fit: Fit::Fill, ratio: None, fixed_table: false, nobar: false, hidden_clip: false, columns: 0, blur: 0.0, motion: None,
+            gc: (GLine::Auto, GLine::Auto), gr: (GLine::Auto, GLine::Auto), tr: None, shadow: vec![], content: None, fit: Fit::Fill, ratio: None, fixed_table: false, nobar: false, hidden_clip: false, columns: 0, blur: 0.0, frost: 0.0, deco_own: false, motion: None,
         }
     }
     /// Стиль потомка до применения правил: наследуемое от родителя, остальное начальное.
@@ -463,12 +463,13 @@ pub fn apply(s: &mut Style, parent: &Style, name: &str, t: &[Tok], cx: &Cx, fam:
             let mut d = 0;
             for x in &p { match ident(x).as_deref() { Some("underline") => d |= 1, Some("line-through") => d |= 2, Some("overline") => d |= 4, _ => if let Some(c) = color(x, cur, cx) { s.deco_color = Some(c) } } }
             // none отменяет только собственное подчёркивание, но для ссылок (инлайн) это и нужно
-            s.deco = d;
+            s.deco = d; s.deco_own = true;
         }
         "text-decoration-color" => set!(deco_color, color(f0, cur, cx)),
         "white-space" => set!(ws, match idr? { "normal" => Ws::Normal, "nowrap" => Ws::Nowrap, "pre" => Ws::Pre, "pre-wrap" | "break-spaces" => Ws::PreWrap, "pre-line" => Ws::PreLine, _ => return None }),
         "text-wrap" | "text-wrap-mode" => { if idr == Some("nowrap") { s.ws = Ws::Nowrap } else if s.ws == Ws::Nowrap { s.ws = Ws::Normal } }
         "word-break" => { s.break_all = idr == Some("break-all"); if idr == Some("break-word") { s.break_word = true; s.any = true; } }
+        "backdrop-filter" | "-webkit-backdrop-filter" => s.frost = p.iter().find_map(|t| if let Tok::Func(f, a) = t { if &**f == "blur" { a.first().and_then(|t| pxlen(t, cx)) } else { None } } else { None }).unwrap_or(0.0).clamp(0.0, 200.0),
         "filter" | "-webkit-filter" => s.blur = p.iter().find_map(|t| if let Tok::Func(f, a) = t { if &**f == "blur" { a.first().and_then(|t| pxlen(t, cx)) } else { None } } else { None }).unwrap_or(0.0),
         "overflow-wrap" | "word-wrap" => { s.break_word = matches!(idr?, "break-word" | "anywhere"); s.any = idr == Some("anywhere"); }
         "list-style" | "list-style-type" => for x in &p { match ident(x).as_deref() {
@@ -606,7 +607,7 @@ pub fn apply(s: &mut Style, parent: &Style, name: &str, t: &[Tok], cx: &Cx, fam:
         "aspect-ratio" => { let n: Vec<f32> = p.iter().filter_map(|t| num(t, cx)).collect(); s.ratio = match n[..] { [a] if a > 0.0 => Some(a), [a, b] if a > 0.0 && b > 0.0 => Some(a / b), _ => None }; }
         "table-layout" => set!(fixed_table, idr? == "fixed"),
         "clip" => set!(hidden_clip, matches!(f0, Tok::Func(_, a) if a.iter().all(|t| matches!(t, Tok::Ws | Tok::Comma | Tok::Num(_) | Tok::Dim(..)) && !matches!(t, Tok::Num(n) | Tok::Dim(n, _) if *n > 1.0)))),
-        "clip-path" => set!(hidden_clip, matches!(f0, Tok::Func(f, a) if &**f == "inset" && matches!(a.first(), Some(Tok::Pct(p)) if *p >= 50.0))),
+        "clip-path" => set!(hidden_clip, match f0 { Tok::Func(f, a) if &**f == "inset" => matches!(a.first(), Some(Tok::Pct(p)) if *p >= 50.0), Tok::Func(f, a) if &**f == "polygon" => flat(a), Tok::Func(f, a) if &**f == "circle" => matches!(a.first(), Some(Tok::Num(v) | Tok::Dim(v, _) | Tok::Pct(v)) if *v == 0.0), _ => false }),
         "scrollbar-width" => set!(nobar, idr == Some("none")),
         "color-scheme" => if cx.env.dark && p.iter().any(|t| ident(t).as_deref() == Some("dark")) && s.color == BLACK { s.color = 0xe8e8e8ff },
         "column-count" | "columns" => set!(columns, p.iter().find_map(|t| if let Tok::Num(n) = t { Some(*n as u32) } else { None }).unwrap_or(0)),
@@ -715,6 +716,8 @@ impl Styler {
             cx.fs = s.fs;
             if is_root { cx.root = s.fs; }
         }
+        // Подчёркивание ссылки не переходит на вынесенные из строки блоки: значки, плашки
+        if !s.deco_own && s.deco != 0 && (matches!(s.pos, Position::Absolute | Position::Fixed) || s.float != Side::None || matches!(s.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid)) { s.deco = 0; }
         s
     }
 }
@@ -856,6 +859,9 @@ fn named(n: &str) -> Option<u32> {
         _ => return None,
     })
 }
+
+/// Многоугольник без площади: так прячут подписи для программ чтения с экрана
+fn flat(a: &[Tok]) -> bool { let v: Vec<f32> = a.iter().filter_map(|t| match t { Tok::Num(v) | Tok::Dim(v, _) | Tok::Pct(v) => Some(*v), _ => None }).collect(); v.len() >= 4 && v.len() % 2 == 0 && (v.iter().step_by(2).all(|x| *x == v[0]) || v.iter().skip(1).step_by(2).all(|x| *x == v[1])) }
 
 #[cfg(test)]
 mod tests {

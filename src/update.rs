@@ -1,4 +1,5 @@
-//! Обновления через GitHub Releases. Файл принимается, только если совпал SHA-256 из ответа GitHub.
+//! Обновления через GitHub Releases. Версия, размер, SHA-256 и список изменений лежат в репозитории в updates/latest.txt
+//! и подписаны ключом, которого нет ни на GitHub, ни в репозитории: взлом учётной записи не даст подсунуть чужую программу.
 use crate::net::{self, Req};
 use crate::url::Url;
 use std::io::Write;
@@ -47,35 +48,71 @@ fn string(b: &[u8], i: &mut usize) -> Option<String> {
     }
 }
 
+// ---------- Список изменений ----------
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note { pub version: String, pub date: String, pub title: String, pub items: Vec<String> }
+pub const LOG: &str = include_str!("../docs/CHANGELOG.md");
+/// Разбирает «## 0.6.0 · 28.12.2026 — Название» и пункты под ним
+pub fn notes(s: &str) -> Vec<Note> {
+    let mut o: Vec<Note> = vec![];
+    for l in s.lines() {
+        if let Some(h) = l.strip_prefix("## ") { let (a, title) = h.split_once(" — ").unwrap_or((h, "")); let (v, d) = a.split_once(" · ").unwrap_or((a, "")); o.push(Note { version: v.trim().into(), date: d.trim().into(), title: title.trim().into(), items: vec![] }); }
+        else if let (Some(i), Some(n)) = (l.strip_prefix("- "), o.last_mut()) { n.items.push(i.trim().into()); }
+    }
+    o
+}
+
 // ---------- Версии и выпуск ----------
 #[derive(Debug, Clone)]
-pub struct Release { pub version: String, pub notes: String, pub url: Url, pub size: u64, pub sha: String }
+pub struct Release { pub version: String, pub notes: Vec<Note>, pub url: Url, pub size: u64, pub sha: String }
 
 pub fn newer(a: &str, b: &str) -> bool {
     let p = |s: &str| -> Vec<u32> { s.trim().trim_start_matches(['v', 'V']).split(['-', '+']).next().unwrap_or("").split('.').map(|x| x.parse().unwrap_or(0)).collect() };
     let (mut a, mut b) = (p(a), p(b)); let n = a.len().max(b.len()); a.resize(n, 0); b.resize(n, 0); a > b
 }
-fn release(j: &J) -> Option<Release> {
-    let a = j.get("assets").arr().iter().find(|a| a.get("name").str().eq_ignore_ascii_case(ASSET))?;
-    let url = Url::parse(a.get("browser_download_url").str())?;
-    // Файл берём только из своего репозитория и только по HTTPS
-    if url.scheme != "https" || url.host != "github.com" || !url.path.to_ascii_lowercase().starts_with(&format!("/{}/releases/download/", REPO.to_ascii_lowercase())) { return None; }
-    let sha = a.get("digest").str().strip_prefix("sha256:")?.to_ascii_lowercase();
-    if sha.len() != 64 { return None; }
-    Some(Release { version: j.get("tag_name").str().trim_start_matches(['v', 'V']).to_string(), notes: j.get("body").str().to_string(), url, size: a.get("size").num() as u64, sha })
+/// Открытая половина ключа. Закрытая хранится только у автора, см. examples/sign.rs
+const KEY: &str = include_str!("../assets/update.pub");
+/// Первая строка файла — подпись всего, что идёт после неё. Непонятное и неподписанное отбрасывается целиком.
+pub fn read(s: &str, key: &str) -> std::result::Result<Release, String> {
+    let s = s.replace('\r', ""); let (sig, text) = s.split_once('\n').unwrap_or(("", ""));
+    if !sig.strip_prefix("signature ").is_some_and(|x| sign::check(key, text, x)) { return Err("Подпись обновления не сошлась, оно отклонено".into()); }
+    let (h, log) = text.split_once("\n\n").unwrap_or((text, "")); let get = |k: &str| h.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(' ')).unwrap_or("");
+    let (version, sha, size) = (get("version"), get("sha256"), get("size").parse().unwrap_or(0));
+    if get("aska-update") != "1" || version.is_empty() || !version.bytes().all(|c| c.is_ascii_digit() || c == b'.') || sha.len() != 64 || size == 0 { return Err("Непонятное описание обновления".into()); }
+    let url = Url::parse(&format!("https://github.com/{REPO}/releases/download/v{version}/{ASSET}")).ok_or("Непонятный адрес обновления")?;
+    Ok(Release { version: version.into(), notes: notes(log), url, size, sha: sha.to_ascii_lowercase() })
 }
 /// Только для проверки на локальном сервере: ASKA_MOCK="адрес|размер|sha256". В выпускаемой сборке этого кода нет.
 #[cfg(feature = "mock")]
-pub fn latest() -> std::result::Result<Release, String> { let v = std::env::var("ASKA_MOCK").map_err(|_| "нет ASKA_MOCK")?; let p: Vec<&str> = v.split('|').collect(); Ok(Release { version: "0.9.0".into(), notes: String::new(), url: Url::parse(p[0]).unwrap(), size: p[1].parse().unwrap(), sha: p[2].into() }) }
+pub fn latest() -> std::result::Result<Release, String> { let v = std::env::var("ASKA_MOCK").map_err(|_| "нет ASKA_MOCK")?; let p: Vec<&str> = v.split('|').collect(); Ok(Release { version: "9.9.0".into(), notes: notes("## 9.9.0 · 01.02.2027 — Проверка\n- Первое изменение\n- Второе\n## 9.8.0 · 01.01.2027 — Ещё одна\n- Пропущенная версия"), url: Url::parse(p[0]).unwrap(), size: p[1].parse().unwrap(), sha: p[2].into() }) }
 /// Последний выпуск. Err — человекочитаемая причина.
 #[cfg(not(feature = "mock"))]
 pub fn latest() -> std::result::Result<Release, String> {
-    let url = Url::parse(&format!("https://api.github.com/repos/{REPO}/releases/latest")).unwrap();
-    let mut r = net::open(&Req { url, accept: "application/vnd.github+json", ..Default::default() }).map_err(|e| e.to_string())?;
-    match r.status { 200 => {} 404 => return Err("На GitHub пока нет опубликованных выпусков".into()), 403 | 429 => return Err("GitHub временно ограничил число запросов, попробуйте позже".into()), s => return Err(format!("GitHub ответил кодом {s}")) }
-    let b = r.read_all(4 << 20).map_err(|e| e.to_string())?;
-    let j = J::parse(&String::from_utf8_lossy(&b)).ok_or("Непонятный ответ GitHub")?;
-    release(&j).ok_or_else(|| format!("В выпуске нет файла {ASSET} с контрольной суммой"))
+    let url = Url::parse(&format!("https://raw.githubusercontent.com/{REPO}/main/updates/latest.txt")).unwrap();
+    let mut r = net::open(&Req { url, accept: "text/plain", ..Default::default() }).map_err(|e| e.to_string())?;
+    match r.status { 200 => {} 404 => return Err("Описание обновления пока не опубликовано".into()), 403 | 429 => return Err("GitHub временно ограничил число запросов, попробуйте позже".into()), s => return Err(format!("GitHub ответил кодом {s}")) }
+    let b = r.read_all(1 << 20).map_err(|e| e.to_string())?;
+    read(&String::from_utf8_lossy(&b), KEY.trim())
+}
+
+/// Подпись ECDSA P-256 средствами Windows. Ключи и подпись записаны шестнадцатеричными цифрами.
+pub mod sign {
+    use super::*;
+    use windows::core::{Result, PCWSTR};
+    fn hex(b: &[u8]) -> String { b.iter().map(|b| format!("{b:02x}")).collect() }
+    fn bytes(s: &str) -> Option<Vec<u8>> { let s = s.trim().as_bytes(); if s.len() % 2 != 0 { return None; } s.chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect() }
+    fn digest(s: &str) -> Vec<u8> { let mut h = Sha::new(); h.add(s.as_bytes()); bytes(&h.hex()).unwrap_or_default() }
+    struct Key(BCRYPT_KEY_HANDLE);
+    impl Drop for Key { fn drop(&mut self) { unsafe { let _ = BCryptDestroyKey(self.0); } } }
+    fn load(kind: PCWSTR, b: &[u8]) -> Option<Key> { let mut k = BCRYPT_KEY_HANDLE::default(); unsafe { BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, None, kind, &mut k, b, 0) }.ok().ok()?; Some(Key(k)) }
+    fn dump(k: &Key, kind: PCWSTR) -> Result<String> { let (mut b, mut n) = ([0u8; 256], 0); unsafe { BCryptExportKey(k.0, None, kind, Some(&mut b), &mut n, 0) }.ok()?; Ok(hex(&b[..n as usize])) }
+    pub fn check(key: &str, text: &str, sig: &str) -> bool {
+        let (Some(k), Some(s)) = (bytes(key), bytes(sig)) else { return false }; if s.len() != 64 { return false; }
+        load(BCRYPT_ECCPUBLIC_BLOB, &k).is_some_and(|k| unsafe { BCryptVerifySignature(k.0, None, &digest(text), &s, BCRYPT_FLAGS(0)) }.is_ok())
+    }
+    /// Новая пара: закрытый и открытый ключ
+    pub fn pair() -> Result<(String, String)> { unsafe { let mut k = BCRYPT_KEY_HANDLE::default(); BCryptGenerateKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, &mut k, 256, 0).ok()?; let k = Key(k); BCryptFinalizeKeyPair(k.0, 0).ok()?; Ok((dump(&k, BCRYPT_ECCPRIVATE_BLOB)?, dump(&k, BCRYPT_ECCPUBLIC_BLOB)?)) } }
+    pub fn make(key: &str, text: &str) -> Option<String> { let k = load(BCRYPT_ECCPRIVATE_BLOB, &bytes(key)?)?; let (mut o, mut n) = ([0u8; 64], 0); unsafe { BCryptSignHash(k.0, None, &digest(text), Some(&mut o), &mut n, BCRYPT_FLAGS(0)) }.ok().ok()?; (n == 64).then(|| hex(&o)) }
 }
 
 pub struct Sha(BCRYPT_HASH_HANDLE);
@@ -131,17 +168,21 @@ pub fn cleanup() { let p = exe().with_file_name("aska.old.exe"); if p.exists() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn js(url: &str, dg: &str) -> String { format!(r#"{{"tag_name":"v0.2.0","body":"Привет\n\u041c\ud83d\ude00","assets":[{{"name":"other.zip"}},{{"name":"aska.exe","size":12,"digest":"{dg}","browser_download_url":"{url}"}}]}}"#) }
+    fn js(url: &str, dg: &str) -> String { format!(r#"{{"body":"Привет\n\u041c\ud83d\ude00","assets":[{{"name":"other.zip"}},{{"name":"aska.exe","size":12,"digest":"{dg}","browser_download_url":"{url}"}}]}}"#) }
     #[test] fn json() { let j = J::parse(&js("x", "y")).unwrap(); assert_eq!(j.get("body").str(), "Привет\nМ😀"); assert!(J::parse("[1,2").is_none()); assert!(J::parse(&"[".repeat(9999)).is_none()); assert_eq!(J::parse("[1,-2.5e1]").unwrap().arr()[1].num(), -25.0); }
     #[test] fn versions() { assert!(newer("v0.2.0", "0.1.9")); assert!(newer("0.10", "0.9.9")); assert!(!newer("0.1.0", "0.1")); assert!(!newer("junk", "0.1.0")); }
-    #[test] fn only_own_repo() {
-        let d = format!("sha256:{}", "a".repeat(64));
-        let r = |u: &str, d: &str| release(&J::parse(&js(u, d)).unwrap());
-        assert_eq!(r("https://github.com/reidis441/ASKA-Browser/releases/download/v0.2.0/aska.exe", &d).unwrap().version, "0.2.0");
-        assert!(r("https://github.com/evil/ASKA-Browser/releases/download/v0.2.0/aska.exe", &d).is_none());
-        assert!(r("http://github.com/reidis441/ASKA-Browser/releases/download/v0.2.0/aska.exe", &d).is_none());
-        assert!(r("https://github.com.evil.com/reidis441/ASKA-Browser/releases/download/v0.2.0/aska.exe", &d).is_none());
-        assert!(r("https://github.com/reidis441/ASKA-Browser/releases/download/v0.2.0/aska.exe", "").is_none());
+    #[test] fn only_signed_updates() {
+        let (sec, open) = sign::pair().unwrap(); let (_, other) = sign::pair().unwrap();
+        let text = |v: &str| format!("aska-update 1\nversion {v}\nsize 12\nsha256 {}\n\n## 0.7.0 · 1.1.2027 — Имя\n- Раз\n- Два\n", "a".repeat(64)); let file = |t: &str| format!("signature {}\n{t}", sign::make(&sec, t).unwrap());
+        let good = file(&text("0.7.0")); let r = read(&good, &open).unwrap();
+        assert_eq!((r.version.as_str(), r.size, r.url.to_string().as_str()), ("0.7.0", 12, "https://github.com/reidis441/ASKA-Browser/releases/download/v0.7.0/aska.exe")); assert_eq!(r.notes, [Note { version: "0.7.0".into(), date: "1.1.2027".into(), title: "Имя".into(), items: vec!["Раз".into(), "Два".into()] }]);
+        assert!(read(&good.replace('\n', "\r\n"), &open).is_ok(), "переводы строк Windows");
+        for bad in [good.replace("0.7.0", "0.8.0"), good.replace("size 12", "size 13"), good.replace("Раз", "Рас"), format!("{good} "), text("0.7.0"), String::new(), "signature \n".into(), format!("signature {}\n{}", "0".repeat(128), text("0.7.0"))] { assert!(read(&bad, &open).is_err(), "{bad}"); }
+        assert!(read(&good, &other).is_err()); assert!(read(&good, KEY.trim()).is_err());
+        for v in ["../../../evil/x", "0.7.0/../../..", ""] { assert!(read(&file(&text(v)), &open).is_err(), "{v}"); }
     }
+    #[test] fn changelog_covers_this_version() { let n = notes(LOG); assert_eq!(n[0].version, env!("CARGO_PKG_VERSION")); assert!(n.iter().all(|n| !n.items.is_empty() && !n.date.is_empty() && !n.title.is_empty())); assert!(n.windows(2).all(|w| newer(&w[0].version, &w[1].version))); }
+    /// Описание в репозитории подписано ключом, который вшит в браузер
+    #[test] fn published_file_is_signed() { if let Ok(s) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/updates/latest.txt")) { read(&s, KEY.trim()).unwrap(); } }
     #[test] fn sha256() { let mut s = Sha::new(); s.add(b"abc"); assert_eq!(s.hex(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"); }
 }

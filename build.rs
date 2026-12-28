@@ -2,6 +2,8 @@
 use std::path::{Path, PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=assets"); println!("cargo:rerun-if-changed=build.rs"); println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    // Проверочная сборка (профиль fast): только в ней действуют обходы для автоматических проверок
+    println!("cargo:rustc-check-cfg=cfg(lab)"); if std::env::var("OUT_DIR").unwrap().split(['\\', '/']).any(|p| p == "fast") { println!("cargo:rustc-cfg=lab"); }
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()); let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let ver = std::env::var("CARGO_PKG_VERSION").unwrap(); let n = format!("{},0", ver.split('-').next().unwrap().replace('.', ","));
     // Media Foundation загружается только там, где играет видео: главный процесс остаётся лёгким, а Windows без неё (выпуск N) всё равно запускает браузер

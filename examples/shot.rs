@@ -18,7 +18,7 @@ fn main() {
     let (mut first, mut n) = (None, 0);
     let mut ask = std::env::var("ASKA_EVAL").ok().map(|f| (std::fs::read_to_string(f).unwrap(), Instant::now()));
     let mut end: Option<Instant> = None; let linger: u64 = std::env::var("ASKA_LINGER").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
-    while t0.elapsed() < Duration::from_millis(if ask.is_some() { 45_000 } else { 20_000 } + linger) && end.is_none_or(|e| Instant::now() < e) {
+    while t0.elapsed() < Duration::from_millis(if ask.is_some() { 90_000 } else { 20_000 } + linger) && end.is_none_or(|e| Instant::now() < e) {
         if let Some((s, t)) = &mut ask { if t.elapsed() > Duration::from_secs(2) { *t = Instant::now(); let _ = e.tx.send(Cmd::Eval(s.clone())); } }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(Ev::List(l)) => { n += 1; first.get_or_insert(t0.elapsed()); last = Some(l); }
