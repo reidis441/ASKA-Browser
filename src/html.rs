@@ -197,6 +197,59 @@ pub fn document(d: &mut Dom, root: Id, src: &str, js: bool) {
     if root == 0 { b.dom.quirks = !doctype; }
     *d = b.dom;
 }
+/// Разбор XML: регистр имён сохраняется, ошибка разметки даёт документ с <parsererror>. Имена SVG и XHTML — строчные, как и везде в движке
+pub fn xml(d: &mut Dom, root: Id, src: &str) -> bool {
+    d.xml.insert(root);
+    let Err(e) = xml_in(d, root, &lines(src.trim_start_matches('\u{feff}'))) else { return true };
+    for c in std::mem::take(&mut d.nodes[root as usize].children) { d.nodes[c as usize].parent = NONE; d.release(c); }
+    let p = d.element("parsererror", vec![]); let t = d.create(Data::Text(format!("Ошибка разбора XML: {e}"))); d.append(p, t); d.append(root, p); false
+}
+fn xml_in(d: &mut Dom, root: Id, src: &str) -> Result<(), String> {
+    let s = src.as_bytes(); let (mut i, mut done) = (0, false);
+    // узел, имя как написано, строчные ли имена внутри
+    let mut open: Vec<(Id, &str, bool)> = vec![];
+    let end = |c: u8| c.is_ascii_whitespace() || matches!(c, b'>' | b'/' | b'=' | b'<' | b'"' | b'\'');
+    let until = |from: usize, z: &str| src[from..].find(z).map(|k| from + k).ok_or(format!("нет закрывающего {z}"));
+    while i < s.len() {
+        let cur = open.last().map(|x| x.0).unwrap_or(root);
+        if s[i] != b'<' {
+            let e = memchr(b'<', &s[i..]).map(|k| i + k).unwrap_or(s.len()); let t = &src[i..e]; i = e;
+            if open.is_empty() { if !t.trim().is_empty() { return Err("текст вне корневого элемента".into()); } } else { let n = d.create(Data::Text(decode_entities(t, false))); d.append(cur, n); }
+            continue;
+        }
+        let r = &src[i..];
+        if r.starts_with("<!--") { let e = until(i + 4, "-->")?; let n = d.create(Data::Comment(src[i + 4..e].into())); d.append(cur, n); i = e + 3; continue; }
+        if r.starts_with("<![CDATA[") { let e = until(i + 9, "]]>")?; if open.is_empty() { return Err("текст вне корневого элемента".into()); } if e > i + 9 { let n = d.create(Data::Text(src[i + 9..e].into())); d.append(cur, n); } i = e + 3; continue; }
+        if r.starts_with("<?") { i = until(i + 2, "?>")? + 2; continue; }
+        if r.starts_with("<!") { let mut e = until(i, ">")?; if src[i..e].contains('[') { e = until(until(i, "]")?, ">")?; } i = e + 1; continue; }
+        if r.starts_with("</") {
+            let e = until(i, ">")?; let Some((_, name, _)) = open.pop() else { return Err("лишний закрывающий тег".into()) };
+            if src[i + 2..e].trim_end() != name { return Err(format!("закрыт </{}>, а открыт <{name}>", src[i + 2..e].trim_end())); }
+            i = e + 1; continue;
+        }
+        if open.is_empty() && done { return Err("два корневых элемента".into()); }
+        let mut j = i + 1; while j < s.len() && !end(s[j]) { j += 1; }
+        let name = &src[i + 1..j]; if name.is_empty() || name.as_bytes()[0].is_ascii_digit() { return Err("неверное имя тега".into()); }
+        let mut at: Vec<(Box<str>, Box<str>)> = vec![];
+        let shut = loop {
+            let gap = j; while j < s.len() && s[j].is_ascii_whitespace() { j += 1; }
+            match s.get(j) { None => return Err(format!("не закончен тег <{name}>")), Some(b'>') => { j += 1; break false; } Some(b'/') if s.get(j + 1) == Some(&b'>') => { j += 2; break true; } _ => {} }
+            let k = j; while j < s.len() && !end(s[j]) { j += 1; } let key = &src[k..j]; if key.is_empty() || k == gap { return Err(format!("неверный атрибут в <{name}>")); }
+            while j < s.len() && s[j].is_ascii_whitespace() { j += 1; } if s.get(j) != Some(&b'=') { return Err(format!("у атрибута {key} нет значения")); }
+            j += 1; while j < s.len() && s[j].is_ascii_whitespace() { j += 1; }
+            let Some(&q @ (b'"' | b'\'')) = s.get(j) else { return Err(format!("значение {key} без кавычек")) };
+            let e = memchr(q, &s[j + 1..]).map(|k| j + 1 + k).ok_or("не закрыта кавычка")?;
+            if at.iter().any(|a| &*a.0 == key) { return Err(format!("атрибут {key} повторён")); }
+            at.push((key.into(), decode_entities(&src[j + 1..e], true).into())); j = e + 1;
+        };
+        i = j;
+        let low = match at.iter().find(|a| &*a.0 == "xmlns") { Some(a) => matches!(&*a.1, "http://www.w3.org/2000/svg" | "http://www.w3.org/1999/xhtml"), None => open.last().is_some_and(|x| x.2) };
+        let low_tag = low && !name.contains(':'); if low_tag { for a in &mut at { if a.0.bytes().any(|b| b.is_ascii_uppercase()) { a.0 = a.0.to_ascii_lowercase().into(); } } }
+        let n = if low_tag { d.element(&name.to_ascii_lowercase(), at) } else { d.element(name, at) };
+        d.append(cur, n); done = true; if !shut { if open.len() > 2000 { return Err("слишком глубокая вложенность".into()); } open.push((n, name, low)); }
+    }
+    match open.last() { Some(x) => Err(format!("не закрыт <{}>", x.1)), None if !done => Err("нет корневого элемента".into()), _ => Ok(()) }
+}
 /// innerHTML: разбирает кусок разметки в контексте элемента ctx и возвращает фрагмент
 pub fn fragment(d: &mut Dom, src: &str, ctx: &str) -> Id {
     let src = &*lines(src);

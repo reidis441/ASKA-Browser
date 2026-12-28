@@ -556,7 +556,7 @@ impl<'a> Ctx<'a> {
         b.h = defh.unwrap_or(b.natural_h);
         // aspect-ratio не должен обрезать содержимое
         if fh.is_none() && hpx.is_none() && st.ratio.is_some() { b.h = b.h.max(b.natural_h); }
-        if matches!(b.disp, Display::Block | Display::InlineBlock) && b.node != NONE && self.dom.tag(b.node) == "button" { let extra = b.h - (content + ve); if extra > 0.5 { shift(b, extra / 2.0); } }
+        if matches!(b.disp, Display::Block | Display::InlineBlock) && b.node != NONE && matches!(self.dom.tag(b.node), "button" | "input") { let extra = b.h - (content + ve); if extra > 0.5 { shift(b, extra / 2.0); } }
         if own { b.key = Some(key); }
         if st.positioned() || st.tr.is_some() { let (x, y, w, h) = (b.b[3], b.b[0], b.w - b.b[1] - b.b[3], b.h - b.b[0] - b.b[2]); self.place_abs(b, x, y, w, h, false); }
     }
@@ -623,7 +623,8 @@ impl<'a> Ctx<'a> {
             c.x += c.st.inset[3].px(Some(iw)).or(c.st.inset[1].px(Some(iw)).map(|v| -v)).unwrap_or(0.0);
             c.y += c.st.inset[0].px(ih).or(c.st.inset[2].px(ih).map(|v| -v)).unwrap_or(0.0);
         }
-        if let Some((x, y, _)) = &c.st.tr { c.x += x.or0(c.w); c.y += y.or0(c.h); }
+        // Абсолютный блок сдвинет place_abs: здесь он пока только узнаёт своё место в потоке
+        if let (Some((x, y, _)), false) = (&c.st.tr, matches!(c.st.pos, Position::Absolute | Position::Fixed)) { c.x += x.or0(c.w); c.y += y.or0(c.h); }
     }
     /// Смещение по x с учётом margin:auto
     fn auto_x(&self, c: &LBox, iw: f32, w: Option<f32>) -> f32 {
@@ -634,8 +635,15 @@ impl<'a> Ctx<'a> {
     }
 
     fn place_abs(&mut self, b: &mut LBox, cx: f32, cy: f32, cw: f32, ch: f32, fixed: bool) {
+        // Позиционированный строчный элемент — содержащий блок для absolute внутри него
+        let mut own: HashMap<usize, (f32, f32, f32, f32)> = HashMap::new(); if !fixed && b.inl.iter().any(|i| matches!(i, Inl::Open(s, _) if s.positioned())) {
+            let mut open: Vec<Option<(f32, f32, f32, f32)>> = vec![]; for i in &b.inl { match i {
+                Inl::Open(s, n) => { let up = open.last().copied().flatten(); open.push(if s.positioned() { b.frags.iter().filter_map(|f| match f { Frag::Bg { x, y, w, h, node, .. } if node == n => Some((*x, *y, *x + *w, *y + *h)), _ => None }).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))).map(|(x, y, r, d)| (x + s.border(3), y + s.border(0), (r - x - s.border(1) - s.border(3)).max(0.0), (d - y - s.border(0) - s.border(2)).max(0.0))).or(up) } else { up }); }
+                Inl::Close => { open.pop(); } Inl::Box(k) => if let Some(Some(q)) = open.last() { own.insert(*k, *q); }, _ => {} } }
+        }
         let mut v = std::mem::take(&mut b.ch);
-        for c in &mut v {
+        for (k, c) in v.iter_mut().enumerate() {
+            let (cx, cy, cw, ch) = own.get(&k).copied().unwrap_or((cx, cy, cw, ch));
             let target = if fixed { c.st.pos == Position::Fixed } else { c.st.pos == Position::Absolute };
             if target {
                 let i: Vec<Option<f32>> = (0..4).map(|k| c.st.inset[k].px(Some(if k % 2 == 0 { ch } else { cw }))).collect();
@@ -985,11 +993,11 @@ impl<'a> Ctx<'a> {
     }
     fn inline_bg(&mut self, out: &mut Vec<Frag>, o: &(Rc<Style>, Id, f32, bool, f32, usize), end: f32, base: f32, last: bool) {
         let s = &o.0;
-        if s.bg == CLEAR && s.bgi.is_empty() && (0..4).all(|i| s.border(i) == 0.0) && s.mask.is_none() { return; }
+        if s.bg == CLEAR && s.bgi.is_empty() && (0..4).all(|i| s.border(i) == 0.0) && s.mask.is_none() && !s.positioned() { return; }
         let f = self.fonts.id(s);
         let d = self.fonts.get(f);
         let (t, bt) = (s.p[0].or0(0.0) + s.border(0), s.p[2].or0(0.0) + s.border(2));
-        if end <= o.2 { return; }
+        if end < o.2 || end == o.2 && !s.positioned() { return; }
         out.push(Frag::Bg { x: o.2, y: base + o.4 - d.asc - t, w: end - o.2, h: d.asc + d.desc + t + bt, st: s.clone(), node: o.1, first: o.3, last });
     }
 

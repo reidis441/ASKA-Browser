@@ -176,9 +176,12 @@ impl App {
         let (n, web, on) = (self.tab().blocked, self.tab().url.is_web(), self.cfg.block);
         let t = if !on { "Реклама и трекеры не блокируются".into() } else if !web { "Блокирует рекламу и слежку на сайтах".into() } else if n == 0 { "На этой странице блокировать нечего".into() } else { format!("Заблокировано на странице: {n}") };
         let mut v = vec![mi(&t, "", Do::None), Mi { sep: true, on: Some(on), ..mi("Блокировать рекламу и трекеры", "", Do::Flag("block")) }];
+        if self.on_tube() { v.push(Mi { sep: true, ..mi(&format!("Видео в ряд: {}", if self.cfg.row == 0 { "авто".into() } else { self.cfg.row.to_string() }), "", Do::Rows) }); }
         if web { v.push(Mi { sep: true, ..mi("Стереть данные этого сайта", "", Do::ClearSite) }); }
         self.open_menu(v, r.x + r.w, r.y + r.h + 6.0, true, Hot::Shield);
     }
+    fn on_tube(&self) -> bool { let u = &self.tab().url; u.is_web() && (u.host == "youtube.com" || u.host == "www.youtube.com") }
+    fn rows_menu(&mut self) { let Some(r) = self.hots.iter().rev().find(|q| q.0 == Hot::Shield).map(|q| q.1) else { return }; let k = self.cfg.row; let f = |t: &str, n: u8| Mi { on: Some(k == n), ..mi(t, "", Do::Row(n)) }; let mut v = vec![f("Как решит YouTube", 0)]; for n in aska::store::ROWS { v.push(f(&format!("{n} в ряд"), n)); } self.open_menu(v, r.x + r.w, r.y + r.h + 6.0, true, Hot::Shield); }
     /// Ключ в адресной строке: входы и правила открытого сайта
     fn key_menu(&mut self, r: R) {
         let Some(s) = self.pw_site(self.cur) else { return }; let u = self.vault.rule(&s); let sep = |m: Mi| Mi { sep: true, ..m };
@@ -211,6 +214,7 @@ impl App {
         match d {
             Do::None => {} Do::New => { self.add(home, false); } Do::Reopen => self.reopen(), Do::Page(p) => self.page(p), Do::Find => if !self.tab().start() { self.find = true; self.ffrom = self.tab().sy; self.set_focus(Field::Find); self.ed[2].all(); self.search(false); },
             Do::Zoom(z) => { let t = self.tabm(); let s = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]; let i = s.iter().position(|v| (v - t.zoom).abs() < 0.01).unwrap_or(5) as i32; let n = if z == 0 { 1.0 } else { s[(i + z).clamp(0, 12) as usize] }; let k = t.zoom / n; t.zoom = n; let _ = k; self.fit(); let s = format!("Масштаб {:.0}%", n * 100.0); if !self.tab().start() { self.say(s); } }
+            Do::Rows => self.rows_menu(), Do::Row(n) => self.row(n),
             Do::Quit => self.acts.push(WinAct::Close), Do::Flag(k) => { if let Some(b) = self.cfg.flag(k) { *b = !*b; } self.applied(k); } Do::Engine(i) => { self.cfg.engine = i; self.cfg.save(); self.refresh("settings"); }
             Do::Choose(n, i) => { let t = self.tabm(); t.typed = true; if let Some(e) = &t.eng { e.send(Cmd::Choose(n, i)); } } Do::Bg(x) => self.open_bg(x), Do::Copy(s) => { clip_set(self.h, &s); self.say("Скопировано"); }
             Do::Save(x) => { let r = self.tab().url.clone(); self.save(x, None, r.is_web().then_some(r)); } Do::Step(n) => self.hist_step(n), Do::Reload => self.reload(),

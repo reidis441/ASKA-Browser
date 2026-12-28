@@ -20,11 +20,16 @@ fn crypt(b: &[u8], enc: bool) -> Option<Vec<u8>> {
         Some(v)
     }
 }
+/// Шифрованный файл с любым содержимым
+pub fn seal(name: &str, b: &[u8]) -> bool { if let Some(p) = std::path::Path::new(name).parent() { let _ = std::fs::create_dir_all(dir().join(p)); } crypt(b, true).is_some_and(|b| write(name, &b)) }
+pub fn unseal(name: &str) -> Option<Vec<u8>> { crypt(&std::fs::read(dir().join(name)).ok()?, false) }
 fn write(name: &str, b: &[u8]) -> bool { let d = dir(); let _ = std::fs::create_dir_all(&d); let t = d.join(format!("{name}~")); std::fs::write(&t, b).is_ok() && std::fs::rename(&t, d.join(name)).is_ok() }
 pub fn secret(name: &str) -> String { std::fs::read(dir().join(name)).ok().and_then(|b| crypt(&b, false)).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default() }
 pub fn keep(name: &str, s: &str) -> bool { crypt(s.as_bytes(), true).is_some_and(|b| write(name, &b)) }
 fn flat(s: &str) -> String { s.replace(['\t', '\n', '\r'], " ") }
 
+/// Сколько видео в ряду можно выбрать для YouTube
+pub const ROWS: std::ops::RangeInclusive<u8> = 2..=8;
 pub const ENGINES: [(&str, &str, &str); 4] = [
     ("DuckDuckGo", "https://html.duckduckgo.com/html/?q=", "Без слежки, работает быстрее всего"),
     ("Brave Search", "https://search.brave.com/search?q=", "Собственный независимый индекс"),
@@ -33,14 +38,16 @@ pub const ENGINES: [(&str, &str, &str); 4] = [
 ];
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Cfg { pub engine: usize, pub dark: bool, pub block: bool, pub images: bool, pub js: bool, pub history: bool, pub session: bool, pub art: bool, pub clock: bool, pub tiles: bool, pub updates: bool, pub passwords: bool, pub hello: bool, pub sites: bool, pub dir: PathBuf, pub win: Option<(i32, i32, i32, i32, bool)> }
-impl Default for Cfg { fn default() -> Self { Cfg { engine: 0, dark: true, block: true, images: true, js: true, history: true, session: false, art: true, clock: true, tiles: true, updates: true, passwords: true, hello: true, sites: true, dir: known(&FOLDERID_Downloads), win: None } } }
+pub struct Cfg { pub engine: usize, /// сколько видео в ряду на YouTube; 0 — решает сам YouTube
+    pub row: u8, pub dark: bool, pub block: bool, pub images: bool, pub js: bool, pub history: bool, pub session: bool, pub art: bool, pub clock: bool, pub tiles: bool, pub updates: bool, pub passwords: bool, pub hello: bool, pub sites: bool, pub dir: PathBuf, pub win: Option<(i32, i32, i32, i32, bool)> }
+impl Default for Cfg { fn default() -> Self { Cfg { engine: 0, row: 0, dark: true, block: true, images: true, js: true, history: true, session: false, art: true, clock: true, tiles: true, updates: true, passwords: true, hello: true, sites: true, dir: known(&FOLDERID_Downloads), win: None } } }
 impl Cfg {
     pub fn load() -> Cfg {
         let mut c = Cfg::default();
         for l in std::fs::read_to_string(dir().join("settings.txt")).unwrap_or_default().lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
             if k == "engine" { c.engine = v.parse().ok().filter(|&n: &usize| n < ENGINES.len()).unwrap_or(0); }
+            else if k == "row" { c.row = v.parse().ok().filter(|n| ROWS.contains(n)).unwrap_or(0); }
             else if k == "dir" { let p = PathBuf::from(v); if p.is_absolute() { c.dir = p; } }
             else if k == "win" { let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect(); if n.len() == 5 && n[2] > 200 && n[3] > 200 { c.win = Some((n[0], n[1], n[2], n[3], n[4] == 1)); } }
             else if let Some(b) = c.flag(k) { *b = v == "1"; }
@@ -50,7 +57,7 @@ impl Cfg {
     pub fn flag(&mut self, k: &str) -> Option<&mut bool> { Some(match k { "dark" => &mut self.dark, "block" => &mut self.block, "images" => &mut self.images, "js" => &mut self.js, "history" => &mut self.history, "session" => &mut self.session, "art" => &mut self.art, "clock" => &mut self.clock, "tiles" => &mut self.tiles, "passwords" => &mut self.passwords, "updates" => &mut self.updates, "sites" => &mut self.sites, "hello" => &mut self.hello, _ => return None }) }
     pub fn save(&self) {
         let mut c = self.clone();
-        let mut o = format!("engine={}\ndir={}\n", self.engine, self.dir.display());
+        let mut o = format!("engine={}\nrow={}\ndir={}\n", self.engine, self.row, self.dir.display());
         for k in ["dark", "block", "images", "js", "history", "session", "art", "clock", "tiles", "updates", "passwords", "hello", "sites"] { o += &format!("{k}={}\n", *c.flag(k).unwrap() as u8); }
         if let Some(w) = self.win { o += &format!("win={},{},{},{},{}\n", w.0, w.1, w.2, w.3, w.4 as u8); }
         write("settings.txt", o.as_bytes());

@@ -113,7 +113,8 @@ impl App {
         let cur = self.cur;
         for i in (0..n).filter(|&i| i != cur).chain([cur]) {
             let r = rects[i]; let t = &self.tabs[i]; let (id, name, load, x) = (t.id, t.name(), t.loading, t.shown().clone()); let cur = i == cur;
-            self.hot(Hot::Tab(id), r);
+            // Вкладка нажимается до самой кромки окна: курсор, упёртый в край экрана, должен попадать в неё
+            self.hot(Hot::Tab(id), R::new(r.x, 0.0, r.w + 4.0, STRIP - 5.0));
             let over = matches!(self.hover, Hot::Tab(t) | Hot::TabX(t) if t == id); let e = self.ui.on(("te", id), over || cur);
             self.g.clip(r);
             let (cx, cy) = (if r.w < 60.0 { r.x + r.w / 2.0 } else { r.x + 19.0 }, r.y + r.h / 2.0);
@@ -133,6 +134,7 @@ impl App {
         self.glide("top", &[plus, small[0], small[1], small[2]], 11.0, 0.09);
         self.glide("win", &[(z[0].0, z[0].1), (z[1].0, z[1].1)], 8.0, 0.09);
         self.g.fill(z[2].1, 0.0, 0xe0394aff, red);
+        for (h, r) in [plus].iter().chain(&small) { self.hot(*h, R::new(r.x, 0.0, r.w, r.y + r.h)); }
         self.btn(plus.0, plus.1, Ic::Plus, true, 18.0);
         let ic = if self.cfg.dark { Ic::Moon } else { Ic::Sun }; self.btn(small[0].0, small[0].1, Ic::Bug, true, 18.0); self.btn(small[1].0, small[1].1, ic, true, 17.0); self.btn(small[2].0, small[2].1, Ic::Gear, true, 17.0);
         for b in &z { self.btn(b.0, b.1, b.2, true, 17.0); }

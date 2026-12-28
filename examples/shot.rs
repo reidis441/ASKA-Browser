@@ -9,17 +9,21 @@ fn main() {
     let tx = std::sync::Mutex::new(tx);
     let t0 = Instant::now();
     // ASKA_JAIL=1 — страница в закрытом процессе, как в самом браузере
+    if std::env::var_os("ASKA_DATA").is_some() { aska::net::load_cookies(); } // cookies тестового профиля
     let jail = std::env::var_os("ASKA_JAIL").is_some(); aska::jail::set_exe(std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("aska.exe"));
     let start = |o, w, h, f: Box<dyn Fn(Ev) + Send + Sync>| if jail { Engine::closed(o, w, h, f) } else { Engine::start(o, w, h, f) };
-    let e = start(Opts { dark: !a.iter().any(|x| x == "light"), block: true, images: true, js: !a.iter().any(|x| x == "nojs") }, w, h, Box::new(move |v| { let _ = tx.lock().unwrap().send(v); }));
+    let e = start(Opts { dark: !a.iter().any(|x| x == "light"), block: true, images: true, js: !a.iter().any(|x| x == "nojs"), row: std::env::var("ASKA_ROW").ok().and_then(|v| v.parse().ok()).unwrap_or(0) }, w, h, Box::new(move |v| { let _ = tx.lock().unwrap().send(v); }));
     if std::path::Path::new(&a[1]).exists() { e.send(Cmd::Html { url: Url::parse(&std::env::var("ASKA_BASE").unwrap_or("https://test.local/".into())).unwrap(), html: std::fs::read_to_string(&a[1]).unwrap() }); }
     else { e.send(Cmd::Load { url: Url::parse(&a[1]).unwrap(), post: None, referrer: None, allow_http: false }); }
     let mut last: Option<Arc<List>> = None; let mut films = std::collections::HashMap::new(); let mut nf = 0;
     let (mut first, mut n) = (None, 0);
     let mut ask = std::env::var("ASKA_EVAL").ok().map(|f| (std::fs::read_to_string(f).unwrap(), Instant::now()));
     let mut end: Option<Instant> = None; let linger: u64 = std::env::var("ASKA_LINGER").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+    let at = std::env::var("ASKA_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(2); let mut click = std::env::var("ASKA_CLICK").ok().and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))));
     while t0.elapsed() < Duration::from_millis(if ask.is_some() { 90_000 } else { 20_000 } + linger) && end.is_none_or(|e| Instant::now() < e) {
         if let Some((s, t)) = &mut ask { if t.elapsed() > Duration::from_secs(2) { *t = Instant::now(); let _ = e.tx.send(Cmd::Eval(s.clone())); } }
+        // ASKA_CLICK=x,y — щелчок через две секунды после открытия или в момент ASKA_AT (секунды)
+        if let (Some(p), true) = (&click, t0.elapsed() > Duration::from_secs(at)) { if let Some(l) = last.as_ref().filter(|l| !l.js) { let h = l.hits.iter().rev().find(|h| h.r.has(p.0, p.1)); println!("щелчок {:?}", h.map(|h| &h.kind)); if let Some(aska::paint::HitKind::Node(n)) = h.map(|h| &h.kind) { e.send(Cmd::Click(*n)); } } else { for k in [aska::engine::Mouse::Move, aska::engine::Mouse::Down, aska::engine::Mouse::Up] { e.send(Cmd::Mouse(k, p.0, p.1, 0, 0, 1)); } } click = None; }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(Ev::List(l)) => { n += 1; first.get_or_insert(t0.elapsed()); last = Some(l); }
             // ASKA_EVAL — файл со скриптом: спрашивает страницу каждые 2 секунды, пока не ответит, затем снимок

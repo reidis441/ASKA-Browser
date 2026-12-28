@@ -34,12 +34,13 @@ pub struct Dom { pub nodes: Vec<Node>, pub quirks: bool, /// растёт при
     pub shadow: HashMap<Id, (Id, bool)>, pub hosts: HashMap<Id, Id>, /// имена своих элементов, уже описанных скриптом
     pub defined: HashSet<Box<str>>, /// размеры кадра у <video>
     pub film: HashMap<Id, (f32, f32)>, /// какие ветки изменились: версии от и до, корень ветки (NONE — на стили не влияет). Пропуск в версиях — изменилось неизвестно что
-    pub log: Vec<(u64, u64, Id)>, pub sens: RefCell<Arc<Sens>> }
+    pub log: Vec<(u64, u64, Id)>, pub sens: RefCell<Arc<Sens>>, /// корни документов XML: регистр имён в них значим
+    pub xml: HashSet<Id> }
 
 pub const NONE: Id = u32::MAX;
 
 impl Dom {
-    pub fn new() -> Dom { Dom { film: HashMap::new(), nodes: vec![Node { parent: NONE, children: vec![], data: Data::Document }], quirks: false, ver: 1, css: 1, free: vec![], chain: Default::default(), shadow: Default::default(), defined: Default::default(), log: vec![], sens: Default::default(), hosts: Default::default() } }
+    pub fn new() -> Dom { Dom { film: HashMap::new(), nodes: vec![Node { parent: NONE, children: vec![], data: Data::Document }], quirks: false, ver: 1, css: 1, free: vec![], chain: Default::default(), shadow: Default::default(), defined: Default::default(), log: vec![], sens: Default::default(), hosts: Default::default(), xml: Default::default() } }
     pub fn create(&mut self, data: Data) -> Id { let n = Node { parent: NONE, children: vec![], data }; if let Some(i) = self.free.pop() { self.nodes[i as usize] = n; return i; } self.nodes.push(n); (self.nodes.len() - 1) as Id }
     pub fn element(&mut self, tag: &str, mut attrs: Vec<(Box<str>, Box<str>)>) -> Id {
         let mut seen = std::collections::HashSet::new();
@@ -90,7 +91,7 @@ impl Dom {
     }
     pub fn set_text(&mut self, n: Id, s: String) { if let Data::Text(t) | Data::Comment(t) = &mut self.nodes[n as usize].data { let same = t.is_empty() == s.is_empty(); *t = s; match self.parent(n) { Some(p) if self.is_css(p) => { self.css += 1; self.ver += 1; } Some(p) if !same => self.changed(p, &[]), _ => self.hit(NONE) } } }
     /// Освобождает отсоединённое дерево целиком
-    pub fn release(&mut self, r: Id) { if let Data::Free = self.nodes[r as usize].data { return; } let mut v = self.descendants(r); v.push(r); for n in v { if let Some(h) = self.hosts.remove(&n) { self.shadow.remove(&h); } if let Some((s, _)) = self.shadow.remove(&n) { self.hosts.remove(&s); self.release(s); } self.nodes[n as usize] = Node { parent: NONE, children: vec![], data: Data::Free }; self.free.push(n); } }
+    pub fn release(&mut self, r: Id) { if let Data::Free = self.nodes[r as usize].data { return; } let mut v = self.descendants(r); v.push(r); for n in v { self.xml.remove(&n); if let Some(h) = self.hosts.remove(&n) { self.shadow.remove(&h); } if let Some((s, _)) = self.shadow.remove(&n) { self.hosts.remove(&s); self.release(s); } self.nodes[n as usize] = Node { parent: NONE, children: vec![], data: Data::Free }; self.free.push(n); } }
     /// Родитель в дереве отображения
     pub fn up(&self, n: Id) -> Option<Id> { let p = self.parent(n)?; if self.hosts.is_empty() { return Some(p); } if self.shadow.contains_key(&p) { return self.slot_of(n); } Some(self.hosts.get(&p).copied().unwrap_or(p)) }
     /// Дети в дереве отображения: у хозяина — теневое дерево, у <slot> — вставленные в него узлы
@@ -107,6 +108,9 @@ impl Dom {
     pub fn live(&self, n: Id) -> bool { self.top(n) == 0 }
     /// Узел и все его предки-элементы, начиная с самого узла
     pub fn line(&self, n: Option<Id>) -> Vec<Id> { let (mut v, mut x) = (vec![], n); while let Some(i) = x { if self.is_element(i) { v.push(i); } x = self.up(i); } v }
+    pub fn is_xml(&self, n: Id) -> bool { !self.xml.is_empty() && self.xml.contains(&self.root_of(n)) }
+    /// Пространство имён узла из XML: ближайший xmlns с тем же префиксом
+    pub fn ns(&self, n: Id) -> Option<&str> { let k = match self.tag(n).split_once(':') { Some((p, _)) => format!("xmlns:{p}"), None => "xmlns".into() }; let mut x = Some(n); while let Some(i) = x { if let Some(v) = self.attr(i, &k) { return (!v.is_empty()).then_some(v); } x = self.parent(i); } None }
     pub fn root_of(&self, mut n: Id) -> Id { while let Some(p) = self.parent(n) { n = p; } n }
     /// Следующий узел в порядке обхода, не выходя за пределы root
     pub fn next(&self, n: Id, root: Id) -> Option<Id> { if let Some(&c) = self.children(n).first() { return Some(c); } self.skip(n, root) }

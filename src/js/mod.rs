@@ -28,7 +28,7 @@ struct Mod { p: Rc<Proto>, env: Gc, deps: Vec<String>, exp: HashMap<Atom, Exp>, 
 pub struct Mods { m: HashMap<String, Option<Mod>>, wait: Vec<(String, Gc)>, /// адреса, которые движок страницы должен загрузить
     pub want: Vec<String>, pub base: String, pub map: Vec<(String, String)> }
 impl Mods {
-    pub fn trace(&self, f: &mut dyn FnMut(&Value)) { for m in self.m.values().flatten() { f(&Obj(m.env)); if let Some(g) = m.gen { f(&Obj(g)); } for v in [&m.ns, &m.err].into_iter().flatten() { f(v); } } for w in &self.wait { f(&Obj(w.1)); } }
+    pub fn trace(&self, f: &mut dyn FnMut(&Value)) { for w in &self.wait { f(&Obj(w.1)); } for m in self.m.values().flatten() { f(&Obj(m.env)); if let Some(g) = m.gen { f(&Obj(g)); } for v in [&m.ns, &m.err].into_iter().flatten() { f(v); } } for w in &self.wait { f(&Obj(w.1)); } }
     /// Имя модуля → адрес с учётом import map
     pub fn resolve(&self, spec: &str, from: &str) -> Option<String> {
         let base = || crate::url::Url::parse(&self.base); let look = |s: &str| self.map.iter().filter(|(k, _)| k == s || k.ends_with('/') && s.starts_with(k.as_str())).max_by_key(|x| x.0.len()).map(|(k, u)| if k.ends_with('/') { format!("{u}{}", &s[k.len()..]) } else { u.clone() });
@@ -74,7 +74,7 @@ fn order(vm: &Vm, u: &str) -> Option<Vec<String>> {
     while let Some((n, i)) = st.pop() { let m = get(vm, &n)?; if let Some(d) = m.deps.get(i) { let d = d.clone(); st.push((n, i + 1)); if seen.insert(d.clone()) { st.push((d, 0)); } } else { out.push(n); } } Some(out)
 }
 fn ready(vm: &mut Vm) {
-    let w = std::mem::take(&mut vm.mods.wait); for (u, p) in w { match order(vm, &u) { None => vm.mods.wait.push((u, p)), Some(o) => { let l = vm.array(o.iter().map(|s| Value::s(s)).collect()); vm.keep.push(l.clone()); vm.keep.push(Obj(p)); let r = o.iter().find_map(|n| get(vm, n).and_then(|m| m.err.clone())).map(Err).unwrap_or(Ok(())).and_then(|_| { for n in &o { link(vm, n)?; } Ok(()) }); match r { Err(e) => vm.reject(p, e), Ok(()) => next(vm, l, 0, p) } vm.keep.pop(); vm.keep.pop(); } } }
+    let w = std::mem::take(&mut vm.mods.wait); let held = vm.keep.len(); vm.keep.extend(w.iter().map(|x| Obj(x.1))); for (u, p) in w { match order(vm, &u) { None => vm.mods.wait.push((u, p)), Some(o) => { let l = vm.array(o.iter().map(|s| Value::s(s)).collect()); vm.keep.push(l.clone()); vm.keep.push(Obj(p)); let r = o.iter().find_map(|n| get(vm, n).and_then(|m| m.err.clone())).map(Err).unwrap_or(Ok(())).and_then(|_| { for n in &o { link(vm, n)?; } Ok(()) }); match r { Err(e) => vm.reject(p, e), Ok(()) => next(vm, l, 0, p) } vm.keep.pop(); vm.keep.pop(); } } } vm.keep.truncate(held);
 }
 enum Found { Cell(Gc, usize), Ns(Value) }
 fn find(vm: &mut Vm, u: &str, n: Atom, depth: u32) -> Option<Found> {

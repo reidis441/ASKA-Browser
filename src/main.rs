@@ -93,7 +93,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             let mut r = RECT::default(); let _ = GetClientRect(h, &mut r);
             if !IsZoomed(h).as_bool() && !with(|a| a.full).unwrap_or(false) {
                 let b = (6 * GetDpiForWindow(h) / 96) as i32;
-                let (lf, rt, tp, bt) = (x < b, x >= r.right - b, y < b, y >= r.bottom - b);
+                // Над вкладками и кнопками полоса изменения размера тоньше, чтобы она не съедала их верх
+                let t = if with(|a| a.nc_hit(x, y)).is_some_and(|c| c != HTCAPTION) { b / 2 } else { b };
+                let (lf, rt, tp, bt) = (x < b, x >= r.right - b, y < t, y >= r.bottom - b);
                 let c = match (lf, rt, tp, bt) { (true, _, true, _) => HTTOPLEFT, (_, true, true, _) => HTTOPRIGHT, (true, _, _, true) => HTBOTTOMLEFT, (_, true, _, true) => HTBOTTOMRIGHT, (true, ..) => HTLEFT, (_, true, ..) => HTRIGHT, (_, _, true, _) => HTTOP, (_, _, _, true) => HTBOTTOM, _ => HTCLIENT };
                 if c != HTCLIENT { return LRESULT(c as isize); }
             }

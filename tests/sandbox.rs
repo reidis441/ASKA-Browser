@@ -35,7 +35,7 @@ fn serve(pages: &'static [(&'static str, &'static str)]) -> u16 {
     }); }); port
 }
 struct Tab { e: Engine, rx: Receiver<Ev> }
-fn tab() -> Tab { exe(); let (tx, rx) = channel(); let tx = Mutex::new(tx); Tab { e: Engine::closed(Opts { dark: false, block: true, images: true, js: true }, 800.0, 600.0, move |v| { let _ = tx.lock().unwrap().send(v); }), rx } }
+fn tab() -> Tab { exe(); let (tx, rx) = channel(); let tx = Mutex::new(tx); Tab { e: Engine::closed(Opts { dark: false, block: true, images: true, js: true, row: 0 }, 800.0, 600.0, move |v| { let _ = tx.lock().unwrap().send(v); }), rx } }
 impl Tab {
     fn go(&self, u: &str) { self.e.send(Cmd::Load { url: Url::parse(u).unwrap(), post: None, referrer: None, allow_http: false }); }
     fn wait<T>(&self, what: &str, mut f: impl FnMut(Ev) -> Option<T>) -> T { let t = Instant::now(); while t.elapsed() < Duration::from_secs(20) { if let Ok(e) = self.rx.recv_timeout(Duration::from_millis(100)) { if let Some(x) = f(e) { return x; } } } panic!("не дождались: {what}") }

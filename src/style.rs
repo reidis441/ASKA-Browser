@@ -26,6 +26,29 @@ impl C {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum L { Auto, Px(f32), Pct(f32), Calc(Rc<C>), MinC, MaxC, FitC }
+/// Поворот, наклон и масштаб из transform. Хранятся отдельно, чтобы анимация от 0 до 360 градусов действительно вращала
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lin { pub rot: f32, pub skew: f32, pub x: f32, pub y: f32 }
+pub const SAME: Lin = Lin { rot: 0.0, skew: 0.0, x: 1.0, y: 1.0 };
+impl Lin {
+    /// Столбцы матрицы: a, b, c, d
+    pub fn mat(&self) -> [f32; 4] { let (s, c) = self.rot.sin_cos(); [c * self.x, s * self.x, (c * self.skew - s) * self.y, (s * self.skew + c) * self.y] }
+    fn of([a, b, c, d]: [f32; 4]) -> Lin {
+        let x = a.hypot(b); if x < 1e-6 { return Lin { rot: (-c).atan2(d), skew: 0.0, x: 0.0, y: c.hypot(d) }; }
+        let y = (a * d - b * c) / x; Lin { rot: b.atan2(a), skew: if y.abs() < 1e-6 { 0.0 } else { (a * c + b * d) / x / y }, x, y }
+    }
+    pub fn then(self, o: Lin) -> Lin {
+        if o == SAME { return self; } if self == SAME { return o; } if o.rot == 0.0 && o.skew == 0.0 { return Lin { x: self.x * o.x, y: self.y * o.y, ..self }; }
+        if self.skew == 0.0 && self.x == self.y { return Lin { rot: self.rot + o.rot, skew: o.skew, x: self.x * o.x, y: self.y * o.y }; }
+        let (p, q) = (self.mat(), o.mat()); Lin::of([p[0] * q[0] + p[2] * q[1], p[1] * q[0] + p[3] * q[1], p[0] * q[2] + p[2] * q[3], p[1] * q[2] + p[3] * q[3]])
+    }
+}
+/// Угол в радианах
+fn angle(t: &Tok, cx: &Cx) -> Option<f32> { match t { Tok::Dim(n, u) => { let u = format!("{u:?}").to_ascii_lowercase(); Some(if u.contains("grad") { n * std::f32::consts::PI / 200.0 } else if u.contains("rad") { *n } else if u.contains("turn") { n * std::f32::consts::TAU } else { n.to_radians() }) } _ => num(t, cx).map(|n| if n == 0.0 { 0.0 } else { n.to_radians() }) } }
+fn sum(a: &L, k: f32, b: &L, j: f32) -> L {
+    let c = |l: &L| match l { L::Px(p) => C::Lin(*p, 0.0), L::Pct(p) => C::Lin(0.0, *p), L::Calc(c) => (**c).clone(), _ => C::Lin(0.0, 0.0) };
+    match (a, b) { _ if j == 0.0 && k == 1.0 => a.clone(), (L::Px(x), L::Px(y)) => L::Px(x * k + y * j), (L::Px(x), _) if *x == 0.0 && j == 1.0 => b.clone(), (L::Pct(x), L::Pct(y)) => L::Pct(x * k + y * j), _ => L::Calc(Rc::new(C::Add(Box::new(C::Mul(Box::new(c(a)), k)), Box::new(C::Mul(Box::new(c(b)), j))))) }
+}
 impl L {
     /// Длина в пикселях; None — auto или процент от неизвестного.
     pub fn px(&self, base: Option<f32>) -> Option<f32> {
@@ -89,7 +112,8 @@ pub struct Style {
     pub fdir_col: bool, pub frev: bool, pub fwrap: bool, pub grow: f32, pub shrink: f32, pub basis: L, pub order: i32,
     pub jc: Al, pub ai: Al, pub aself: Al, pub ac: Al, pub ji: Al, pub jself: Al, pub gap: (L, L),
     pub cols: Rc<Template>, pub rows: Rc<Template>, pub areas: Rc<Vec<Vec<Rc<str>>>>, pub acols: Vec<Track>, pub arows: Vec<Track>, pub gflow_col: bool, pub dense: bool,
-    pub gc: (GLine, GLine), pub gr: (GLine, GLine), pub tr: Option<(L, L, f32)>, pub shadow: Vec<Shadow>, pub content: Option<Rc<[Tok]>>, pub fit: Fit,
+    pub gc: (GLine, GLine), pub gr: (GLine, GLine), pub tr: Option<(L, L, Lin)>, /// transform-origin; None — середина
+    pub origin: Option<(L, L)>, pub shadow: Vec<Shadow>, pub content: Option<Rc<[Tok]>>, pub fit: Fit,
     pub ratio: Option<f32>, pub fixed_table: bool, /// scrollbar-width: none
     pub nobar: bool, pub hidden_clip: bool, pub columns: u32, /// filter: blur()
     pub blur: f32, pub frost: f32, pub deco_own: bool, /// переходы и анимации
@@ -108,7 +132,7 @@ impl Style {
             valign: VAlign::Baseline, ofx: Overflow::Visible, ofy: Overflow::Visible, ellipsis: false, clamp: 0, opacity: 1.0, z: None, inset: [L::Auto, L::Auto, L::Auto, L::Auto],
             fdir_col: false, frev: false, fwrap: false, grow: 0.0, shrink: 1.0, basis: L::Auto, order: 0, jc: Al::Normal, ai: Al::Normal, aself: Al::Auto, ac: Al::Normal, ji: Al::Normal, jself: Al::Auto, gap: (L::Px(0.0), L::Px(0.0)),
             cols: Default::default(), rows: Default::default(), areas: Default::default(), acols: vec![], arows: vec![], gflow_col: false, dense: false,
-            gc: (GLine::Auto, GLine::Auto), gr: (GLine::Auto, GLine::Auto), tr: None, shadow: vec![], content: None, fit: Fit::Fill, ratio: None, fixed_table: false, nobar: false, hidden_clip: false, columns: 0, blur: 0.0, frost: 0.0, deco_own: false, motion: None,
+            gc: (GLine::Auto, GLine::Auto), gr: (GLine::Auto, GLine::Auto), tr: None, origin: None, shadow: vec![], content: None, fit: Fit::Fill, ratio: None, fixed_table: false, nobar: false, hidden_clip: false, columns: 0, blur: 0.0, frost: 0.0, deco_own: false, motion: None,
         }
     }
     /// Стиль потомка до применения правил: наследуемое от родителя, остальное начальное.
@@ -402,7 +426,7 @@ fn copy(s: &mut Style, src: &Style, n: &str) {
         "text-decoration" | "text-decoration-line" => c!(deco), "display" => c!(display), "position" => c!(pos), "float" => c!(float), "width" => c!(w), "height" => c!(h), "min-width" => c!(minw), "min-height" => c!(minh), "max-width" => c!(maxw), "max-height" => c!(maxh),
         "margin" => c!(m), "padding" => c!(p), "border" => c!(bw, bs, bc), "border-width" => c!(bw), "border-style" => c!(bs), "border-color" => c!(bc), "border-radius" => c!(radius), "box-sizing" => c!(border_box),
         "background" => c!(bg, bgi, bg_size, bg_pos, bg_rep), "background-color" => c!(bg), "background-image" => c!(bgi), "vertical-align" => c!(valign), "overflow" => c!(ofx, ofy), "opacity" => c!(opacity), "z-index" => c!(z), "inset" => c!(inset),
-        "flex" => c!(grow, shrink, basis), "align-self" => c!(aself), "align-items" => c!(ai), "justify-content" => c!(jc), "gap" => c!(gap), "transform" => c!(tr), "box-shadow" => c!(shadow), "transition" | "animation" => c!(motion), "content" => c!(content), "fill" => c!(fill), "stroke" => c!(stroke), "cursor" => c!(pointer), "pointer-events" => c!(noev), "text-overflow" => c!(ellipsis),
+        "flex" => c!(grow, shrink, basis), "align-self" => c!(aself), "align-items" => c!(ai), "justify-content" => c!(jc), "gap" => c!(gap), "transform" | "translate" | "scale" | "rotate" => c!(tr), "transform-origin" => c!(origin), "box-shadow" => c!(shadow), "transition" | "animation" => c!(motion), "content" => c!(content), "fill" => c!(fill), "stroke" => c!(stroke), "cursor" => c!(pointer), "pointer-events" => c!(noev), "text-overflow" => c!(ellipsis),
         _ => {
             if let Some(i) = n.strip_prefix("margin-").and_then(side) { s.m[i] = src.m[i].clone(); }
             else if let Some(i) = n.strip_prefix("padding-").and_then(side) { s.p[i] = src.p[i].clone(); }
@@ -582,17 +606,33 @@ pub fn apply(s: &mut Style, parent: &Style, name: &str, t: &[Tok], cx: &Cx, fam:
             let g = |i: usize, j: usize| v.get(i).cloned().unwrap_or(match v.get(j) { Some(GLine::Name(n)) => GLine::Name(n.clone()), _ => GLine::Auto });
             s.gr = (v[0].clone(), g(2, 0)); s.gc = (g(1, 0), if v.len() > 3 { v[3].clone() } else { g(1, 0) });
         }
-        "transform" | "translate" | "-webkit-transform" => {
-            let (mut x, mut y, mut sc) = (L::Px(0.0), L::Px(0.0), 1.0f32);
-            if name == "translate" { x = len(f0, cx)?; y = p.get(1).and_then(|t| len(t, cx)).unwrap_or(L::Px(0.0)); }
+        "transform" | "-webkit-transform" => {
+            if idr == Some("none") { s.tr = None; return Some(()); }
+            let (mut x, mut y, mut m) = (L::Px(0.0), L::Px(0.0), SAME); let mut any = false;
             for t in &p { if let Tok::Func(f, a) = t {
-                let l = layers(a);
-                let g = |i: usize| l.get(i).and_then(|v| parts(v).first().and_then(|t| len(t, cx)));
-                match &**f { "translate" | "translate3d" => { x = g(0)?; y = g(1).unwrap_or(L::Px(0.0)); } "translatex" => x = g(0)?, "translatey" => y = g(0)?, "scale" => if let Some(n) = g(0).and_then(|l| l.px(None)) { sc = n }, _ => {} }
+                let l = layers(a); let v: Vec<Tok> = l.iter().filter_map(|v| parts(v).first().map(|t| (*t).clone())).collect(); any = true;
+                let g = |i: usize| v.get(i).and_then(|t| len(t, cx)); let n = |i: usize| v.get(i).and_then(|t| if let Tok::Pct(p) = t { Some(p / 100.0) } else { num(t, cx) }); let w = |i: usize| v.get(i).and_then(|t| angle(t, cx));
+                let zero = || L::Px(0.0); let mut go = |tx: L, ty: L, m: &Lin| { let [a, b, c, d] = m.mat(); x = sum(&sum(&x, 1.0, &tx, a), 1.0, &ty, c); y = sum(&sum(&y, 1.0, &tx, b), 1.0, &ty, d); };
+                m = m.then(match &*f.to_ascii_lowercase() {
+                    "translate" | "translate3d" => { go(g(0)?, g(1).unwrap_or_else(zero), &m); SAME } "translatex" => { go(g(0)?, zero(), &m); SAME } "translatey" => { go(zero(), g(0)?, &m); SAME }
+                    "scale" | "scale3d" => { let k = n(0)?; Lin { x: k, y: n(1).unwrap_or(k), ..SAME } } "scalex" => Lin { x: n(0)?, ..SAME }, "scaley" => Lin { y: n(0)?, ..SAME },
+                    "rotate" | "rotatez" => Lin { rot: w(0)?, ..SAME }, "rotate3d" => { let (i, j, a) = (n(0)?, n(1)?, w(3)?); if i == 0.0 && j == 0.0 { Lin { rot: a * n(2)?.signum(), ..SAME } } else if i == 0.0 { Lin { x: a.cos(), ..SAME } } else if j == 0.0 { Lin { y: a.cos(), ..SAME } } else { SAME } }
+                    "rotatex" => Lin { y: w(0)?.cos(), ..SAME }, "rotatey" => Lin { x: w(0)?.cos(), ..SAME }, "skewx" => Lin { skew: w(0)?.tan(), ..SAME }, "skewy" => Lin::of([1.0, w(0)?.tan(), 0.0, 1.0]), "skew" => Lin::of([1.0, w(1).unwrap_or(0.0).tan(), w(0)?.tan(), 1.0]),
+                    "matrix" => { go(L::Px(n(4)?), L::Px(n(5)?), &m); Lin::of([n(0)?, n(1)?, n(2)?, n(3)?]) } "matrix3d" => { go(L::Px(n(12)?), L::Px(n(13)?), &m); Lin::of([n(0)?, n(1)?, n(4)?, n(5)?]) }
+                    _ => SAME });
             } }
-            s.tr = if idr == Some("none") { None } else { Some((x, y, sc)) };
+            if !any { return None; } s.tr = Some((x, y, m));
         }
-        "scale" => { let n = num(f0, cx)?; s.tr = Some((L::Px(0.0), L::Px(0.0), n)); }
+        "translate" => { let (x, y) = if idr == Some("none") { (L::Px(0.0), L::Px(0.0)) } else { (len(f0, cx)?, p.get(1).and_then(|t| len(t, cx)).unwrap_or(L::Px(0.0))) }; if idr != Some("none") || s.tr.is_some() { s.tr = Some((x, y, s.tr.as_ref().map(|t| t.2).unwrap_or(SAME))); } }
+        "scale" | "rotate" => {
+            if idr == Some("none") && s.tr.is_none() { return Some(()); } let k = |i: usize| p.get(i).and_then(|t| if let Tok::Pct(p) = t { Some(p / 100.0) } else { num(t, cx) }); let old = s.tr.take().unwrap_or((L::Px(0.0), L::Px(0.0), SAME));
+            s.tr = Some((old.0, old.1, if name == "rotate" { Lin { rot: if idr == Some("none") { 0.0 } else { angle(p.last()?, cx)? }, ..old.2 } } else { let x = if idr == Some("none") { 1.0 } else { k(0)? }; Lin { x, y: k(1).unwrap_or(x), ..old.2 } }));
+        }
+        "transform-origin" | "-webkit-transform-origin" => {
+            let one = |t: &Tok| match t { Tok::Ident(i) => Some(match &**i { "left" | "top" => L::Pct(0.0), "right" | "bottom" => L::Pct(100.0), "center" => L::Pct(50.0), _ => return None }), t => len(t, cx) };
+            let up = |t: &Tok| matches!(t, Tok::Ident(i) if matches!(&**i, "top" | "bottom")); let side = |t: &Tok| matches!(t, Tok::Ident(i) if matches!(&**i, "left" | "right"));
+            let a = one(f0)?; s.origin = Some(match p.get(1) { None if up(f0) => (L::Pct(50.0), a), None => (a, L::Pct(50.0)), Some(t) if up(f0) || side(t) => (one(t)?, a), Some(t) => (a, one(t)?) });
+        }
         "box-shadow" => {
             s.shadow = vec![];
             for l in layers(t) {
@@ -704,12 +744,17 @@ impl Styler {
             m.shrink_to_fit(); s.vars = Rc::new(m); VARS.with(|c| c.borrow_mut().insert(k, (old, custom.iter().map(|d| (d.name.clone(), d.val.clone())).collect(), s.vars.clone())));
         }
         let mut cx = Cx { fs: ps.fs, root: if is_root { 16.0 } else { rootfs }, env: self.env };
-        let vars = s.vars.clone();
+        let vars = s.vars.clone(); let mut plain: Option<Style> = None;
         for pass in 0..2 {
             for d in &ds {
                 if d.name.starts_with("--") { continue; }
                 let early = matches!(&*d.name, "color-scheme" | "font-size" | "font" | "font-style" | "color" | "font-weight" | "font-family" | "all");
                 if early != (pass == 0) { continue; }
+                // revert возвращает значение из таблицы браузера
+                if matches!(&d.val[..], [Tok::Ident(i)] if i.eq_ignore_ascii_case("revert")) && rules[..ua].iter().all(|&i| !at(all, i).decls.iter().any(|x| std::ptr::eq(x, *d))) {
+                    let src = plain.get_or_insert_with(|| { let mut t = Style::inherit(ps); for x in rules[..ua].iter().flat_map(|&i| at(all, i).decls.iter()) { if !x.has_var { apply(&mut t, ps, &x.name, &x.val, &cx, fam); } } t });
+                    if &*d.name == "all" { let v = s.vars.clone(); s = src.clone(); s.vars = v; } else { copy(&mut s, src, &d.name); } continue;
+                }
                 if d.has_var { if let Some(v) = subst(&d.val, &vars, 0, &mut 20_000) { apply(&mut s, ps, &d.name, &v, &cx, fam); } }
                 else { apply(&mut s, ps, &d.name, &d.val, &cx, fam); }
             }

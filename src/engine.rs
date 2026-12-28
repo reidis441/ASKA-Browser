@@ -22,7 +22,8 @@ use std::sync::{atomic::{AtomicU8, Ordering::Relaxed}, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Opts { pub dark: bool, pub block: bool, pub images: bool, pub js: bool }
+pub struct Opts { pub dark: bool, pub block: bool, pub images: bool, pub js: bool, /// видео в ряду на YouTube
+    pub row: u8 }
 #[derive(Clone, Debug)]
 pub enum Key { Char(String), Back, Delete, Left, Right, Up, Down, Home, End, Enter, Tab, SelectAll, Escape, /// true — вырезать
     Copy(bool) }
@@ -146,6 +147,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
         }
         if self.due().is_some_and(|t| Instant::now() >= t) { if self.hidden && self.doc.as_ref().is_some_and(|d| d.shown) { if let Some(d) = &mut self.doc { let mut v = self.view.borrow_mut(); v.tick(&d.dom); d.anim = v.busy(&d.dom, d.scroll); d.last = Instant::now(); } self.moved_events(); } else { self.render(); } }
         if self.doc.as_ref().is_some_and(|d| d.shown) { self.frames(); self.patience(); }
+        if !self.more && self.tidy.is_none() && self.doc.as_ref().is_some_and(|d| d.shown && d.done && !d.dirty && d.page.as_ref().is_some_and(|p| p.vm.ripe() && p.next_timer().is_none_or(|t| t > Instant::now() + Duration::from_millis(60)) && (self.hidden || p.vm.host.raf.is_empty()))) { self.js(|p| p.vm.gc()); }
         if !self.more && self.tidy.is_some_and(|t| Instant::now() >= t) { self.tidy = None; self.js(|p| p.vm.tidy()); }
         if let Some(d) = &mut self.doc { if d.shown && (!d.dirty || self.hidden || d.calm) && d.wait_img == 0 && !d.done && self.view.borrow().css.pending() == 0 && d.page.as_ref().is_none_or(|p| p.stage == 3) { d.done = true; self.tidy = Some(Instant::now() + Duration::from_secs(1)); (self.ev)(Ev::Done); self.signs(); } }
     }
@@ -246,7 +248,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
     fn over(&mut self, on: bool, x: f32, y: f32) { let Some(d) = &mut self.doc else { return }; let mut v = self.view.borrow_mut(); let n = if on { v.hit(&d.dom, x, y + d.scroll, 0.0, d.scroll) } else { None }; if v.turn(&mut d.dom, 0, n) { d.dirty = true; d.asap = true; } }
     fn turn(&mut self, k: usize, n: Option<Id>) { if let Some(d) = &mut self.doc { if self.view.borrow_mut().turn(&mut d.dom, k, n) { d.dirty = true; } } }
     fn blur(&mut self) -> bool { let Some(d) = &mut self.doc else { return false }; let (had, old) = (d.focus.take().is_some(), d.active.take()); let typed = std::mem::take(&mut d.before); if let Some(n) = old { let v = value(&d.dom, n); self.js(|p| { if had && v != typed { p.fire_up(n, "change"); } p.focus_from(None, Some(n)); }); } had }
-    fn env(&mut self) { let Some(d) = &mut self.doc else { return }; self.view.borrow_mut().set_env(Env { vw: self.vw, vh: self.vh, dark: self.o.dark, js: d.page.is_some() || d.dead }, self.o.images); self.view.borrow_mut().css.again = true; d.dirty = true; }
+    fn env(&mut self) { let Some(d) = &mut self.doc else { return }; self.view.borrow_mut().css.row = self.o.row; self.view.borrow_mut().set_env(Env { vw: self.vw, vh: self.vh, dark: self.o.dark, js: d.page.is_some() || d.dead }, self.o.images); self.view.borrow_mut().css.again = true; d.dirty = true; }
 
     /// Вход в скрипты страницы. На это время дерево документа принадлежит машине.
     fn js<T>(&mut self, f: impl FnOnce(&mut Script) -> T) -> Option<T> {
@@ -590,7 +592,7 @@ mod layout_tests {
     /// Прогоняет страницу через настоящий движок и возвращает правый и нижний край текста
     fn extent(html: &str) -> (f32, f32) {
         let (tx, rx) = std::sync::mpsc::channel(); let tx = std::sync::Mutex::new(tx);
-        let e = Engine::start(Opts { dark: false, block: true, images: false, js: true }, 400.0, 10.0, move |v| { let _ = tx.lock().unwrap().send(v); });
+        let e = Engine::start(Opts { dark: false, block: true, images: false, js: true, row: 0 }, 400.0, 10.0, move |v| { let _ = tx.lock().unwrap().send(v); });
         e.send(Cmd::Html { url: Url::parse("https://test.local/").unwrap(), html: html.into() });
         let mut o = (0.0f32, 0.0f32);
         while let Ok(v) = rx.recv_timeout(std::time::Duration::from_secs(5)) { match v { Ev::List(l) => { o = (0.0, 0.0); for i in &l.items { if let Item::Text { r, .. } = &i.it { o = (o.0.max(r.x + r.w), o.1.max(r.y + r.h)); } } } Ev::Done => break, _ => {} } }

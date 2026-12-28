@@ -4,7 +4,7 @@ use aska::{engine::*, js::{bind::Host, lib::m, vm::*}, url::Url};
 use std::{sync::{mpsc::*, Mutex}, time::*};
 
 /// Эти же проверки tests/sandbox.rs повторяет в закрытом процессе
-fn open(w: f32, h: f32, f: impl Fn(Ev) + Send + Sync + 'static) -> Engine { let o = Opts { dark: true, block: true, images: true, js: true }; if closed() { aska::jail::set_exe(env!("CARGO_BIN_EXE_aska").into()); Engine::closed(o, w, h, f) } else { Engine::start(o, w, h, f) } }
+fn open(w: f32, h: f32, f: impl Fn(Ev) + Send + Sync + 'static) -> Engine { let o = Opts { dark: true, block: true, images: true, js: true, row: 0 }; if closed() { aska::jail::set_exe(env!("CARGO_BIN_EXE_aska").into()); Engine::closed(o, w, h, f) } else { Engine::start(o, w, h, f) } }
 fn closed() -> bool { module_path!().starts_with("sandbox") }
 fn html(url: Url, html: String) -> Cmd { if closed() { Cmd::Given { referrer: None, page: Page::Doc { url, status: 200, ctype: "text/html; charset=utf-8".into(), csp: vec![], body: html.into_bytes() } } } else { Cmd::Html { url, html } } }
 fn deep<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T { std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap() }
@@ -143,4 +143,65 @@ fn button_text_is_the_button() {
         Ev::List(l) if !sent => { sent = true; let i = l.items.iter().find_map(|i| match &i.it { aska::paint::Item::Text { r, .. } => Some((r.x + r.w / 2.0, r.y + r.h / 2.0)), _ => None }).unwrap(); match l.hits.iter().rev().find(|h| h.r.has(i.0, i.1)).unwrap().kind { aska::paint::HitKind::Node(n) => e.send(Cmd::Click(n)), ref k => panic!("{k:?}") } false }
         Ev::Navigate { .. } => true, _ => false });
     assert_eq!(l, ["nav https://test.local/go?a=1"]);
+}
+
+/// transform: масштаб, поворот, точка опоры, сдвиг абсолютного блока без left; очередь реакций своих элементов
+#[test]
+fn transforms_and_reactions() {
+    titled(r#"<body style="margin:0"><style>div{position:absolute;width:100px;height:40px}p{margin:0;position:relative;width:300px;height:50px}</style><div style="left:20px;top:10px;transform:scaleX(.25);transform-origin:left"></div><div style="left:20px;top:60px;transform:scale(.5)"></div><div style="left:300px;top:60px;transform:rotate(90deg) scaleY(2);transform-origin:0 0"></div><div style="left:20px;top:200px;transform:translate(50%,10px) scale(2) translateX(10px)"></div><div style="left:300px;top:200px;transform:matrix(1,0,.5,1,0,0)"></div><p><div id=q style="position:absolute;transform:translateX(50px)"></div></p><script>
+    const o = [...document.querySelectorAll('div')].map(e => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(); }); document.title = o.join(' ');</script>"#, "20,10,25,40 45,70,50,20 220,60,80,100 40,190,200,80 290,200,120,40 50,50,100,40");
+    titled(r#"<body><script>const log = []; customElements.define('x-c', class extends HTMLElement { connectedCallback() { log.push('+'); } disconnectedCallback() { log.push('-'); } });
+    customElements.define('x-p', class extends HTMLElement { connectedCallback() { log.push('P'); const f = document.createElement('div'); f.append(this.firstChild); this.append(f); } });
+    const p = document.createElement('x-p'); p.append(document.createElement('x-c')); document.body.append(p); document.title = log.join('');</script>"#, "P+-+");
+}
+/// Надпись на <input type=submit> нажимает кнопку и на странице без скриптов
+#[test]
+fn input_label_is_the_button() {
+    use aska::paint::HitKind; let mut sent = false; page("<form action=/ok><input type=submit value='Отклонить всё' style='width:200px;height:60px'></form>", 15, |e, v| match v { Ev::List(l) => { if !sent { let h = l.hits.iter().rev().find(|h| h.r.has(108.0, 38.0)).map(|h| h.kind.clone()); if let Some(HitKind::Node(n)) = h { sent = true; e.send(Cmd::Click(n)); } else { panic!("под курсором {h:?}"); } } false } Ev::Navigate { url, .. } => url.path == "/ok", _ => false });
+}
+/// Встроенные функции обязаны проходить проверки core-js: иначе сайты подменяют их своими, медленными
+#[test]
+fn builtins_are_standard() { titled(&format!("<body><script>{}</script>", include_str!("builtins.js")), "ВСЁ ВЕРНО"); }
+/// MutationObserver: виды записей, вложенность, фильтр, прежнее значение, отписка
+#[test]
+fn observers() {
+    titled(r#"<body><div id=a><p id=b x=1>т</p></div><div id=c></div><script>
+    const o = [], see = n => l => o.push(n + ':' + l.map(r => r.type[0] + (r.attributeName ?? '') + (r.oldValue ?? '')).join()); const M = (n, t, q) => { const m = new MutationObserver(see(n)); m.observe(t, q); return m; };
+    M(1, a, { childList: true }); M(2, a, { attributes: true, subtree: true, attributeFilter: ['x'], attributeOldValue: true }); M(3, a, { attributes: true, subtree: true }); M(4, c, { childList: true, subtree: true }); const d = M(5, document, { subtree: true, childList: true }); const e = M(6, a, { characterData: true, subtree: true });
+    b.setAttribute('x', 2); b.setAttribute('y', 1); b.firstChild.data = 'q'; b.append('w'); a.append('z'); d.disconnect(); const t = e.takeRecords().length;
+    setTimeout(() => { document.title = o.join(' ') + ' ' + t; }, 20);</script>"#, "1:c 2:ax1 3:ax,ay 1");
+}
+/// XML сохраняет регистр имён, пространства имён и сообщает об ошибке разбора; атрибуты — настоящие узлы
+#[test]
+fn xml_and_attributes() {
+    titled(r#"<body><p id=q data-k=v>т</p><script>const D = new DOMParser(), x = D.parseFromString('<Root a="1"><m:Item xmlns:m="urn:m">т</m:Item></Root>', 'text/xml'), i = x.documentElement.firstChild, k = q.attributes[1];
+    const has = (C, n) => !!Object.getOwnPropertyDescriptor(C.prototype, n)?.get;
+    document.title = [x.documentElement.tagName, i.localName, i.prefix, i.namespaceURI, x.getElementsByTagName('m:Item').length, x.getElementsByTagName('m:item').length, D.parseFromString('<a><b></a>', 'text/xml').getElementsByTagName('parsererror').length > 0, k instanceof Attr, k.name, k.ownerElement === q, has(XMLHttpRequest, 'status'), has(Response, 'ok'), 'ontouchstart' in window].join(' ');</script>"#, "Root Item m urn:m 1 0 true true data-k true true true false");
+}
+/// Правила таблицы стилей: список живой и не пересоздаётся
+#[test]
+fn css_rules_are_live() {
+    titled(r#"<style id=s>p{color:red}</style><p id=q>т</p><script>const t = s.sheet, l = t.cssRules, r = l[0]; t.insertRule('p{color:rgb(1,2,3)}', l.length); const c = getComputedStyle(q).color; t.deleteRule(1); document.title = [l === t.cssRules, l.length, l[0] === r, c].join(' ');</script>"#, "true 1 true rgb(1, 2, 3)");
+}
+/// Слои с равным z-index — в порядке документа, даже если узел создан раньше; область под курсором свежая сразу после правки
+#[test]
+fn layers_follow_the_document() {
+    titled(r#"<body style="margin:0"><style>div{position:absolute;left:0;top:0;width:100px;height:100px}</style><script>const a = document.createElement('div'), b = document.createElement('div'); a.id = 'a'; b.id = 'b'; document.body.append(b, a);
+    const at = () => document.elementFromPoint(50, 50).id; const x = at(); a.style.display = 'none'; const y = at(); b.style.pointerEvents = 'none'; document.title = [x, y, document.elementFromPoint(50, 50)?.localName].join(' ');</script>"#, "a b html");
+}
+/// all: unset вместе с display: revert не выпускает <head> и <script> на страницу
+#[test]
+fn revert_is_the_browser_sheet() {
+    titled(r#"<style>*:where(:not(html)){all:unset;display:revert}h1{margin:0;margin-top:revert}</style><h1>т</h1><script>const d = e => getComputedStyle(e).display; document.title = [d(document.head), d(document.querySelector('script')), d(document.querySelector('h1')), parseFloat(getComputedStyle(document.querySelector('h1')).marginTop) > 5].join(' ');</script>"#, "none none block true");
+}
+/// Обещание import() переживает сборку мусора, пока модуль загружается
+#[test]
+fn import_survives_the_collector() {
+    titled(r#"<body><script>import('https://127.0.0.1:1/no.js').then(() => document.title = 'загрузился', e => document.title = 'отказ ' + (e instanceof TypeError)); let q; for (let i = 0; i < 400000; i++) q = { i, a: [i] };</script>"#, "отказ true");
+}
+/// position:absolute внутри строчного position:relative отсчитывается от него, а не от всей страницы
+#[test]
+fn inline_is_a_containing_block() {
+    titled(r#"<!doctype html><body style="margin:0;font:16px Arial"><style>.r{position:relative}.r::after{content:"";position:absolute;inset:0}</style><div style="position:relative;height:200px"><p style="margin:50px 0 0 40px">текст <span class=r id=s>ссылка</span> <span class=r id=t>a<b style="position:absolute;left:5px;top:100%" id=b>низ</b></span></p></div><script>const q = e => e.getBoundingClientRect(), a = q(s), c = q(t), d = q(b);
+    document.title = [a.x > 60, a.width < 70, a.height < 30, d.x === c.x + 5, Math.abs(d.y - c.bottom) < 1, document.elementFromPoint(300, 150).localName].join(' ');</script>"#, "true true true true true div");
 }

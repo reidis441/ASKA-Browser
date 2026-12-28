@@ -10,12 +10,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// Поворот и масштаб блока, стоящего в точке (x, y); сдвиг уже учтён в раскладке
+pub fn bend(b: &LBox, x: f32, y: f32) -> Option<M> { let t = b.st.tr.as_ref()?.2; if t == SAME { return None; } let [p, q, r, s] = t.mat(); let (ox, oy) = b.st.origin.as_ref().map(|o| (o.0.or0(b.w), o.1.or0(b.h))).unwrap_or((b.w / 2.0, b.h / 2.0)); let (ox, oy) = (x + ox, y + oy); Some([p, q, r, s, ox - p * ox - r * oy, oy - q * ox - s * oy]) }
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct R { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 impl R {
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> R { R { x, y, w, h } }
     pub fn has(&self, x: f32, y: f32) -> bool { x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h }
     pub fn intersect(&self, o: &R) -> R { let (x, y) = (self.x.max(o.x), self.y.max(o.y)); R { x, y, w: ((self.x + self.w).min(o.x + o.w) - x).max(0.0), h: ((self.y + self.h).min(o.y + o.h) - y).max(0.0) } }
+    /// Рамка, в которую поместится повёрнутый или растянутый прямоугольник
+    pub fn bent(&self, m: M) -> R { let (x, y) = (self.x + self.w / 2.0, self.y + self.h / 2.0); let (w, h) = (m[0].abs() * self.w + m[2].abs() * self.h, m[1].abs() * self.w + m[3].abs() * self.h); R { x: m[0] * x + m[2] * y + m[4] - w / 2.0, y: m[1] * x + m[3] * y + m[5] - h / 2.0, w, h } }
     pub fn inset(&self, d: f32) -> R { R { x: self.x + d, y: self.y + d, w: self.w - 2.0 * d, h: self.h - 2.0 * d } }
 }
 
@@ -35,7 +39,8 @@ pub enum Item {
 }
 #[derive(Clone, Debug)]
 pub struct DItem { pub y0: f32, pub y1: f32, pub clip: u32, /// 0 — едет со страницей, 1 — закреплён в окне, дальше — «липкие» блоки List::sticks
-    pub layer: u16, pub alpha: f32, pub it: Item }
+    pub layer: u16, /// поворот и масштаб: номер в List::bends, 0 — нет
+    pub tf: u16, pub alpha: f32, pub it: Item }
 #[derive(Clone, Debug, PartialEq)]
 pub enum HitKind { Link(Arc<str>), Node(Id), Text, /// встроенная страница; true — под курсором ссылка или кнопка
     Frame(bool) }
@@ -54,7 +59,7 @@ pub struct List { /// скриптам нужны события мыши, дв�
     pub frames: Vec<(Id, R, u32, u16)>, pub moves: bool, pub keys: bool, /// колесо: 1 — страница слушает, 2 — и может отменить прокрутку
     pub wheel: u8, /// места блоков, которые могут отменить прокрутку: рамка в окне прокрутки и слой
     pub grabs: Vec<(R, u16)>, /// рамки узлов для поиска элемента под курсором
-    pub boxes: Vec<(R, u32, u16, Id)>, pub sticks: Vec<Stick>, pub areas: Vec<Area>, pub vh: f32, pub items: Vec<DItem>, pub clips: Vec<(R, f32)>, pub hits: Vec<Hit>, pub w: f32, pub h: f32, pub bg: Color, pub anchors: HashMap<String, f32> }
+    pub boxes: Vec<(R, u32, u16, Id)>, pub sticks: Vec<Stick>, pub areas: Vec<Area>, pub vh: f32, pub items: Vec<DItem>, pub clips: Vec<(R, f32)>, pub bends: Vec<M>, pub hits: Vec<Hit>, pub w: f32, pub h: f32, pub bg: Color, pub anchors: HashMap<String, f32> }
 
 pub fn off(sticks: &[Stick], vh: f32, layer: u16, sy: f32) -> f32 {
     match layer { 0 => sy, 1 => 0.0, k => { let Some(s) = sticks.get(k as usize - 2) else { return sy }; let mut d = 0f32; if let Some(b) = s.bottom { d = d.min(sy + vh - b - s.h - s.y); } if let Some(t) = s.top { d = d.max(sy + t - s.y); } sy - d.clamp(-s.up, s.down) } }
@@ -82,7 +87,8 @@ pub fn extent(b: &LBox) -> (f32, f32) {
 pub struct Painter<'a> {
     pub dom: &'a Dom, pub fonts: &'a mut Fonts, pub env: Env, pub images: &'a HashMap<String, Option<ImgInfo>>, pub data: &'a HashMap<String, Arc<Img>>,
     pub resolve: &'a dyn Fn(&str) -> Option<String>, pub focus: Option<&'a Focus>, pub list: List, pub nodes: bool,
-    pub scrolls: &'a HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, Arc<Img>>, pub media: Option<&'a crate::view::Media>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>, bars: Vec<DItem>, body: Id, links: HashMap<Id, Option<Arc<str>>>, keys: HashMap<*const Style, Arc<FontKey>>, skip_bg: Id,
+    pub scrolls: &'a HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, Arc<Img>>, pub media: Option<&'a crate::view::Media>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>, bars: Vec<DItem>, body: Id, links: HashMap<Id, Option<Arc<str>>>, keys: HashMap<*const Style, Arc<FontKey>>, skip_bg: Id, /// место узлов в документе; считается, когда впервые понадобится
+    ord: Vec<u32>,
 }
 #[derive(Clone, Copy)]
 struct Pc { clip: u32, alpha: f32, layer: u16, /// внутри блока, обрезающего содержимое
@@ -94,8 +100,11 @@ struct Def<'b> { z: i32, node: Id, b: &'b LBox, x: f32, y: f32, pc: Pc }
 impl<'a> Painter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(dom: &'a Dom, fonts: &'a mut Fonts, env: Env, images: &'a HashMap<String, Option<ImgInfo>>, data: &'a HashMap<String, Arc<Img>>, resolve: &'a dyn Fn(&str) -> Option<String>, focus: Option<&'a Focus>, scrolls: &'a HashMap<Id, (f32, f32)>) -> Self {
-        Painter { media: None, dom, fonts, env, images, data, resolve, focus, list: List { clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() }, nodes: false, scrolls, canvas: HashMap::new(), frames: HashMap::new(), bars: vec![], body: NONE, links: HashMap::new(), keys: HashMap::new(), skip_bg: NONE }
+        Painter { media: None, dom, fonts, env, images, data, resolve, focus, list: List { clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() }, nodes: false, scrolls, canvas: HashMap::new(), frames: HashMap::new(), bars: vec![], body: NONE, links: HashMap::new(), keys: HashMap::new(), skip_bg: NONE, ord: vec![] }
     }
+    /// Слои с равным z-index идут в порядке документа, а не в порядке создания узлов
+    fn order(&mut self, n: usize) { if n < 2 || !self.ord.is_empty() { return; } self.ord = vec![u32::MAX; self.dom.nodes.len()]; let (mut i, mut st) = (0, vec![0]); while let Some(n) = st.pop() { if self.ord[n as usize] != u32::MAX { continue; } self.ord[n as usize] = i; i += 1; st.extend(self.dom.kids(n).iter().rev()); } }
+    fn place(&self, n: Id) -> u32 { self.ord.get(n as usize).copied().unwrap_or(n) }
     pub fn run(mut self, root: &LBox, height: f32) -> List {
         // Фон холста: от <html>, иначе от <body>
         let mut bg = root.st.bg;
@@ -117,8 +126,23 @@ impl<'a> Painter<'a> {
         self.list.h = h;
         self.list
     }
-    fn push(&mut self, y0: f32, y1: f32, pc: Pc, it: Item) { if pc.alpha > 0.003 { self.list.items.push(DItem { y0, y1, clip: pc.clip, layer: pc.layer, alpha: pc.alpha, it }); } }
+    fn push(&mut self, y0: f32, y1: f32, pc: Pc, it: Item) { if pc.alpha > 0.003 { self.list.items.push(DItem { y0, y1, clip: pc.clip, layer: pc.layer, tf: 0, alpha: pc.alpha, it }); } }
     fn stack(&mut self, b: &LBox, x: f32, y: f32, pc: Pc) {
+        let Some(m) = bend(b, x, y).filter(|_| self.list.bends.len() < 60_000) else { return self.flat(b, x, y, pc) };
+        // Внутри повёрнутого блока всё рисуется в его собственных координатах, а потом переносится на страницу
+        let l = &mut self.list; let at = (l.items.len(), l.clips.len(), l.hits.len(), l.boxes.len(), l.areas.len(), l.frames.len(), self.bars.len()); l.clips.push((R::new(-1e6, -1e6, 4e6, 1e8), 0.0));
+        self.flat(b, x, y, Pc { clip: at.1 as u32, ..pc });
+        let l = &mut self.list; let port = l.clips[pc.clip as usize].0; let k = (m[0] * m[3] - m[1] * m[2]).abs().sqrt();
+        l.clips[at.1].0 = port; for c in &mut l.clips[at.1 + 1..] { c.0 = c.0.bent(m).intersect(&port); c.1 *= k; }
+        for h in &mut l.hits[at.2..] { h.r = h.r.bent(m); } for h in &mut l.boxes[at.3..] { h.0 = h.0.bent(m); } for a in &mut l.areas[at.4..] { a.r = a.r.bent(m); } for f in &mut l.frames[at.5..] { f.1 = f.1.bent(m); }
+        if l.bends.is_empty() { l.bends.push(svg::ID); } let first = l.bends.len(); let mut new: HashMap<u16, u16> = HashMap::new(); let tilt = m[1] != 0.0 || m[2] != 0.0;
+        for i in l.items[at.0..].iter_mut().chain(&mut self.bars[at.6..]) {
+            let q = R::new(if tilt { x - b.w } else { x }, i.y0, if tilt { b.w * 3.0 } else { b.w }, i.y1 - i.y0).bent(m); (i.y0, i.y1) = (q.y, q.y + q.h);
+            i.tf = *new.entry(i.tf).or_insert_with(|| { let o = l.bends[i.tf as usize]; l.bends.push(svg::mul(m, o)); (l.bends.len() - 1) as u16 });
+        }
+        debug_assert!(first <= l.bends.len());
+    }
+    fn flat(&mut self, b: &LBox, x: f32, y: f32, pc: Pc) {
         let mut defs: Vec<Def> = vec![];
         let start = self.list.items.len();
         self.decor(b, x, y, pc);
@@ -127,12 +151,12 @@ impl<'a> Painter<'a> {
         let (mut neg, mut rest): (Vec<Def>, Vec<Def>) = defs.into_iter().partition(|d| d.z < 0);
         if !neg.is_empty() {
             let tail = self.list.items.split_off(mark);
-            neg.sort_by_key(|d| (d.z, d.node));
+            self.order(neg.len()); neg.sort_by_key(|d| (d.z, self.place(d.node)));
             for d in neg { self.stack(d.b, d.x, d.y, d.pc); }
             self.list.items.extend(tail);
         }
         while !rest.is_empty() {
-            let i = (0..rest.len()).min_by_key(|&i| (rest[i].z, rest[i].node)).unwrap();
+            self.order(rest.len()); let i = (0..rest.len()).min_by_key(|&i| (rest[i].z, self.place(rest[i].node))).unwrap();
             let d = rest.swap_remove(i);
             let own = d.b.st.z.is_some() || d.b.st.opacity < 1.0 || d.b.st.tr.is_some() || matches!(d.b.st.pos, Position::Fixed | Position::Sticky);
             if own { self.stack(d.b, d.x, d.y, d.pc); } else { self.decor(d.b, d.x, d.y, d.pc); self.content(d.b, d.x, d.y, d.pc, &mut rest); }
@@ -141,7 +165,7 @@ impl<'a> Painter<'a> {
     /// Полоса прокрутки поверх содержимого блока
     fn bar(&mut self, st: &Style, r: R, at: (f32, f32), max: (f32, f32), pc: Pc) {
         if st.nobar { return; } let c = if (st.color >> 24) + (st.color >> 16 & 255) + (st.color >> 8 & 255) > 380 { 0xffffff50 } else { 0x00000050 };
-        let mut add = |q: R| self.bars.push(DItem { y0: q.y, y1: q.y + q.h, clip: pc.clip, layer: pc.layer, alpha: pc.alpha, it: Item::Rect { r: q, c, rad: [3.0; 4] } });
+        let mut add = |q: R| self.bars.push(DItem { y0: q.y, y1: q.y + q.h, clip: pc.clip, layer: pc.layer, tf: 0, alpha: pc.alpha, it: Item::Rect { r: q, c, rad: [3.0; 4] } });
         if max.1 > 1.0 && st.ofy == Overflow::Scroll && r.h > 30.0 { let l = (r.h * r.h / (r.h + max.1)).max(24.0); add(R::new(r.x + r.w - 8.0, r.y + 2.0 + (r.h - l - 4.0) * at.1 / max.1, 6.0, l)); }
         if max.0 > 1.0 && st.ofx == Overflow::Scroll && r.w > 30.0 && r.h > 60.0 { let l = (r.w * r.w / (r.w + max.0)).max(24.0); add(R::new(r.x + 2.0 + (r.w - l - 4.0) * at.0 / max.0, r.y + r.h - 8.0, l, 6.0)); }
     }
@@ -220,7 +244,7 @@ impl<'a> Painter<'a> {
     fn near(&mut self, n: Id, st: &Style, r: R, pc: Pc) { if self.nodes && n != NONE && !st.noev { let n = if self.dom.is_element(n) { n } else { self.dom.parent(n).unwrap_or(0) }; self.list.boxes.push((r, pc.clip, pc.layer, n)); } }
     fn hit(&mut self, r: R, pc: Pc, kind: HitKind, edit: bool) { self.list.hits.push(Hit { r, clip: pc.clip, layer: pc.layer, kind, edit }); }
     /// Надпись на кнопке — часть кнопки: щелчок по ней нажимает кнопку, а не выделяет текст
-    fn press(&self, n: Id) -> HitKind { if n == NONE { return HitKind::Text; } self.dom.ancestor(n, |d, x| matches!(d.tag(x), "button" | "summary" | "label")).map(HitKind::Node).unwrap_or(HitKind::Text) }
+    fn press(&self, n: Id) -> HitKind { if n == NONE { return HitKind::Text; } self.dom.ancestor(n, |d, x| matches!(d.tag(x), "button" | "summary" | "label" | "input")).map(HitKind::Node).unwrap_or(HitKind::Text) }
     fn link(&mut self, n: Id) -> Option<Arc<str>> {
         if n == NONE { return None; }
         if let Some(l) = self.links.get(&n) { return l.clone(); }

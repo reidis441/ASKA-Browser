@@ -78,7 +78,7 @@ pub fn notes(s: &Store, key: &str, saved: bool) -> String {
     page("Заметки", &(head("Заметки", if saved { "Сохранено" } else { "Видны только вам, хранятся на этом компьютере зашифрованными" }, "") + &format!("<form method=post action='aska://do/{key}/notes'><textarea name=t placeholder='Запишите что-нибудь'>{}</textarea><p style='margin-top:14px'><button>Сохранить</button></p></form>", esc(&s.notes))))
 }
 pub fn settings(c: &Cfg, key: &str, upd: &str) -> String {
-    let (mut c, folder) = (c.clone(), esc(&c.dir.display().to_string()));
+    let (row, mut c, folder) = (c.row, c.clone(), esc(&c.dir.display().to_string()));
     let mut o = head("Настройки", "", "") + "<h2>Поиск</h2>";
     for (i, e) in ENGINES.iter().enumerate() { let _ = write!(o, "<a class=row href='aska://do/{key}/engine?v={i}'><span style='width:17px;height:17px;border-radius:99px;border:{}'></span><span class=g>{}<div class='dim sm'>{}</div></span></a>", if i == c.engine { "6px solid var(--w);width:7px;height:7px" } else { "1px solid var(--a)" }, e.0, e.2); }
     let mut sec = |o: &mut String, t: &str, l: &[(&str, &str, &str)]| {
@@ -89,6 +89,7 @@ pub fn settings(c: &Cfg, key: &str, upd: &str) -> String {
     let _ = write!(o, "<div class=row><span class=g>Данные сайтов<div class='dim sm'>Входы на сайты, их настройки и cookie. Данные одного сайта стираются в меню щита</div></span><a class=b href='aska://do/{key}/clear-data'>Очистить сейчас</a></div>");
     let _ = write!(o, "<div class=row><span class=g>Пароли<div class='dim sm'>Сохранённые входы и отдельные правила для каждого сайта</div></span><a class=b href='aska://passwords'>Открыть</a></div>");
     sec(&mut o, "Страницы", &[("dark", "Тёмная тема", "Для браузера и сайтов, которые её поддерживают. Выключите — всё станет светлым"), ("images", "Показывать картинки", "Выключите, чтобы сэкономить трафик"), ("js", "Выполнять JavaScript", "Без него страницы открываются быстрее, но часть сайтов не работает. Действует после обновления страницы")]);
+    let _ = write!(o, "<div class=row><span class=g>Видео в ряд на YouTube<div class='dim sm'>Сетка главной и подписок; масштаб страницы не меняется. Есть и в меню щита</div></span>"); for n in std::iter::once(0).chain(ROWS) { let t = if n == 0 { "Авто".into() } else { n.to_string() }; let _ = write!(o, "<a class='b{}' style='padding-left:12px;padding-right:12px;margin-left:4px' href='aska://do/{key}/row?v={n}'>{t}</a>", if n == row { " w" } else { "" }); } o += "</div>";
     sec(&mut o, "Стартовая страница", &[("art", "Анимация", "Останавливается сама, когда окно не активно"), ("clock", "Часы", "Время и дата в углу"), ("tiles", "Плитки сайтов", "Быстрый доступ под строкой поиска")]);
     let _ = write!(o, "<h2>Загрузки</h2><div class=row><span class=g>Папка<div class='dim sm t'>{}</div></span><a class=b href='aska://do/{key}/pick-dir'>Изменить</a></div>", folder);
     sec(&mut o, "О программе", &[("updates", "Проверять обновления", "Раз в 6 часов на GitHub, больше никуда")]);

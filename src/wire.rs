@@ -59,7 +59,7 @@ macro_rules! cases { ($t:path { $($n:literal $v:ident $(($($a:ident),*))? $({$($
     fn get(r: &mut $crate::wire::Rd) -> Option<Self> { Some(match <u8 as $crate::wire::Wire>::get(r)? { $($n => Self::$v $(($({ let $a = $crate::wire::Wire::get(r)?; $a }),*))? $({$($f: $crate::wire::Wire::get(r)?),*})?,)* _ => return None }) }
 } } }
 
-rec! { Url { scheme, host, port, path, query, fragment } Opts { dark, block, images, js } R { x, y, w, h } Stick { y, h, top, bottom, down, up } Area { r, clip, layer, node, at, max } Hit { r, clip, layer, kind, edit } }
+rec! { Url { scheme, host, port, path, query, fragment } Opts { dark, block, images, js, row } R { x, y, w, h } Stick { y, h, top, bottom, down, up } Area { r, clip, layer, node, at, max } Hit { r, clip, layer, kind, edit } }
 cases! { Key { 0 Char(a); 1 Back; 2 Delete; 3 Left; 4 Right; 5 Up; 6 Down; 7 Home; 8 End; 9 Enter; 10 Tab; 11 SelectAll; 12 Escape; 13 Copy(a); } }
 cases! { Mouse { 0 Down; 1 Up; 2 Move; 3 Leave; } }
 cases! { BStyle { 0 None; 1 Solid; 2 Dashed; 3 Dotted; 4 Double; } }
@@ -142,12 +142,12 @@ impl Enc {
     pub fn find(&self, id: u64) -> Option<Arc<Img>> { self.imgs.get(&id).map(|x| x.0.clone()).or_else(|| self.prev.get(&id).cloned()) }
     fn write(&mut self, l: &Arc<List>, out: &mut Vec<u8>, im: &mut HashMap<u64, (Arc<Img>, u64)>, ls: &mut HashMap<usize, (Arc<List>, u32)>, deep: u32) {
         let mut f = Fonts::default(); let mut b = Vec::with_capacity(l.items.len() * 64 + 256); let o = &mut b;
-        let List { js, clear, frames, moves, keys, wheel, grabs, boxes, sticks, areas, vh, items, clips, hits, w, h, bg, anchors } = &**l;
-        js.put(o); clear.put(o); frames.put(o); moves.put(o); keys.put(o); wheel.put(o); grabs.put(o); boxes.put(o); sticks.put(o); areas.put(o); vh.put(o); clips.put(o); hits.put(o); w.put(o); h.put(o); bg.put(o);
+        let List { js, clear, frames, moves, keys, wheel, grabs, boxes, sticks, areas, vh, items, clips, bends, hits, w, h, bg, anchors } = &**l;
+        js.put(o); clear.put(o); frames.put(o); moves.put(o); keys.put(o); wheel.put(o); grabs.put(o); boxes.put(o); sticks.put(o); areas.put(o); vh.put(o); clips.put(o); bends.put(o); hits.put(o); w.put(o); h.put(o); bg.put(o);
         (anchors.len() as u32).put(o); for (k, v) in anchors { k.put(o); v.put(o); }
         (items.len() as u32).put(o);
         for i in items {
-            i.y0.put(o); i.y1.put(o); i.clip.put(o); i.layer.put(o); i.alpha.put(o);
+            i.y0.put(o); i.y1.put(o); i.clip.put(o); i.layer.put(o); i.tf.put(o); i.alpha.put(o);
             match &i.it {
                 Item::Rect { r, c, rad } => { o.push(0); r.put(o); c.put(o); rad.put(o); } Item::Shadow { r, cut, c, rad, blur } => { o.push(1); r.put(o); cut.put(o); c.put(o); rad.put(o); blur.put(o); }
                 Item::Border { r, w, c, s, rad } => { o.push(2); r.put(o); w.put(o); c.put(o); for x in s { x.put(o); } rad.put(o); } Item::Gradient { r, rad, angle, stops } => { o.push(3); r.put(o); rad.put(o); angle.put(o); stops.put(o); }
@@ -191,14 +191,14 @@ impl Dec {
         let n = u32::get(r)? as usize; if n > r.left() { return None; } let mut fonts = Vec::with_capacity(n.min(256));
         for _ in 0..n { let k = FontKey { family: (mk.font)(Wire::get(r)?), size: u32::get(r)?.clamp(1, 64 * 4000), weight: u16::get(r)?.clamp(1, 999), italic: Wire::get(r)? }; fonts.push(Arc::new(k)); }
         let (js, clear, frames, moves, keys, wheel, grabs) = (Wire::get(r)?, Wire::get(r)?, Vec::<(u32, R, u32, u16)>::get(r)?, Wire::get(r)?, Wire::get(r)?, Wire::get(r)?, Vec::<(R, u16)>::get(r)?);
-        let (boxes, sticks, areas, vh, clips, hits) = (Vec::<(R, u32, u16, u32)>::get(r)?, Vec::<Stick>::get(r)?, Vec::<Area>::get(r)?, f32::get(r)?, Vec::<(R, f32)>::get(r)?, Vec::<Hit>::get(r)?); let (w, h, bg) = (Wire::get(r)?, Wire::get(r)?, Wire::get(r)?);
+        let (boxes, sticks, areas, vh, clips, bends, hits) = (Vec::<(R, u32, u16, u32)>::get(r)?, Vec::<Stick>::get(r)?, Vec::<Area>::get(r)?, f32::get(r)?, Vec::<(R, f32)>::get(r)?, Vec::<crate::svg::M>::get(r)?, Vec::<Hit>::get(r)?); let (w, h, bg) = (Wire::get(r)?, Wire::get(r)?, Wire::get(r)?);
         let k = clips.len() as u32; if k == 0 || frames.iter().any(|x| x.2 >= k) || boxes.iter().any(|x| x.1 >= k) || areas.iter().any(|x| x.clip >= k) || hits.iter().any(|x| x.clip >= k) { return None; }
         // Границы сдвига липких блоков попадают в clamp, который не прощает перепутанных концов
         if sticks.iter().any(|s| -s.up > s.down) { return None; }
         let n = u32::get(r)? as usize; if n > r.left() { return None; } let mut anchors = HashMap::with_capacity(n.min(1024)); for _ in 0..n { anchors.insert(Wire::get(r)?, Wire::get(r)?); }
         let n = u32::get(r)? as usize; if n > r.left() { return None; } let mut items = Vec::with_capacity(n.min(r.left() / 24 + 1));
         for _ in 0..n {
-            let (y0, y1, clip, layer, alpha) = (f32::get(r)?, f32::get(r)?, u32::get(r)?, u16::get(r)?, f32::get(r)?); if clip >= k { return None; }
+            let (y0, y1, clip, layer, tf, alpha) = (f32::get(r)?, f32::get(r)?, u32::get(r)?, u16::get(r)?, u16::get(r)?, f32::get(r)?); if clip >= k || tf > 0 && tf as usize >= bends.len() { return None; }
             let it = match u8::get(r)? {
                 0 => Item::Rect { r: Wire::get(r)?, c: Wire::get(r)?, rad: Wire::get(r)? }, 1 => Item::Shadow { r: Wire::get(r)?, cut: Wire::get(r)?, c: Wire::get(r)?, rad: Wire::get(r)?, blur: Wire::get(r)? },
                 2 => Item::Border { r: Wire::get(r)?, w: Wire::get(r)?, c: Wire::get(r)?, s: [Wire::get(r)?, Wire::get(r)?, Wire::get(r)?, Wire::get(r)?], rad: Wire::get(r)? }, 3 => Item::Gradient { r: Wire::get(r)?, rad: Wire::get(r)?, angle: Wire::get(r)?, stops: Wire::get(r)? },
@@ -217,9 +217,9 @@ impl Dec {
                 }
                 _ => return None,
             };
-            items.push(DItem { y0, y1, clip, layer, alpha, it });
+            items.push(DItem { y0, y1, clip, layer, tf, alpha, it });
         }
-        Some((Arc::new(List { js, clear, frames, moves, keys, wheel, grabs, boxes, sticks, areas, vh, items, clips, hits, w, h, bg, anchors }), Arc::new((own, kids))))
+        Some((Arc::new(List { js, clear, frames, moves, keys, wheel, grabs, boxes, sticks, areas, vh, items, clips, bends, hits, w, h, bg, anchors }), Arc::new((own, kids))))
     }
     /// То же множество, что и у пишущей стороны: всё, на что ссылается оставленный список
     fn keep(&self, l: &(Vec<u64>, Vec<u32>), im: &mut HashMap<u64, Arc<Img>>, ls: &mut Lists) {
@@ -233,7 +233,7 @@ mod tests {
     use super::*;
     fn sample() -> (Arc<List>, Arc<List>, Arc<Img>) {
         let f = Arc::new(FontKey::new("Segoe UI", 16.0, 400)); let img = Arc::new(Img::raw(77, Pixels { w: 2, h: 1, data: vec![1, 2, 3, 4, 5, 6, 7, 8] })); let r = R::new(1.0, 2.0, 3.0, 4.0);
-        let it = |it| DItem { y0: 0.0, y1: 9.0, clip: 0, layer: 0, alpha: 1.0, it }; let pic = || it(Item::Image { r, dest: r, img: img.clone(), rad: [0.0; 4], tile: (false, true) });
+        let it = |it| DItem { y0: 0.0, y1: 9.0, clip: 0, layer: 0, tf: 0, alpha: 1.0, it }; let pic = || it(Item::Image { r, dest: r, img: img.clone(), rad: [0.0; 4], tile: (false, true) });
         let kid = Arc::new(List { clips: vec![(r, 0.0)], items: vec![pic(), it(Item::Text { r, text: "внутри".into(), font: f.clone(), ls: 0.5, c: 1, deco: 0, dc: 2 })], ..Default::default() });
         let top = Arc::new(List { clips: vec![(r, 0.0)], anchors: HashMap::from([("a".to_string(), 5.0)]), hits: vec![Hit { r, clip: 0, layer: 0, kind: HitKind::Link("https://a.de/".into()), edit: true }], items: vec![it(Item::Border { r, w: [1.0; 4], c: [2; 4], s: [BStyle::Dashed; 4], rad: [0.0; 4] }), it(Item::Text { r, text: "Привет".into(), font: f, ls: 0.0, c: 1, deco: 0, dc: 2 }), pic(), it(Item::Frame { r, list: kid.clone(), sy: 7.0 })], ..Default::default() });
         (top, kid, img)

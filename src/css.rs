@@ -338,7 +338,7 @@ fn prev_el(d: &Dom, n: Id) -> Option<Id> {
 impl Compound {
     pub fn matches(&self, d: &Dom, n: Id) -> bool {
         let Data::Element { tag, attrs, id, classes } = &d.node(n).data else { return false };
-        if let Some(t) = &self.tag { if t != tag { return false; } }
+        if let Some(t) = &self.tag { if t != tag && (d.xml.is_empty() || !t.eq_ignore_ascii_case(tag)) { return false; } }
         if let Some(i) = &self.id { if i != id { return false; } }
         if !self.classes.iter().all(|c| classes.contains(c)) { return false; }
         for a in &self.attrs {

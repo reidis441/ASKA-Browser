@@ -321,10 +321,11 @@ impl Gfx {
                     if cur.2 == 0 { self.clip(cr.0); cur.2 = 1; }
                 }
             }
-            if let Item::Frame { r, list, sy } = &it.it { let b = tr(root, view.x, view.y - o); let old = std::mem::replace(&mut self.base, b); self.nest += 1; if self.nest < 8 { self.list(list, *r, *sy, caret); } self.nest -= 1; self.base = old; self.set(b); continue; }
+            let bend = l.bends.get(it.tf as usize).filter(|_| it.tf > 0); let at = |m: M| if let Some(b) = bend { crate::svg::mul(m, *b) } else { m };
+            if let Item::Frame { r, list, sy } = &it.it { let b = at(tr(root, view.x, view.y - o)); let old = std::mem::replace(&mut self.base, b); self.nest += 1; if self.nest < 8 { self.list(list, *r, *sy, caret); } self.nest -= 1; self.base = old; self.set(tr(root, view.x, view.y - o)); continue; }
             // Снимок уже нарисованного Direct2D делает только без обрезки: снимаем её и возвращаем со следующим элементом
             if let Item::Frost { r, blur, rad } = &it.it { if self.nest == 0 { match cur.2 { 1 => self.unclip(), 2 => unsafe { self.dc.PopLayer() }, _ => {} } self.unclip(); let m = tr(root, view.x, view.y - o); self.set(m); let ok = self.snap(*r).is_some(); self.set(root); self.clip(view); self.set(m); self.clip(cr.0); if ok { self.frost(*r, *blur, rad); } self.unclip(); cur = (u32::MAX, 0, 0); } continue; }
-            self.item(&it.it, it.alpha, caret);
+            if bend.is_some() { let m = tr(root, view.x, view.y - o); self.set(at(m)); self.item(&it.it, it.alpha, caret); self.set(m); } else { self.item(&it.it, it.alpha, caret); }
         }
         match cur.2 { 1 => self.unclip(), 2 => unsafe { self.dc.PopLayer() }, _ => {} }
         self.set(root);
