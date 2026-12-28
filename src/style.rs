@@ -93,7 +93,7 @@ pub enum GLine { Auto, Line(i32), Span(u32), Name(Rc<str>) }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shadow { pub x: f32, pub y: f32, pub blur: f32, pub spread: f32, pub color: Color, pub inset: bool }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     // Наследуемые
     pub color: Color, pub family: Arc<str>, pub fs: f32, pub weight: u16, pub italic: bool, pub lh: Option<f32>, pub lh_mul: Option<f32>,
@@ -115,9 +115,12 @@ pub struct Style {
     pub gc: (GLine, GLine), pub gr: (GLine, GLine), pub tr: Option<(L, L, Lin)>, /// transform-origin; None — середина
     pub origin: Option<(L, L)>, pub shadow: Vec<Shadow>, pub content: Option<Rc<[Tok]>>, pub fit: Fit,
     pub ratio: Option<f32>, pub fixed_table: bool, /// scrollbar-width: none
-    pub nobar: bool, pub hidden_clip: bool, pub columns: u32, /// filter: blur()
+    pub nobar: bool, pub hidden_clip: bool, /// clip-path: inset(…) — отступы и скругление
+    pub cut: Option<Box<([L; 4], f32)>>, pub columns: u32, /// filter: blur()
     pub blur: f32, pub frost: f32, pub deco_own: bool, /// переходы и анимации
-    pub motion: Option<Rc<crate::anim::Motion>>,
+    pub motion: Option<Rc<crate::anim::Motion>>, /// есть inherit: смотрит и на ненаследуемое у родителя
+    pub leans: bool, /// зависит от размера окна: единицы vw, vh
+    pub vp: bool,
 }
 
 impl Style {
@@ -132,7 +135,7 @@ impl Style {
             valign: VAlign::Baseline, ofx: Overflow::Visible, ofy: Overflow::Visible, ellipsis: false, clamp: 0, opacity: 1.0, z: None, inset: [L::Auto, L::Auto, L::Auto, L::Auto],
             fdir_col: false, frev: false, fwrap: false, grow: 0.0, shrink: 1.0, basis: L::Auto, order: 0, jc: Al::Normal, ai: Al::Normal, aself: Al::Auto, ac: Al::Normal, ji: Al::Normal, jself: Al::Auto, gap: (L::Px(0.0), L::Px(0.0)),
             cols: Default::default(), rows: Default::default(), areas: Default::default(), acols: vec![], arows: vec![], gflow_col: false, dense: false,
-            gc: (GLine::Auto, GLine::Auto), gr: (GLine::Auto, GLine::Auto), tr: None, origin: None, shadow: vec![], content: None, fit: Fit::Fill, ratio: None, fixed_table: false, nobar: false, hidden_clip: false, columns: 0, blur: 0.0, frost: 0.0, deco_own: false, motion: None,
+            gc: (GLine::Auto, GLine::Auto), gr: (GLine::Auto, GLine::Auto), tr: None, origin: None, shadow: vec![], content: None, fit: Fit::Fill, ratio: None, fixed_table: false, nobar: false, hidden_clip: false, cut: None, columns: 0, blur: 0.0, frost: 0.0, deco_own: false, motion: None, leans: false, vp: false,
         }
     }
     /// Стиль потомка до применения правил: наследуемое от родителя, остальное начальное.
@@ -155,7 +158,9 @@ fn parts(t: &[Tok]) -> Vec<&Tok> { t.iter().filter(|t| **t != Tok::Ws).collect()
 fn layers(t: &[Tok]) -> Vec<&[Tok]> { t.split(|t| *t == Tok::Comma).collect() }
 fn ident(t: &Tok) -> Option<String> { match t { Tok::Ident(i) => Some(i.to_ascii_lowercase()), _ => None } }
 
+thread_local!(static VP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 fn dim(n: f32, u: Unit, cx: &Cx) -> Option<f32> {
+    if matches!(u, Unit::Vw | Unit::Vh | Unit::Vmin | Unit::Vmax) { VP.set(true); }
     Some(match u {
         Unit::Px => n, Unit::Em => n * cx.fs, Unit::Rem => n * cx.root, Unit::Ex | Unit::Ch => n * cx.fs * 0.52,
         Unit::Vw => n * cx.env.vw / 100.0, Unit::Vh => n * cx.env.vh / 100.0, Unit::Vmin => n * cx.env.vw.min(cx.env.vh) / 100.0, Unit::Vmax => n * cx.env.vw.max(cx.env.vh) / 100.0,
@@ -439,7 +444,7 @@ fn copy(s: &mut Style, src: &Style, n: &str) {
 pub fn apply(s: &mut Style, parent: &Style, name: &str, t: &[Tok], cx: &Cx, fam: FamilyResolver) -> Option<()> {
     if let [Tok::Ident(i)] = t {
         match i.to_ascii_lowercase().as_str() {
-            "inherit" => { copy(s, parent, name); return Some(()); }
+            "inherit" => { copy(s, parent, name); s.leans = true; return Some(()); }
             "initial" => { copy(s, &Style::initial(), name); return Some(()); }
             "unset" | "revert" | "revert-layer" => { copy(s, &Style::inherit(parent), name); return Some(()); }
             _ => {}
@@ -647,7 +652,11 @@ pub fn apply(s: &mut Style, parent: &Style, name: &str, t: &[Tok], cx: &Cx, fam:
         "aspect-ratio" => { let n: Vec<f32> = p.iter().filter_map(|t| num(t, cx)).collect(); s.ratio = match n[..] { [a] if a > 0.0 => Some(a), [a, b] if a > 0.0 && b > 0.0 => Some(a / b), _ => None }; }
         "table-layout" => set!(fixed_table, idr? == "fixed"),
         "clip" => set!(hidden_clip, matches!(f0, Tok::Func(_, a) if a.iter().all(|t| matches!(t, Tok::Ws | Tok::Comma | Tok::Num(_) | Tok::Dim(..)) && !matches!(t, Tok::Num(n) | Tok::Dim(n, _) if *n > 1.0)))),
-        "clip-path" => set!(hidden_clip, match f0 { Tok::Func(f, a) if &**f == "inset" => matches!(a.first(), Some(Tok::Pct(p)) if *p >= 50.0), Tok::Func(f, a) if &**f == "polygon" => flat(a), Tok::Func(f, a) if &**f == "circle" => matches!(a.first(), Some(Tok::Num(v) | Tok::Dim(v, _) | Tok::Pct(v)) if *v == 0.0), _ => false }),
+        "clip-path" => { s.cut = None; if let Tok::Func(f, a) = f0 { if &**f == "inset" {
+            let v: Vec<&Tok> = a.iter().filter(|t| !matches!(t, Tok::Ws)).collect(); let at = v.iter().position(|t| ident(t).as_deref() == Some("round")).unwrap_or(v.len());
+            if let Some(l) = v[..at].iter().map(|t| len(t, cx)).collect::<Option<Vec<_>>>().and_then(four) { s.cut = Some(Box::new((l, v.get(at + 1).and_then(|t| pxlen(t, cx)).unwrap_or(0.0)))); }
+        } }
+        set!(hidden_clip, match f0 { Tok::Func(f, a) if &**f == "inset" => matches!(a.first(), Some(Tok::Pct(p)) if *p >= 50.0), Tok::Func(f, a) if &**f == "polygon" => flat(a), Tok::Func(f, a) if &**f == "circle" => matches!(a.first(), Some(Tok::Num(v) | Tok::Dim(v, _) | Tok::Pct(v)) if *v == 0.0), _ => false }) }
         "scrollbar-width" => set!(nobar, idr == Some("none")),
         "color-scheme" => if cx.env.dark && p.iter().any(|t| ident(t).as_deref() == Some("dark")) && s.color == BLACK { s.color = 0xe8e8e8ff },
         "column-count" | "columns" => set!(columns, p.iter().find_map(|t| if let Tok::Num(n) = t { Some(*n as u32) } else { None }).unwrap_or(0)),
@@ -667,61 +676,82 @@ pub fn apply(s: &mut Style, parent: &Style, name: &str, t: &[Tok], cx: &Cx, fam:
 
 const UA: &str = include_str!("ua.css");
 
-struct Entry { above: Bloom, sel: Selector, decls: Rc<[Decl]>, key: (u8, u32, u32, u32) }
+struct Entry { /// номер условия @media в Styler::on
+    gate: u32, above: Bloom, sel: Selector, decls: Rc<[Decl]>, key: (u8, u32, u32, u32) }
 #[derive(Default)]
-struct Index { attr: HashMap<Box<str>, Vec<u32>>, id: HashMap<Box<str>, Vec<u32>>, class: HashMap<Box<str>, Vec<u32>>, tag: HashMap<Box<str>, Vec<u32>>, any: Vec<u32> }
+pub struct Index { attr: HashMap<Box<str>, Vec<u32>>, id: HashMap<Box<str>, Vec<u32>>, class: HashMap<Box<str>, Vec<u32>>, tag: HashMap<Box<str>, Vec<u32>>, any: Vec<u32> }
+impl Index {
+    fn put(&mut self, c: &crate::css::Compound, i: u32) {
+        if let Some(x) = &c.id { self.id.entry(x.clone()).or_default().push(i); }
+        else if let Some(x) = c.classes.first() { self.class.entry(x.clone()).or_default().push(i); }
+        else if let Some(x) = &c.tag { self.tag.entry(x.clone()).or_default().push(i); }
+        else if let Some(x) = c.needs() { self.attr.entry(x.into()).or_default().push(i); }
+        else { self.any.push(i); }
+    }
+    fn near(&self, d: &Dom, n: Id) -> Vec<u32> {
+        let Data::Element { tag, id, classes, attrs } = &d.node(n).data else { return vec![] };
+        let mut v: Vec<u32> = self.any.clone();
+        if let Some(x) = self.id.get(id) { v.extend(x); }
+        for c in classes { if let Some(x) = self.class.get(c) { v.extend(x); } }
+        if let Some(x) = self.tag.get(tag) { v.extend(x); }
+        if !self.attr.is_empty() { for (k, _) in attrs { if let Some(x) = self.attr.get(k) { v.extend(x); } } }
+        v
+    }
+}
 
 #[derive(Clone)]
 pub struct Styles { pub node: Vec<Option<Rc<Style>>>, pub before: HashMap<Id, Rc<Style>>, pub after: HashMap<Id, Rc<Style>>, /// ::placeholder полей ввода
     pub hint: HashMap<Id, Rc<Style>> }
 
-pub struct Styler { entries: Vec<Entry>, ix: Index, env: Env, layers: Vec<String>, live: [Vec<crate::css::Compound>; 3], pub sens: Sens, /// правила :host, ::slotted и ::part
+pub struct Styler { /// выполнены ли условия @media; первое — всегда
+    on: Vec<bool>, conds: Vec<Vec<(String, Option<usize>)>>, /// все @keyframes с номером их условия
+    films: Vec<(Rc<str>, u32, Rc<crate::anim::Frames>)>, entries: Vec<Entry>, ix: Index, pub env: Env, layers: Vec<String>, /// на что смотрят :hover, :active, :focus: элемент, кого касается, имя цели, номер правила (u32::MAX — особое)
+    live: [Vec<(crate::css::Compound, u8, u32, u32)>; 3], pub sens: Sens, /// правила :host, ::slotted и ::part
     host: Vec<u32>, slotted: Vec<u32>, part: Vec<u32>, pub frames: HashMap<Rc<str>, Rc<crate::anim::Frames>> }
 
 impl Styler {
     pub fn new(env: Env) -> Styler {
         thread_local!(static UA_SHEET: Rc<Sheet> = Rc::new(Sheet::parse(UA)));
-        let mut s = Styler { entries: vec![], ix: Default::default(), env, layers: vec![], live: Default::default(), sens: Default::default(), host: vec![], slotted: vec![], part: vec![], frames: HashMap::new() };
+        let mut s = Styler { on: vec![true], conds: vec![], films: vec![], entries: vec![], ix: Default::default(), env, layers: vec![], live: Default::default(), sens: Default::default(), host: vec![], slotted: vec![], part: vec![], frames: HashMap::new() };
         UA_SHEET.with(|u| s.add(u, 0));
         s
     }
     pub fn add(&mut self, sh: &Sheet, origin: u8) {
-        let mf = sh.media_flags(&self.env);
+        let mf = sh.media_flags(&self.env); let base = self.on.len() as u32; if !mf.is_empty() { self.on.extend(&mf); self.conds.push(sh.media.clone()); }
         let map: Vec<u32> = sh.layers.iter().map(|n| { if !n.is_empty() { if let Some(i) = self.layers.iter().position(|l| l == n) { return i as u32; } } self.layers.push(n.clone()); self.layers.len() as u32 - 1 }).collect();
-        for (n, m, l) in &sh.frames { if m.is_none_or(|m| mf[m]) { self.frames.insert(n.clone(), l.clone()); } }
+        for (n, m, l) in &sh.frames { self.films.push((n.clone(), m.map_or(0, |m| base + m as u32), l.clone())); if m.is_none_or(|m| mf[m]) { self.frames.insert(n.clone(), l.clone()); } }
+        // Условие не про размер окна (печать, тема) при этом окружении уже не изменится: невыполненные правила не нужны вовсе
+        let mut size: Vec<bool> = vec![]; for (q, p) in &sh.media { let q = q.to_ascii_lowercase(); size.push(["width", "height", "orientation", "aspect", "size"].iter().any(|x| q.contains(x)) || p.is_some_and(|p| size[p])); }
         for r in &sh.rules {
-            if r.media.map(|m| !mf[m]).unwrap_or(false) { continue; }
+            if r.media.is_some_and(|m| !mf[m] && !size[m]) { continue; }
             let layer = if r.layer == 0 { u32::MAX } else { map[r.layer as usize - 1] };
             for sel in &r.sels {
-                for k in 0..3 { sel.live(k as u8, &mut self.live[k]); } sel.names(0, &mut self.sens);
+                self.sens.aim = if sel.parts.iter().any(|p| matches!(p.0, Comb::Slot | Comb::Part)) { 0 } else { sel.parts[0].1.aim() }; for k in 0..3 { let mut l = vec![]; sel.live(k as u8, 0, &mut l); let a = self.sens.aim; let e = if sel.parts[0].1.host() || sel.parts.iter().any(|p| matches!(p.0, Comb::Slot | Comb::Part)) { u32::MAX } else { self.entries.len() as u32 }; self.live[k].extend(l.into_iter().map(|(c, f)| (c, f, a, e))); } sel.names(0, false, &mut self.sens);
                 let i = self.entries.len() as u32;
                 let c = &sel.parts[0].1;
                 if c.host() { self.host.push(i); } else if sel.parts.get(1).is_some_and(|p| p.0 == crate::css::Comb::Slot) { self.slotted.push(i); } else if sel.parts.get(1).is_some_and(|p| p.0 == crate::css::Comb::Part) { self.part.push(i); }
-                else if let Some(x) = &c.id { self.ix.id.entry(x.clone()).or_default().push(i); }
-                else if let Some(x) = c.classes.first() { self.ix.class.entry(x.clone()).or_default().push(i); }
-                else if let Some(x) = &c.tag { self.ix.tag.entry(x.clone()).or_default().push(i); }
-                else if let Some(x) = c.needs() { self.ix.attr.entry(x.into()).or_default().push(i); }
-                else { self.ix.any.push(i); }
-                self.entries.push(Entry { above: sel.above(), key: (origin, layer, sel.spec, i), sel: sel.clone(), decls: r.decls.clone() });
+                else { self.ix.put(c, i); }
+                self.entries.push(Entry { gate: r.media.map_or(0, |m| base + m as u32), above: sel.above(), key: (origin, layer, sel.spec, i), sel: sel.clone(), decls: r.decls.clone() });
             }
         }
     }
+    /// Другой размер окна. Возвращает правила, которые из-за @media включились или выключились; None — проще собрать всё заново
+    pub fn resize(&mut self, env: Env) -> Option<Index> {
+        let mut on = vec![true]; for c in &self.conds { on.extend(crate::css::flags(c, &env)); } self.env = env; let mut ix = Index::default(); if on == self.on { return Some(ix); }
+        let flip: Vec<bool> = on.iter().zip(&self.on).map(|(a, b)| a != b).collect(); self.on = on; if self.films.iter().any(|f| flip[f.1 as usize]) { self.frames = self.films.iter().filter(|f| self.on[f.1 as usize]).map(|f| (f.0.clone(), f.2.clone())).collect(); } let odd: std::collections::HashSet<u32> = self.host.iter().chain(&self.slotted).chain(&self.part).copied().collect();
+        for (i, e) in self.entries.iter().enumerate() { if flip[e.gate as usize] { if odd.contains(&(i as u32)) { return None; } ix.put(&e.sel.parts[0].1, i as u32); } } Some(ix)
+    }
     pub fn hovers(&self) -> bool { !self.live[0].is_empty() }
     fn candidates(&self, d: &Dom, n: Id, up: &Bloom) -> Vec<u32> {
-        let Data::Element { tag, id, classes, attrs } = &d.node(n).data else { return vec![] };
-        let mut v: Vec<u32> = self.ix.any.clone();
-        if let Some(x) = self.ix.id.get(id) { v.extend(x); }
-        for c in classes { if let Some(x) = self.ix.class.get(c) { v.extend(x); } }
-        if let Some(x) = self.ix.tag.get(tag) { v.extend(x); }
-        if !self.ix.attr.is_empty() { for (k, _) in attrs { if let Some(x) = self.ix.attr.get(k) { v.extend(x); } } }
-        v.retain(|&i| { let e = &self.entries[i as usize]; (0..4).all(|k| e.above[k] & !up[k] == 0) && e.sel.matches(d, n) });
+        let mut v = self.ix.near(d, n);
+        v.retain(|&i| { let e = &self.entries[i as usize]; self.on[e.gate as usize] && (0..4).all(|k| e.above[k] & !up[k] == 0) && e.sel.matches(d, n) });
         v.sort_by_key(|&i| self.entries[i as usize].key);
         v.dedup();
         v
     }
     pub fn compute(&self, d: &Dom, fam: FamilyResolver) -> Styles { compute(std::slice::from_ref(self), &HashMap::new(), d, fam) }
     fn build(&self, all: &[Styler], ps: &Style, rules: &[u32], hints: &[Decl], inline: &[Decl], rootfs: f32, is_root: bool, fam: FamilyResolver) -> Style {
-        let mut s = Style::inherit(ps);
+        let mut s = Style::inherit(ps); VP.set(false);
         // Порядок: UA, атрибуты, авторские, инлайн; затем то же для !important.
         let ua = rules.iter().take_while(|&&i| at(all, i).key.0 == 0).count();
         let mut ds: Vec<&Decl> = Vec::with_capacity(64);
@@ -763,7 +793,7 @@ impl Styler {
         }
         // Подчёркивание ссылки не переходит на вынесенные из строки блоки: значки, плашки
         if !s.deco_own && s.deco != 0 && (matches!(s.pos, Position::Absolute | Position::Fixed) || s.float != Side::None || matches!(s.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid)) { s.deco = 0; }
-        s
+        s.vp = VP.get(); s
     }
 }
 
@@ -777,10 +807,21 @@ pub fn turn(all: &[Styler], d: &mut Dom, k: usize, new: Vec<Id>) -> bool {
     let old = std::mem::take(&mut d.chain[k]);
     let first = old.first() != new.first();
     let moved: Vec<Id> = old.iter().filter(|x| !new.contains(x)).chain(new.iter().filter(|x| !old.contains(x))).chain(if first { old.first() } else { None }).chain(if first { new.first() } else { None }).copied().filter(|&n| (n as usize) < d.nodes.len()).collect();
-    // :focus проверяет первый узел цепочки, поэтому примеряем оба состояния
-    let mut hit: Vec<Id> = vec![];
-    for c in [&old, &new] { d.chain[k] = c.clone(); for &n in &moved { if !hit.contains(&n) && all.iter().flat_map(|a| a.live[k].iter()).any(|s| s.matches(d, n)) { hit.push(n); } } }
-    d.chain[k] = new; let s = d.sens.borrow().clone(); for &n in &hit { d.alter(n, &[mark(4, "state")], &s); } !hit.is_empty()
+    // :focus проверяет первый узел цепочки, поэтому примеряем оба состояния. hit — правила, где на тронутом узле стоит :hover, и сами узлы
+    let mut hit: Vec<(Id, u8, u32, usize, u32)> = vec![]; let mut odd: Vec<(Id, u8, Vec<u32>)> = vec![];
+    for c in [&old, &new] { d.chain[k] = c.clone(); for &n in &moved { for (g, s) in all.iter().enumerate() { for (x, at, to, e) in &s.live[k] { if x.matches(d, n) { let h = (n, *at, *to, g, *e); if !hit.contains(&h) { hit.push(h); } } } } } }
+    if hit.is_empty() { d.chain[k] = new; return false; }
+    // Особые правила (:host, ::slotted, :has) — по старинке: вся ветка или нужные имена в ней
+    hit.retain(|h| { if h.4 != u32::MAX { return true; } match odd.iter_mut().find(|o| o.0 == h.0) { Some(o) => { o.1 |= h.1; if h.1 & 2 != 0 { o.2.push(h.2); } } None => odd.push((h.0, h.1, if h.1 & 2 != 0 { vec![h.2] } else { vec![] })) } false });
+    // Остальные проверяются точно: чей ответ правила стал другим
+    let mut test: Vec<(usize, u32, u32)> = hit.iter().map(|h| (h.3, h.4, h.2)).collect(); test.sort_unstable(); test.dedup(); let mut sure: Vec<Id> = moved.clone(); let mut roots: Vec<Id> = vec![];
+    for h in &hit { if h.1 & 1 != 0 { roots.push(d.parent(h.0).unwrap_or(h.0)); } else if h.1 & 2 != 0 { roots.push(h.0); } } roots.sort_unstable(); roots.dedup();
+    let top: Vec<Id> = roots.iter().copied().filter(|&r| d.line(Some(r)).iter().skip(1).all(|p| roots.binary_search(p).is_err())).collect(); let mut names: Vec<u32> = test.iter().map(|t| t.2).collect(); names.sort_unstable(); names.dedup();
+    for r in top { d.aimed(r, &names, &mut sure); } sure.sort_unstable(); sure.dedup();
+    let look = |d: &Dom| -> Vec<bool> { sure.iter().flat_map(|&n| test.iter().map(move |t| (n, t))).map(|(n, t)| (t.2 == 0 || d.named(n, &[t.2])) && all[t.0].entries[t.1 as usize].sel.matches(d, n)).collect() };
+    d.chain[k] = old; let was = look(d); d.chain[k] = new; let now = look(d); let w = test.len(); let l: Vec<Id> = sure.iter().enumerate().filter(|(i, _)| was[i * w..(i + 1) * w] != now[i * w..(i + 1) * w]).map(|x| *x.1).collect();
+    let s = d.sens.borrow().clone(); let state = [mark(4, "state")]; let mut any = !l.is_empty(); for n in l { d.mark(n, STATE); }
+    for (n, f, a) in &odd { any = true; d.alter_at(*n, &state, &s, f & 1 != 0, STATE, a); } if s.has.contains(&state[0]) { for n in moved { any = true; d.asked(n, &state, &s); } } any
 }
 type VarKey = (usize, Vec<(usize, usize)>); type VarVal = (Rc<HashMap<Rc<str>, Rc<[Tok]>>>, Vec<(Rc<str>, Rc<[Tok]>)>, Rc<HashMap<Rc<str>, Rc<[Tok]>>>);
 thread_local! { /// Готовые таблицы переменных на время одного прохода: ключ — адреса, поэтому запись держит их владельцев
@@ -792,27 +833,35 @@ fn at(all: &[Styler], i: u32) -> &Entry { &all[(i >> SET) as usize].entries[(i &
 /// Стили всех узлов. all[0] — таблицы документа, остальные — теневых деревьев; of — какой набор у какого корня
 pub fn compute(all: &[Styler], of: &HashMap<Id, usize>, d: &Dom, fam: FamilyResolver) -> Styles {
     let mut out = Styles { node: vec![None; d.nodes.len()], before: HashMap::new(), after: HashMap::new(), hint: HashMap::new() }; let root = Rc::new(Style::initial());
-    run(all, of, d, fam, &mut out, d.children(0).iter().rev().map(|&c| (c, root.clone(), 0, [0; 4])).collect(), 16.0); out
+    run(all, of, d, fam, &mut out, d.children(0).iter().rev().map(|&c| (c, root.clone(), 0, [0; 4])).collect(), 16.0, false); out
+}
+/// Узлы, вид которых зависит от размера окна: единицы vw и vh, переключившиеся @media
+pub fn sized(all: &[Styler], of: &HashMap<Id, usize>, d: &Dom, s: &Styles, flips: &[Vec<Index>]) -> Vec<(Id, u8)> {
+    let _p = crate::perf("стили от размера"); let vp = |m: &HashMap<Id, Rc<Style>>, n: &Id| m.get(n).is_some_and(|s| s.vp); let deep = !d.hosts.is_empty();
+    s.node.iter().enumerate().filter_map(|(n, x)| Some((n as Id, x.as_ref()?))).filter(|(n, x)| x.vp || vp(&s.before, n) || vp(&s.after, n) || vp(&s.hint, n) || { let g = if deep { of.get(&d.root_of(*n)).copied().unwrap_or(0) } else { 0 }; flips.iter().any(|f| f.get(g).is_some_and(|ix| ix.near(d, *n).iter().any(|&i| all[g].entries[i as usize].sel.matches(d, *n)))) }).map(|x| (x.0, OWN)).collect()
 }
 /// Пересчитывает только изменившиеся ветки; None — проще заново всё
-pub fn patch(all: &[Styler], of: &HashMap<Id, usize>, d: &Dom, fam: FamilyResolver, mut out: Styles, roots: Vec<Id>) -> Option<Styles> {
-    if roots.len() > 2000 { return None; } let html = d.children(0).iter().copied().find(|&c| d.is_element(c))?; let fs = out.node.get(html as usize)?.as_ref()?.fs; out.node.resize(d.nodes.len(), None);
-    let set: std::collections::HashSet<Id> = roots.iter().copied().collect(); let mut st = vec![];
-    for r in roots {
-        if r == 0 { return None; } if !d.is_element(r) || !d.live(r) { continue; } let l = d.line(Some(r)); if l.last() != Some(&html) { continue; } if l.len() < 2 { return None; } if l[1..].iter().any(|x| set.contains(x)) { continue; }
-        let Some(ps) = out.node[l[1] as usize].clone().filter(|s| s.display != Display::None) else { continue }; let mut b = [0; 4]; for &x in &l[1..] { stamp(d, x, &mut b); }
-        st.push((r, ps, if d.hosts.is_empty() { 0 } else { of.get(&d.root_of(r)).copied().unwrap_or(0) }, b));
+pub fn patch(all: &[Styler], of: &HashMap<Id, usize>, d: &Dom, fam: FamilyResolver, mut out: Styles, roots: Vec<(Id, u8)>) -> Option<(Styles, bool)> {
+    if roots.len() > 2000 { return None; } let _p = crate::perf("стили частично"); let html = d.children(0).iter().copied().find(|&c| d.is_element(c))?; let fs = out.node.get(html as usize)?.as_ref()?.fs; out.node.resize(d.nodes.len(), None);
+    // Сверху вниз: если у предка пересчитана вся ветка, до потомка очередь уже дошла
+    let mut l: Vec<(Vec<Id>, u8)> = vec![]; for (r, k) in roots { if r == 0 { return None; } if !d.is_element(r) || !d.live(r) { continue; } l.push((d.line(Some(r)), k)); } l.sort_by_key(|x| x.0.len());
+    let mut set: std::collections::HashSet<Id> = Default::default(); let (mut wide, mut any) = (false, false);
+    for (l, k) in l { let r = l[0];
+        if l.last() != Some(&html) { continue; } if l.len() < 2 && k == DEEP { return None; } if l[1..].iter().any(|x| set.contains(x)) { continue; }
+        let ps = if l.len() < 2 { Rc::new(Style::initial()) } else { let Some(ps) = out.node[l[1] as usize].clone().filter(|s| s.display != Display::None) else { continue }; ps }; let mut b = [0; 4]; for &x in &l[1..] { stamp(d, x, &mut b); }
+        let (down, new) = run(all, of, d, fam, &mut out, vec![(r, ps, if d.hosts.is_empty() { 0 } else { of.get(&d.root_of(r)).copied().unwrap_or(0) }, b)], fs, k != DEEP); any |= new; if down { if l.len() < 2 && out.node[r as usize].as_ref().is_none_or(|s| s.fs != fs) { return None; } set.insert(r); wide = true; }
     }
-    if !st.is_empty() { run(all, of, d, fam, &mut out, st, fs); }
+    if !wide { return Some((out, any)); }
     // Убираем стили пропавших и спрятанных узлов
     let mut seen = vec![false; d.nodes.len()]; let mut w = vec![html]; while let Some(n) = w.pop() { let Some(s) = &out.node[n as usize] else { continue }; seen[n as usize] = true; if s.display != Display::None { w.extend(d.kids(n).iter().copied().filter(|&c| d.is_element(c))); } }
-    for (i, s) in out.node.iter_mut().enumerate() { if !seen[i] { *s = None; } } let ok = |n: &Id| seen.get(*n as usize) == Some(&true); out.before.retain(|n, _| ok(n)); out.after.retain(|n, _| ok(n)); out.hint.retain(|n, _| ok(n)); Some(out)
+    for (i, s) in out.node.iter_mut().enumerate() { if !seen[i] { *s = None; } } let ok = |n: &Id| seen.get(*n as usize) == Some(&true); out.before.retain(|n, _| ok(n)); out.after.retain(|n, _| ok(n)); out.hint.retain(|n, _| ok(n)); Some((out, true))
 }
-fn run(all: &[Styler], of: &HashMap<Id, usize>, d: &Dom, fam: FamilyResolver, out: &mut Styles, mut st: Vec<(Id, Rc<Style>, usize, Bloom)>, mut rootfs: f32) {
+fn run(all: &[Styler], of: &HashMap<Id, usize>, d: &Dom, fam: FamilyResolver, out: &mut Styles, mut st: Vec<(Id, Rc<Style>, usize, Bloom)>, mut rootfs: f32, mut one: bool) -> (bool, bool) {
     let mut cache: HashMap<(usize, Vec<u32>), Rc<Style>> = HashMap::new(); let _vars = Forget;
     let set = |n: Id| of.get(&d.root_of(n)).copied().unwrap_or(0); let deep = !d.hosts.is_empty();
     while let Some((n, ps, g, up)) = st.pop() {
         if !d.is_element(n) { continue; }
+        let was = if std::mem::take(&mut one) { out.node[n as usize].clone().map(|s| (s, out.before.get(&n).cloned(), out.after.get(&n).cloned(), out.hint.get(&n).cloned())) } else { None };
         let c = if deep { scoped(all, of, d, n, g, &up) } else { all[g].candidates(d, n, &up) }; out.before.remove(&n); out.after.remove(&n); out.hint.remove(&n);
         let (mut main, mut bef, mut aft, mut ph) = (vec![], vec![], vec![], vec![]);
         for i in c { match at(all, i).sel.pe { PseudoEl::None => main.push(i), PseudoEl::Before => bef.push(i), PseudoEl::After => aft.push(i), PseudoEl::Placeholder => ph.push(i), _ => {} } }
@@ -833,15 +882,33 @@ fn run(all: &[Styler], of: &HashMap<Id, usize>, d: &Dom, fam: FamilyResolver, ou
                 let ps = match cache.get(&key) { Some(s) => s.clone(), None => { let x = Rc::new(all[0].build(all, &s, &key.1, &[], &[], rootfs, false, fam)); cache.insert(key, x.clone()); x } };
                 if ps.content.is_some() && ps.display != Display::None { m.insert(n, ps); }
             }
+            // Менялся только сам узел: потомков трогаем, если до них дошло наследуемое
+            if let Some((o, b, a, h)) = &was { if o.display != Display::None && heir(o, &s) && !d.kids(n).iter().any(|&c| out.node.get(c as usize).and_then(|x| x.as_ref()).is_some_and(|x| x.leans)) {
+                let eq = |a: &Option<Rc<Style>>, b: Option<&Rc<Style>>| match (a, b) { (None, None) => true, (Some(a), Some(b)) => alike(a, b), _ => false }; let same = alike(o, &s) && eq(b, out.before.get(&n)) && eq(a, out.after.get(&n)) && eq(h, out.hint.get(&n));
+                if same { for (m, x) in [(&mut out.before, b), (&mut out.after, a), (&mut out.hint, h)] { if let Some(x) = x { m.insert(n, x.clone()); } } } else { out.node[n as usize] = Some(s); } return (false, !same);
+            } }
             let mut up = up; stamp(d, n, &mut up); for &c in d.kids(n).iter().rev() { let q = if !deep || d.parent(c) == Some(n) { g } else { set(c) }; st.push((c, s.clone(), q, up)); }
         }
+        else if was.is_some_and(|w| w.0.display == Display::None) { out.node[n as usize] = Some(s); return (false, false); }
         out.node[n as usize] = Some(s);
     }
+    (true, true)
 }
+fn alike(a: &Rc<Style>, b: &Rc<Style>) -> bool { if Rc::ptr_eq(a, b) { return true; } if !same_vars(a, b) { return false; } if Rc::ptr_eq(&a.vars, &b.vars) { return a == b; } let mut x = (**b).clone(); x.vars = a.vars.clone(); **a == x }
+fn same_vars(a: &Style, b: &Style) -> bool { Rc::ptr_eq(&a.vars, &b.vars) || a.vars == b.vars }
+/// Разница между a и b видна только краской: размеры и места те же
+pub fn painted(a: &Style, b: &Style) -> bool {
+    if a.tr.is_some() != b.tr.is_some() || matches!(a.display, Display::ListItem | Display::Row | Display::RowGroup | Display::HeadGroup | Display::FootGroup) { return false; }
+    // У строчного элемента место под фон заводится при раскладке, только если фон есть
+    if a.display == Display::Inline && ((a.bg == CLEAR) != (b.bg == CLEAR) || a.bc != b.bc) { return false; }
+    let mut x = b.clone(); x.vars = a.vars.clone(); x.color = a.color; x.fill = a.fill; x.stroke = a.stroke; x.deco = a.deco; x.deco_color = a.deco_color; x.deco_own = a.deco_own; x.bg = a.bg; x.bc = a.bc; x.opacity = a.opacity; x.shadow = a.shadow.clone(); x.visible = a.visible; x.tr = a.tr.clone(); x.origin = a.origin.clone(); x.motion = a.motion.clone(); x.pointer = a.pointer; x.noev = a.noev; x.nosel = a.nosel; x.radius = a.radius.clone(); x.leans = a.leans; x.vp = a.vp; x == *a
+}
+/// Потомки не заметят разницы между a и b
+fn heir(a: &Style, b: &Style) -> bool { same_vars(a, b) && { let mut y = Style::inherit(b); y.vars = a.vars.clone(); Style::inherit(a) == y } }
 /// Правила узла, когда на странице есть теневые деревья: свои, :host и ::slotted изнутри (слабее внешних), ::part снаружи (сильнее внутренних)
 fn scoped(all: &[Styler], of: &HashMap<Id, usize>, d: &Dom, n: Id, g: usize, up: &Bloom) -> Vec<u32> {
     let mut v: Vec<u32> = all[g].candidates(d, n, up).into_iter().map(|i| i | (g as u32) << SET).collect(); let set = |r: Id| of.get(&r).copied().unwrap_or(0);
-    let pick = |g: usize, l: &[u32]| -> Vec<u32> { let mut o: Vec<u32> = l.iter().filter(|&&i| all[g].entries[i as usize].sel.matches(d, n)).map(|&i| i | (g as u32) << SET).collect(); o.sort_by_key(|&i| at(all, i).key); o };
+    let pick = |g: usize, l: &[u32]| -> Vec<u32> { let mut o: Vec<u32> = l.iter().filter(|&&i| { let e = &all[g].entries[i as usize]; all[g].on[e.gate as usize] && e.sel.matches(d, n) }).map(|&i| i | (g as u32) << SET).collect(); o.sort_by_key(|&i| at(all, i).key); o };
     let mut low = vec![]; if let Some(&(r, _)) = d.shadow.get(&n) { let g = set(r); if g > 0 { low = pick(g, &all[g].host); } }
     if d.parent(n).is_some_and(|p| d.shadow.contains_key(&p)) { let g = set(d.shadow[&d.parent(n).unwrap()].0); if g > 0 && !all[g].slotted.is_empty() { low.extend(pick(g, &all[g].slotted)); } }
     if !low.is_empty() { let ua = v.iter().take_while(|&&i| at(all, i).key.0 == 0).count(); v.splice(ua..ua, low); }
@@ -920,20 +987,21 @@ mod tests {
     }
     /// Точечный пересчёт обязан давать то же, что полный
     #[test] fn patches_like_full() {
-        let css = ".a .b{color:red}.a+.b{color:blue}.c~i{margin:3px}.b:first-child{padding:1px}.d:last-child b{color:green}p:has(.x){color:lime}p:has(>.y:first-child) .b{margin:1px}.a:not(:has(b)) i{color:navy}:is(.c .d){border:1px solid red}i:empty+b{color:teal}.e:where(:has(+.x:empty)){color:gold}[data-k] b{color:pink}[data-k=\"2\"]+*{padding:4px}.h{display:none}#q>i{color:cyan}b:nth-child(2n){margin:7px}.c::before{content:'z'}:root:has(.z) p{color:olive}.v{--k:5px}i{width:var(--k)}";
-        let mut st = Styler::new(Env { vw: 800.0, vh: 600.0, dark: false, js: true }); st.add(&Sheet::parse(css), 1); let all = [st]; let of = HashMap::new(); let fam = |_: &[String]| -> Arc<str> { "x".into() };
+        let css = ".a .b{color:red}.a+.b{color:blue}.c~i{margin:3px}.b:first-child{padding:1px}.d:last-child b{color:green}p:has(.x){color:lime}p:has(>.y:first-child) .b{margin:1px}.a:not(:has(b)) i{color:navy}:is(.c .d){border:1px solid red}i:empty+b{color:teal}.e:where(:has(+.x:empty)){color:gold}[data-k] b{color:pink}[data-k=\"2\"]+*{padding:4px}.h{display:none}#q>i{color:cyan}b:nth-child(2n){margin:7px}.c::before{content:'z'}:root:has(.z) p{color:olive}.v{--k:5px}.a:hover{color:red}.b:hover>i{margin:2px}.c:hover+.d{padding:3px}.y:hover~.x b{color:blue}div:hover{opacity:.5}p:hover{width:9px}p>i{width:inherit}:is(.a:hover .z){margin:5px}:not(.e:hover)>.v{padding:6px}.d:hover::after{content:'q'}.h:hover{display:block}html:hover{--k:7px}i{width:var(--k)}@media (max-width:600px){.a b{color:tan}.x{display:none}#q{margin:1px}[data-k]{opacity:.3}i{font-size:9px}}@media (min-width:900px){.b::after{content:'w'}div .c{padding:8px}}@media (min-width:900px) and (max-width:1000px){p{color:peru}}.d{width:50vw}.e::before{content:'v';height:3vh}.v>*{margin:2vmin}";
+        let mut st = Styler::new(Env { vw: 800.0, vh: 600.0, dark: false, js: true }); st.add(&Sheet::parse(css), 1); let mut all = [st]; let of = HashMap::new(); let fam = |_: &[String]| -> Arc<str> { "x".into() };
         let mut seed = 7u32; let mut rnd = move |n: usize| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed as usize % n }; let show = |s: &Style| { let mut v: Vec<_> = s.vars.iter().map(|x| format!("{x:?}")).collect(); v.sort(); let mut s = s.clone(); s.vars = Default::default(); format!("{v:?}{s:?}") };
         let mut d = crate::html::parse("<html><body><div class=a><p><i></i><b class=b>1</b></p></div><p class=c><i>2</i></p></body></html>"); *d.sens.borrow_mut() = all[0].sens.clone().into(); let mut old = compute(&all, &of, &d, &fam); let mut part = 0;
-        for step in 0..1500 {
-            let ver = d.ver;
+        for step in 0..6000 {
+            let ver = d.ver; let mut fit = vec![]; if rnd(4) == 0 { let e = Env { vw: [500.0, 800.0, 950.0, 1200.0][rnd(4)], vh: 600.0, dark: false, js: true }; fit.push(vec![all[0].resize(e).unwrap()]); let mut st = Styler::new(e); st.add(&Sheet::parse(css), 1); let (a, b) = (compute(&all, &of, &d, &fam), compute(&[st], &of, &d, &fam)); for (x, y) in a.node.iter().zip(&b.node) { assert_eq!(x.as_ref().map(|s| show(s)), y.as_ref().map(|s| show(s))); } }
             for _ in 0..1 + rnd(3) {
                 let l: Vec<Id> = d.descendants(d.find_tag(0, "body").unwrap()).into_iter().filter(|&n| d.is_element(n)).collect(); let body = d.find_tag(0, "body").unwrap(); let n = if l.is_empty() || rnd(9) == 0 { body } else { l[rnd(l.len())] };
-                match rnd(7) {
+                match rnd(10) {
+                    7..=9 => { let l = d.line(Some(n)); turn(&all, &mut d, 0, l); }
                     0 | 1 => { let c = ["a", "b", "c", "d", "e", "h", "x", "y", "z", "v", "a b", "c d", ""][rnd(13)]; d.set_attr(n, "class", Some(c)); } 2 => { let v = ["1", "2"][rnd(2)]; d.set_attr(n, "data-k", (rnd(3) > 0).then_some(v)); } 3 => { let v = ["color:red", "display:none", "opacity:.5", ""][rnd(4)]; d.set_attr(n, "style", Some(v)); }
                     4 if l.len() < 60 => { let t = ["i", "b", "p", "div"][rnd(4)]; let c = ["a", "b", "x", "y", "d"][rnd(5)]; let e = d.element(t, vec![("class".into(), c.into())]); match d.children(n).first().copied() { Some(f) if rnd(2) == 0 => d.insert_before(n, e, f), _ => d.append(n, e) } } 5 if n != body => d.remove(n), 6 => { d.set_attr(n, "id", Some(["q", ""][rnd(2)])); } _ => { let t = d.create(Data::Text("t".into())); d.append(n, t); }
                 }
             }
-            let full = compute(&all, &of, &d, &fam); let new = match d.since(ver).and_then(|r| patch(&all, &of, &d, &fam, old, r)) { Some(p) => { part += 1; p } None => full.clone() };
+            let full = compute(&all, &of, &d, &fam); let new = match d.since(ver).and_then(|mut r| { r.extend(sized(&all, &of, &d, &old, &fit)); patch(&all, &of, &d, &fam, old, r) }) { Some((p, _)) => { part += 1; p } None => full.clone() };
             for i in 0..full.node.len() { assert_eq!(new.node[i].as_deref().map(show), full.node[i].as_deref().map(show), "шаг {step}, узел {i}"); } let mut k: Vec<_> = new.before.keys().collect(); k.sort(); let mut q: Vec<_> = full.before.keys().collect(); q.sort(); assert_eq!(k, q); old = new;
         }
         assert!(part > 700, "{part}");

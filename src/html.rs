@@ -82,7 +82,7 @@ impl Builder {
         if !ws { self.reconstruct(); }
         let p = self.cur();
         if !tblish {
-            if let Some(&l) = self.dom.children(p).last() { if let Data::Text(t) = &mut self.dom.nodes[l as usize].data { t.push_str(s); return; } }
+            if let Some(&l) = self.dom.children(p).last() { if let Data::Text(t) = &mut self.dom.nodes[l as usize].data { t.push_str(s); *self.dom.wet.get_mut() = None; return; } }
         }
         let n = self.dom.create(Data::Text(s.into()));
         self.insert(n);
@@ -93,7 +93,7 @@ impl Builder {
             "html" | "body" | "head" => {
                 if tag == "body" { self.ensure_body(); }
                 let t = match tag { "html" => self.html, "body" => self.body, _ => self.head };
-                for (k, v) in attrs { if self.dom.attr(t, &k).is_none() {
+                *self.dom.wet.get_mut() = None; for (k, v) in attrs { if self.dom.attr(t, &k).is_none() {
                     if let Data::Element { attrs, id, classes, .. } = &mut self.dom.nodes[t as usize].data {
                         if &*k == "id" { *id = v.clone(); }
                         if &*k == "class" { *classes = v.split_ascii_whitespace().map(Into::into).collect(); }

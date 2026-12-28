@@ -9,7 +9,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub enum Ctl { Text { value: String, tint: Color, placeholder: bool, password: bool, cols: f32, rows: f32 }, Check(bool), Radio(bool), Select(String, f32) }
+pub enum Ctl { Text { value: String, tint: Color, placeholder: bool, password: bool, cols: f32, rows: f32 }, Check(bool), Radio(bool), /// ползунок: доля от 0 до 1, доступен ли
+    Range(f32, bool), Select(String, f32) }
 #[derive(Clone, Debug)]
 pub enum Kind { Box, Image { url: Rc<str>, iw: f32, ih: f32, alt: Option<Arc<str>> }, Svg(Rc<Svg>), Ctl(Ctl), /// встроенная страница
     Frame }
@@ -27,19 +28,28 @@ pub struct LBox {
     pub node: Id, pub st: Rc<Style>, pub disp: Display, pub kind: Kind, pub ch: Vec<LBox>, pub inl: Vec<Inl>, pub frags: Vec<Frag>,
     pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub m: [f32; 4], pub p: [f32; 4], pub b: [f32; 4],
     pub base: f32, pub marker: Option<Arc<str>>, pub span: (usize, usize), pub anon: bool,
-    bfc: bool, mb: f32, mm: Option<(f32, f32)>, key: Option<[u32; 4]>, natural_h: f32,
+    bfc: bool, mb: f32, mm: Option<(f32, f32)>, key: Option<[u32; 5]>, natural_h: f32,
+    /// высота до растяжения родителем; внутри есть вынутые из потока блоки; они (1) или закреплённые (2) отсчитываются от чего-то снаружи
+    h0: f32, abs: bool, loose: u8, /// блок целого элемента можно перенести в следующую вёрстку; его вид до того, как вмешался родитель
+    whole: bool, d0: Display, /// содержимое, спрятанное line-clamp: понадобится, если блок верстают ещё раз
+    hid: Option<Box<(Vec<LBox>, Vec<Frag>)>>, /// float обычного блока и самая верхняя точка, на которую чужие могли повлиять, от его угла
+    fl: Vec<(bool, f32, f32, f32, f32)>, low: f32,
 }
 
 pub struct ImgInfo { pub w: f32, pub h: f32, pub svg: Option<Rc<Svg>> }
 
-pub struct Ctx<'a> { pub dom: &'a Dom, pub styles: &'a Styles, pub fonts: &'a mut Fonts, pub env: Env, pub images: &'a HashMap<String, Option<ImgInfo>>, pub resolve: &'a dyn Fn(&str) -> Option<String>, pub show_images: bool }
+pub struct Ctx<'a> { pub dom: &'a Dom, pub styles: &'a Styles, pub fonts: &'a mut Fonts, pub env: Env, pub images: &'a HashMap<String, Option<ImgInfo>>, pub resolve: &'a dyn Fn(&str) -> Option<String>, pub show_images: bool, /// нетронутые блоки прошлой вёрстки
+    pub old: HashMap<Id, LBox> }
 
 #[derive(Default)]
-struct Bfc { f: Vec<(bool, f32, f32, f32, f32)> }
+struct Bfc { f: Vec<(bool, f32, f32, f32, f32)>, /// самая верхняя точка, где о float спрашивали
+    low: std::cell::Cell<f32> }
 impl Bfc {
+    fn ask(&self, y: f32) { if y < self.low.get() { self.low.set(y); } }
     fn band(&self, y: f32, h: f32, lo: f32, hi: f32) -> (f32, f32) {
+        self.ask(y);
         let (mut l, mut r) = (lo, hi);
-        for &(left, x0, x1, y0, y1) in &self.f { if y1 > y && y0 < y + h.max(0.01) { if left { l = l.max(x1) } else { r = r.min(x0) } } }
+        for &(left, x0, x1, y0, y1) in &self.f { if y1 > y + 0.01 && y0 < y + h.max(0.01) { if left { l = l.max(x1) } else { r = r.min(x0) } } }
         (l, r)
     }
     fn next_edge(&self, y: f32) -> Option<f32> { self.f.iter().map(|f| f.4).filter(|&b| b > y + 0.01).reduce(f32::min) }
@@ -61,8 +71,10 @@ fn blockify(d: Display) -> Display { match d { Display::Inline | Display::Inline
 fn is_tablish(d: Display) -> bool { matches!(d, Display::Row | Display::RowGroup | Display::HeadGroup | Display::FootGroup | Display::Cell | Display::Caption | Display::Col) }
 
 impl LBox {
+    fn hide(&mut self) { (self.x, self.y, self.w, self.h, self.key) = (0.0, 0.0, 0.0, 0.0, None); (self.p, self.b) = ([0.0; 4], [0.0; 4]); if self.hid.is_none() { self.hid = Some(Box::new((std::mem::take(&mut self.ch), std::mem::take(&mut self.frags)))); } }
+    fn unhide(&mut self) { if let Some(h) = self.hid.take() { (self.ch, self.frags) = *h; } }
     fn new(node: Id, st: Rc<Style>, disp: Display) -> LBox {
-        LBox { node, st, disp, kind: Kind::Box, ch: vec![], inl: vec![], frags: vec![], x: 0.0, y: 0.0, w: 0.0, h: 0.0, m: [0.0; 4], p: [0.0; 4], b: [0.0; 4], base: 0.0, marker: None, span: (1, 1), anon: false, bfc: false, mb: 0.0, mm: None, key: None, natural_h: 0.0 }
+        LBox { node, st, disp, kind: Kind::Box, ch: vec![], inl: vec![], frags: vec![], x: 0.0, y: 0.0, w: 0.0, h: 0.0, m: [0.0; 4], p: [0.0; 4], b: [0.0; 4], base: 0.0, marker: None, span: (1, 1), anon: false, bfc: false, mb: 0.0, mm: None, key: None, natural_h: 0.0, h0: 0.0, abs: false, loose: 0, whole: false, d0: disp, hid: None, fl: vec![], low: 0.0 }
     }
     fn anon(st: &Rc<Style>, disp: Display) -> LBox {
         let mut s = Style::inherit(st);
@@ -166,6 +178,7 @@ impl<'a> Ctx<'a> {
                 let Some(st) = self.style(c).cloned() else { return };
                 if st.display == Display::None || st.hidden_clip { return; }
                 if st.display == Display::Contents { self.flow_children(c, &st, out); return; }
+                if let Some(mut b) = self.old.remove(&c) { b.disp = b.d0; self.push(b, out); return; }
                 let mut kind = None;
                 match &**tag {
                     "br" => { out.push(Flow::I(Inl::Br(st))); return; }
@@ -195,7 +208,8 @@ impl<'a> Ctx<'a> {
                             "image" => match dom.attr(c, "src").and_then(|s| self.image(s, dom.attr(c, "alt"))) { Some(k) => kind = Some(k), None => return },
                             "checkbox" => kind = Some(Kind::Ctl(Ctl::Check(dom.attr(c, "checked").is_some()))),
                             "radio" => kind = Some(Kind::Ctl(Ctl::Radio(dom.attr(c, "checked").is_some()))),
-                            "range" | "color" => return,
+                            "range" => { let (a, z, _, v) = dom.range(c); kind = Some(Kind::Ctl(Ctl::Range(if z > a { (v - a) / (z - a) } else { 0.0 }, dom.attr(c, "disabled").is_none()))); }
+                            "color" => return,
                             _ => {
                                 let v = dom.attr(c, "value").unwrap_or("");
                                 let ph = v.is_empty();
@@ -220,7 +234,7 @@ impl<'a> Ctx<'a> {
                 }
                 if let Some(k) = kind {
                     let mut b = LBox::new(c, st.clone(), if st.display == Display::Inline { Display::InlineBlock } else { st.display });
-                    b.kind = k;
+                    b.kind = k; b.whole = true; b.d0 = b.disp;
                     self.push(b, out);
                     return;
                 }
@@ -239,7 +253,7 @@ impl<'a> Ctx<'a> {
                     let idx = || { let p = dom.parent(c).unwrap_or(0); if let Some(v) = dom.attr(c, "value").and_then(|v| v.parse().ok()) { return v; } let st = dom.attr(p, "start").and_then(|v| v.parse::<i32>().ok()).unwrap_or(1); st + dom.children(p).iter().take_while(|&&x| x != c).filter(|&&x| dom.tag(x) == "li").count() as i32 };
                     b.marker = Some(match st.list { ListType::Disc => "•".into(), ListType::Circle => "◦".into(), ListType::Square => "▪".into(), ListType::Decimal => format!("{}.", idx()).into(), ListType::LowerAlpha => format!("{}.", alpha(idx())).into(), ListType::UpperAlpha => format!("{}.", alpha(idx()).to_uppercase()).into(), ListType::LowerRoman => format!("{}.", roman(idx())).into(), ListType::UpperRoman => format!("{}.", roman(idx()).to_uppercase()).into(), ListType::None => "".into() });
                 }
-                self.fill(&mut b, c);
+                self.fill(&mut b, c); b.whole = b.marker.is_none() && !is_tablish(b.disp); b.d0 = b.disp;
                 self.push(b, out);
             }
             _ => {}
@@ -360,7 +374,7 @@ impl<'a> Ctx<'a> {
 
     /// (min-content, max-content) по border-box
     fn intrinsic(&mut self, b: &mut LBox) -> (f32, f32) {
-        if let Some(m) = b.mm { return m; }
+        if let Some(m) = b.mm { return m; } b.unhide();
         self.edges(b, 0.0);
         let e = b.hedge();
         let (mut mn, mut mx) = self.intrinsic_content(b);
@@ -467,7 +481,7 @@ impl<'a> Ctx<'a> {
             Kind::Ctl(c) => {
                 let f = self.fonts.id(st);
                 let lh = st.line_height().unwrap_or(self.fonts.get(f).asc + self.fonts.get(f).desc);
-                match c { Ctl::Text { cols, rows, .. } => ((cols * st.fs * 0.55).round(), (rows * lh).round(), None), Ctl::Check(_) | Ctl::Radio(_) => (11.0, 11.0, None), Ctl::Select(_, tw) => (*tw, lh.round(), None) }
+                match c { Ctl::Text { cols, rows, .. } => ((cols * st.fs * 0.55).round(), (rows * lh).round(), None), Ctl::Check(_) | Ctl::Radio(_) => (11.0, 11.0, None), Ctl::Range(..) => (129.0, 16.0, None), Ctl::Select(_, tw) => (*tw, lh.round(), None) }
             }
             Kind::Frame => (300.0, 150.0, None),
             Kind::Box => (0.0, 0.0, None),
@@ -480,15 +494,18 @@ impl<'a> Ctx<'a> {
 
     /// cw/ch — размер содержащего блока; fw/fh — принудительный border-box размер от flex/grid/table.
     fn layout(&mut self, b: &mut LBox, cw: f32, ch: Option<f32>, fw: Option<f32>, fh: Option<f32>, bfc: Option<(&mut Bfc, f32, f32)>) {
-        let own = b.bfc || bfc.is_none();
+        let own = b.bfc || bfc.is_none(); b.unhide();
         let bits = |v: Option<f32>| v.map(|v| v.to_bits()).unwrap_or(u32::MAX);
-        let key = [cw.to_bits(), bits(ch), bits(fw), bits(fh)];
+        // Обычный блок зависит от окружения только через float: если все прежние кончились выше него, результат тоже можно запомнить
+        let (mut pure, had) = (false, bfc.as_ref().map(|f| f.0.f.iter().map(|x| x.4 - f.2).fold(f32::MIN, f32::max)).unwrap_or(0.0));
+        let key = [cw.to_bits(), bits(ch), bits(fw), bits(fh), b.disp as u32 | (own as u32) << 8];
+        if !own && b.key == Some(key) && had <= b.low + 0.01 { let (f, ox, oy) = bfc.unwrap(); f.ask(oy + b.low); f.f.extend(b.fl.iter().map(|x| (x.0, x.1 + ox, x.2 + ox, x.3 + oy, x.4 + oy))); b.h = b.h0; self.edges(b, cw); return; }
+        if own && b.key == Some(key) { b.h = b.h0; self.edges(b, cw); return; }
         if own {
-            if b.key == Some(key) { return; }
             // Растяжение по высоте обычного блока не меняет его содержимое
-            if let (Some(k), Some(h), Display::Block, false) = (b.key, fh, b.disp, b.replaced() || b.node != NONE && self.dom.tag(b.node) == "button") { if k[0] == key[0] && k[1] == key[1] && k[2] == key[2] && k[3] == u32::MAX && h >= b.natural_h && !has_abs(b) && !pct_high(b) { b.h = h; return; } }
+            if let (Some(k), Some(h), Display::Block, false) = (b.key, fh, b.disp, b.replaced() || b.node != NONE && self.dom.tag(b.node) == "button") { if k[0] == key[0] && k[1] == key[1] && k[2] == key[2] && k[4] == key[4] && k[3] == u32::MAX && h >= b.natural_h && !has_abs(b) && !pct_high(b) { b.h = h; return; } }
         }
-        self.edges(b, cw);
+        self.edges(b, cw); b.fl.clear(); b.low = 0.0;
         let st = b.st.clone();
         let (he, ve) = (b.hedge(), b.vedge());
         // Ширина
@@ -515,8 +532,8 @@ impl<'a> Ctx<'a> {
             if fw.is_none() { let l = lim(self, b, w); if l != w { if h0.is_none() && !matches!(b.kind, Kind::Ctl(_)) && w > he { h = (l - he) * (h - ve) / (w - he) + ve; } w = l; } }
             if fh.is_none() { let l = limh(h); if l != h { if w0.is_none() && h > ve && !matches!(b.kind, Kind::Ctl(_)) { w = (w - he) * (l - ve) / (h - ve) + he; } h = l; } }
             b.w = w; b.h = h; b.base = h;
-            if let Kind::Ctl(c) = &b.kind { let f = self.fonts.id(&st); let fd = self.fonts.get(f); b.base = if matches!(c, Ctl::Check(_) | Ctl::Radio(_)) { h - 1.0 } else { b.ot() + ((h - ve) - fd.asc - fd.desc).max(0.0) / 2.0 + fd.asc }; }
-            b.mb = b.m[2]; b.key = Some(key); b.natural_h = h;
+            if let Kind::Ctl(c) = &b.kind { let f = self.fonts.id(&st); let fd = self.fonts.get(f); b.base = if matches!(c, Ctl::Check(_) | Ctl::Radio(_) | Ctl::Range(..)) { h - 1.0 } else { b.ot() + ((h - ve) - fd.asc - fd.desc).max(0.0) / 2.0 + fd.asc }; }
+            b.mb = b.m[2]; b.key = Some(key); b.natural_h = h; b.h0 = h;
             return;
         }
         let mut w = match fw { Some(w) => w, None => {
@@ -548,7 +565,8 @@ impl<'a> Ctx<'a> {
                     h.max(f.bottom() - ot)
                 } else {
                     let (f, ox, oy) = bfc.unwrap();
-                    if b.inl.is_empty() { self.flow(b, iw, ih, f, ox + ol, oy + ot, false) } else { self.inline(b, iw, ih, f, ox + ol, oy + ot) }
+                    let (n, was) = (f.f.len(), f.low.replace(f32::INFINITY));
+                    let h = if b.inl.is_empty() { self.flow(b, iw, ih, f, ox + ol, oy + ot, false) } else { self.inline(b, iw, ih, f, ox + ol, oy + ot) }; b.low = (f.low.get() - oy).min(0.0); f.ask(was); pure = had <= b.low + 0.01; if pure { b.fl = f.f[n..].iter().map(|x| (x.0, x.1 - ox, x.2 - ox, x.3 - oy, x.4 - oy)).collect(); } h
                 }
             }
         };
@@ -557,7 +575,7 @@ impl<'a> Ctx<'a> {
         // aspect-ratio не должен обрезать содержимое
         if fh.is_none() && hpx.is_none() && st.ratio.is_some() { b.h = b.h.max(b.natural_h); }
         if matches!(b.disp, Display::Block | Display::InlineBlock) && b.node != NONE && matches!(self.dom.tag(b.node), "button" | "input") { let extra = b.h - (content + ve); if extra > 0.5 { shift(b, extra / 2.0); } }
-        if own { b.key = Some(key); }
+        b.h0 = b.h; b.abs = abs_in(b) || st.clamp > 0 && !b.ch.is_empty(); b.loose = leak(b); b.key = (own || pure && b.loose == 0).then_some(key);
         if st.positioned() || st.tr.is_some() { let (x, y, w, h) = (b.b[3], b.b[0], b.w - b.b[1] - b.b[3], b.h - b.b[0] - b.b[2]); self.place_abs(b, x, y, w, h, false); }
     }
 
@@ -576,7 +594,7 @@ impl<'a> Ctx<'a> {
             if c.st.out_of_flow() { c.x = ol; c.y = ot + y + if first && top_open { 0.0 } else { pend }; continue; }
             if c.st.float != Side::None {
                 self.layout(c, iw, ih, None, None, None);
-                let mut fy = y + if first && top_open { 0.0 } else { pend };
+                let mut fy = y + if first && top_open { 0.0 } else { pend }; bfc.ask(oy + fy);
                 if c.st.clear != Side::None { fy = fy.max(bfc.clear(c.st.clear) - oy); }
                 let (x, fy) = bfc.place(c.st.float == Side::Left, c.w + c.m[1] + c.m[3], c.h + c.m[0] + c.m[2], oy + fy, ox, ox + iw);
                 c.x = x - ox + ol + c.m[3]; c.y = fy - oy + ot + c.m[0];
@@ -584,7 +602,7 @@ impl<'a> Ctx<'a> {
             }
             let mt = self.eff_mt(c, iw);
             let gap = if first && top_open { 0.0 } else { collapse(pend, mt) };
-            let mut cy = y + gap;
+            let mut cy = y + gap; bfc.ask(oy + cy);
             if c.st.clear != Side::None { cy = cy.max(bfc.clear(c.st.clear) - oy); }
             let mut cx = 0.0;
             if c.bfc && !bfc.f.is_empty() {
@@ -593,7 +611,7 @@ impl<'a> Ctx<'a> {
                 let need = match c.st.w.px(Some(iw)) { Some(w) => self.to_border(c, w), None => { let m = self.intrinsic(c).0; self.edges(c, iw); m } };
                 loop {
                     let (l, r) = bfc.band(oy + cy, 1.0, ox, ox + iw);
-                    if r - l >= need.min(iw) || (l <= ox && r >= ox + iw) { cx = l - ox; self.layout(c, r - l, ih, None, None, None); if c.st.w.px(Some(iw)).is_some() || (r - l) < iw && matches!(c.st.w, L::Pct(_)) { self.layout(c, iw, ih, None, None, None); } break; }
+                    if r - l >= need.min(iw) || (l <= ox && r >= ox + iw) { cx = l - ox; let all = l <= ox && r >= ox + iw; self.layout(c, if all { iw } else { r - l }, ih, None, None, None); if c.st.w.px(Some(iw)).is_some() || (r - l) < iw && matches!(c.st.w, L::Pct(_)) { self.layout(c, iw, ih, None, None, None); } break; }
                     match bfc.next_edge(oy + cy) { Some(n) => cy = n - oy, None => { self.layout(c, iw, ih, None, None, None); break; } }
                 }
             } else if c.bfc { self.layout(c, iw, ih, None, None, None); }
@@ -663,7 +681,7 @@ impl<'a> Ctx<'a> {
                 if let Some((x, y, _)) = &c.st.tr { c.x += x.or0(c.w); c.y += y.or0(c.h); }
                 // Закреплённое внутри закреплённого тоже отсчитывается от окна
                 if fixed { let (x, y) = (cx - c.x, cy - c.y); self.place_abs(c, x, y, cw, ch, true); }
-            } else if fixed || !(c.st.positioned() || c.st.tr.is_some()) { let (x, y) = (cx - c.x, cy - c.y); self.place_abs(c, x, y, cw, ch, fixed); }
+            } else if (fixed || !(c.st.positioned() || c.st.tr.is_some())) && (c.abs || rowish(c)) { let (x, y) = (cx - c.x, cy - c.y); self.place_abs(c, x, y, cw, ch, fixed); }
         }
         b.ch = v;
     }
@@ -682,6 +700,21 @@ impl<'a> Ctx<'a> {
 fn out_like(d: Display) -> bool { matches!(d, Display::Contents) }
 /// Есть ли дети, чья высота зависит от высоты этого блока
 fn pct_high(b: &LBox) -> bool { let p = |l: &L| matches!(l, L::Pct(_) | L::Calc(_)); b.ch.iter().any(|c| p(&c.st.h) || p(&c.st.minh) || p(&c.st.maxh) || (c.node == NONE && pct_high(c))) }
+fn rowish(b: &LBox) -> bool { matches!(b.disp, Display::Row | Display::RowGroup | Display::HeadGroup | Display::FootGroup) }
+/// То же, что считает note, но по готовым ответам детей
+fn leak(b: &LBox) -> u8 { fn kids(b: &LBox) -> u8 { b.ch.iter().fold(0, |l, c| l | if rowish(c) { kids(c) } else { c.loose } | match c.st.pos { Position::Fixed => 2, Position::Absolute => 1, _ => 0 }) } let mut l = if b.abs { kids(b) } else { 0 }; if b.st.positioned() || b.st.tr.is_some() { l &= 2; } if b.st.clamp > 0 { l |= 2; } l }
+fn abs_in(b: &LBox) -> bool { b.ch.iter().any(|c| c.st.out_of_flow() || c.abs || rowish(c) && abs_in(c)) }
+/// Отмечает блоки, чьё содержимое отсчитывается от чего-то снаружи: у них место внутренних блоков уже подменено окончательным
+fn note(b: &mut LBox) -> u8 {
+    b.loose = 0; if !b.abs && !rowish(b) { return 0; } let mut l = 0; for c in &mut b.ch { l |= note(c) | match c.st.pos { Position::Fixed => 2, Position::Absolute => 1, _ => 0 }; }
+    if b.st.positioned() || b.st.tr.is_some() { l &= 2; } if b.st.clamp > 0 { l |= 2; } b.loose = l; l
+}
+fn purge(b: &mut LBox) { if !b.abs && !rowish(b) { return; } if b.loose > 0 { b.key = None; } for c in &mut b.ch { purge(c); } }
+/// Разбирает прошлую вёрстку на блоки, которые можно взять как есть: clean — узлы, внутри которых ничего не менялось
+pub fn harvest(mut root: LBox, clean: &[bool]) -> HashMap<Id, LBox> {
+    fn go(mut b: LBox, clean: &[bool], o: &mut HashMap<Id, LBox>) { if b.whole && b.loose == 0 && clean.get(b.node as usize) == Some(&true) { purge(&mut b); o.insert(b.node, b); } else { for c in std::mem::take(&mut b.ch) { go(c, clean, o); } } }
+    note(&mut root); let mut o = HashMap::new(); go(root, clean, &mut o); o
+}
 fn has_abs(b: &LBox) -> bool { b.ch.iter().any(|c| c.st.out_of_flow() || has_abs(c)) }
 fn shift(b: &mut LBox, d: f32) {
     for f in &mut b.frags { match f { Frag::Text { y, .. } | Frag::Bg { y, .. } => *y += d } }
@@ -747,6 +780,8 @@ impl<'a> Ctx<'a> {
         let mut shifts: Vec<(f32, VAlign, f32)> = vec![(0.0, VAlign::Baseline, st.fs)];
         let mut opens: Vec<(Rc<Style>, Id)> = vec![];
         let mut space_pending = false; // последний символ был схлопываемым пробелом
+        // Пока до блока не дошла очередь, он спрятан: строк может не хватить
+        if st.clamp > 0 { for c in ch.iter_mut().filter(|c| !c.st.out_of_flow()) { c.hide(); } }
         let clamp = if st.clamp > 0 { st.clamp } else { u32::MAX };
         for i in &inl {
             match i {
@@ -981,7 +1016,7 @@ impl<'a> Ctx<'a> {
             ln.frags.extend(out);
             ln.base = base;
             ln.y += a + d;
-        } else { for p in &ps { if let PK::Atom(k) = p.k { ch[k].h = 0.0; ch[k].w = 0.0; ch[k].ch.clear(); ch[k].frags.clear(); } } }
+        } else { for p in &ps { if let PK::Atom(k) = p.k { ch[k].hide(); } } }
         ln.count += 1;
         ln.first = false;
         ln.brk = None;
@@ -1371,7 +1406,7 @@ impl<'a> Ctx<'a> {
             if d > 0.0 { shift(cell, d); }
             cell.key = None;
         }
-        for r in 0..nrows { let row = &mut b.ch[r]; if row.disp != Display::Row { continue; } row.x = ol + gap; row.y = ot + ry[r]; row.w = iw - gap * 2.0; row.h = rh[r]; self.relative(row, iw, None); if row.st.positioned() { let (w, h) = (row.w, row.h); self.place_abs(row, 0.0, 0.0, w, h, false); } }
+        for r in 0..nrows { let row = &mut b.ch[r]; if row.disp != Display::Row { continue; } row.x = ol + gap; row.y = ot + ry[r]; row.w = iw - gap * 2.0; row.h = rh[r]; row.key = None; self.relative(row, iw, None); if row.st.positioned() { let (w, h) = (row.w, row.h); self.place_abs(row, 0.0, 0.0, w, h, false); } }
         b.base = ot + if nrows > 0 { ry[0] + base[0] } else { 0.0 };
         y
     }

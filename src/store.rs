@@ -9,6 +9,8 @@ use windows::Win32::UI::Shell::*;
 pub fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 pub fn known(f: &GUID) -> PathBuf { unsafe { SHGetKnownFolderPath(f, KF_FLAG_DEFAULT, HANDLE::default()).ok().and_then(|p| { let s = p.to_string().ok(); windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _)); s }).map(PathBuf::from).unwrap_or_default() } }
 pub fn dir() -> PathBuf { match std::env::var_os("ASKA_DATA") { Some(d) => d.into(), None => known(&FOLDERID_LocalAppData).join("ASKA") } }
+/// Своя картинка стартовой страницы
+pub fn wall() -> PathBuf { dir().join("wall.img") }
 
 fn crypt(b: &[u8], enc: bool) -> Option<Vec<u8>> {
     unsafe {
@@ -39,8 +41,11 @@ pub const ENGINES: [(&str, &str, &str); 4] = [
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cfg { pub engine: usize, /// сколько видео в ряду на YouTube; 0 — решает сам YouTube
-    pub row: u8, pub dark: bool, pub block: bool, pub images: bool, pub js: bool, pub history: bool, pub session: bool, pub art: bool, pub clock: bool, pub tiles: bool, pub updates: bool, pub passwords: bool, pub hello: bool, pub sites: bool, pub dir: PathBuf, pub win: Option<(i32, i32, i32, i32, bool)> }
-impl Default for Cfg { fn default() -> Self { Cfg { engine: 0, row: 0, dark: true, block: true, images: true, js: true, history: true, session: false, art: true, clock: true, tiles: true, updates: true, passwords: true, hello: true, sites: true, dir: known(&FOLDERID_Downloads), win: None } } }
+    pub row: u8, /// прозрачность верхней панели: 0 — сплошная, 3 — почти прозрачная
+    pub glass: u8, /// панель спрятана и выезжает по наведению на верхний край
+    pub hide: bool, /// стартовая: 0 — рисунок ASKA, 1 — своя картинка слева, 2 — своя на всё окно
+    pub wall: u8, pub dark: bool, pub block: bool, pub images: bool, pub js: bool, pub history: bool, pub session: bool, pub art: bool, pub clock: bool, pub tiles: bool, pub updates: bool, pub passwords: bool, pub hello: bool, pub sites: bool, pub dir: PathBuf, pub win: Option<(i32, i32, i32, i32, bool)> }
+impl Default for Cfg { fn default() -> Self { Cfg { engine: 0, row: 0, glass: 0, hide: false, wall: 0, dark: true, block: true, images: true, js: true, history: true, session: false, art: true, clock: true, tiles: true, updates: true, passwords: true, hello: true, sites: true, dir: known(&FOLDERID_Downloads), win: None } } }
 impl Cfg {
     pub fn load() -> Cfg {
         let mut c = Cfg::default();
@@ -48,17 +53,19 @@ impl Cfg {
             let Some((k, v)) = l.split_once('=') else { continue };
             if k == "engine" { c.engine = v.parse().ok().filter(|&n: &usize| n < ENGINES.len()).unwrap_or(0); }
             else if k == "row" { c.row = v.parse().ok().filter(|n| ROWS.contains(n)).unwrap_or(0); }
+            else if k == "glass" { c.glass = v.parse().ok().filter(|n| *n < 4).unwrap_or(0); }
+            else if k == "wall" { c.wall = v.parse().ok().filter(|n| *n < 3).unwrap_or(0); }
             else if k == "dir" { let p = PathBuf::from(v); if p.is_absolute() { c.dir = p; } }
             else if k == "win" { let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect(); if n.len() == 5 && n[2] > 200 && n[3] > 200 { c.win = Some((n[0], n[1], n[2], n[3], n[4] == 1)); } }
             else if let Some(b) = c.flag(k) { *b = v == "1"; }
         }
         c
     }
-    pub fn flag(&mut self, k: &str) -> Option<&mut bool> { Some(match k { "dark" => &mut self.dark, "block" => &mut self.block, "images" => &mut self.images, "js" => &mut self.js, "history" => &mut self.history, "session" => &mut self.session, "art" => &mut self.art, "clock" => &mut self.clock, "tiles" => &mut self.tiles, "passwords" => &mut self.passwords, "updates" => &mut self.updates, "sites" => &mut self.sites, "hello" => &mut self.hello, _ => return None }) }
+    pub fn flag(&mut self, k: &str) -> Option<&mut bool> { Some(match k { "hide" => &mut self.hide, "dark" => &mut self.dark, "block" => &mut self.block, "images" => &mut self.images, "js" => &mut self.js, "history" => &mut self.history, "session" => &mut self.session, "art" => &mut self.art, "clock" => &mut self.clock, "tiles" => &mut self.tiles, "passwords" => &mut self.passwords, "updates" => &mut self.updates, "sites" => &mut self.sites, "hello" => &mut self.hello, _ => return None }) }
     pub fn save(&self) {
         let mut c = self.clone();
-        let mut o = format!("engine={}\nrow={}\ndir={}\n", self.engine, self.row, self.dir.display());
-        for k in ["dark", "block", "images", "js", "history", "session", "art", "clock", "tiles", "updates", "passwords", "hello", "sites"] { o += &format!("{k}={}\n", *c.flag(k).unwrap() as u8); }
+        let mut o = format!("engine={}\nrow={}\nglass={}\nwall={}\ndir={}\n", self.engine, self.row, self.glass, self.wall, self.dir.display());
+        for k in ["hide", "dark", "block", "images", "js", "history", "session", "art", "clock", "tiles", "updates", "passwords", "hello", "sites"] { o += &format!("{k}={}\n", *c.flag(k).unwrap() as u8); }
         if let Some(w) = self.win { o += &format!("win={},{},{},{},{}\n", w.0, w.1, w.2, w.3, w.4 as u8); }
         write("settings.txt", o.as_bytes());
     }

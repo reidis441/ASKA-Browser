@@ -50,14 +50,14 @@ unsafe fn pick_dir(h: HWND) -> Option<std::path::PathBuf> {
     let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
     let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as _)); s.map(Into::into)
 }
-/// Выбор файла для переноса: k — «marks» (закладки, HTML) или «pass» (пароли, CSV)
+/// Выбор файла для переноса: k — «marks» (закладки, HTML), «pass» (пароли, CSV) или «wall» (картинка стартовой)
 unsafe fn pick_file(h: HWND, k: &str, save: bool) -> Option<std::path::PathBuf> {
     use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, *};
     // При проверках системных окон не показываем: файл лежит в папке данных
-    #[cfg(lab)] if test() { return Some(aska::store::dir().join(if k == "marks" { "move.html" } else { "move.csv" })); }
+    #[cfg(lab)] if test() { return Some(aska::store::dir().join(if k == "marks" { "move.html" } else if k.starts_with("wall") { "wall.png" } else { "move.csv" })); }
     let d: IFileDialog = if save { CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?.cast().ok()? } else { CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?.cast().ok()? };
     d.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | if save { FOS_OVERWRITEPROMPT } else { FOS_FILEMUSTEXIST }).ok()?;
-    let (n, f, ext, name) = if k == "marks" { (w!("Закладки (HTML)"), w!("*.html;*.htm"), w!("html"), w!("Закладки ASKA.html")) } else { (w!("Пароли (CSV)"), w!("*.csv"), w!("csv"), w!("Пароли ASKA.csv")) };
+    let (n, f, ext, name) = if k == "marks" { (w!("Закладки (HTML)"), w!("*.html;*.htm"), w!("html"), w!("Закладки ASKA.html")) } else if k.starts_with("wall") { (w!("Картинки"), w!("*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif"), w!("jpg"), w!("")) } else { (w!("Пароли (CSV)"), w!("*.csv"), w!("csv"), w!("Пароли ASKA.csv")) };
     let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: n, pszSpec: f }, COMDLG_FILTERSPEC { pszName: w!("Все файлы"), pszSpec: w!("*.*") }]); let _ = d.SetDefaultExtension(ext); if save { let _ = d.SetFileName(name); }
     d.Show(h).ok()?;
     let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -221,6 +221,7 @@ fn main() -> Result<()> {
         loop {
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { if m.message == WM_QUIT { APP.with(|s| *s.borrow_mut() = None); return Ok(()); } let _ = TranslateMessage(&m); DispatchMessageW(&m); }
             let w = with(|a| a.pump()).unwrap_or(50_000);
+            if w == app::SWAP { if let Some(h) = with(|a| a.g.ready).flatten() { if MsgWaitForMultipleObjectsEx(Some(&[h]), 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 { with(|a| a.g.free = true); } } continue; }
             if let (Some(t), 1..=30_000) = (tick, w) { let at = -(w as i64 * 10); if SetWaitableTimer(t, &at, 0, None, None, false).is_ok() { MsgWaitForMultipleObjectsEx(Some(&[t]), 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE); continue; } }
             if w > 0 { MsgWaitForMultipleObjectsEx(None, w.div_ceil(1000).min(u32::MAX as u64 - 1) as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
         }

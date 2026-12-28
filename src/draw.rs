@@ -29,9 +29,10 @@ impl App {
         let mark = (cw * 0.145).clamp(40.0, 84.0);
         let total = mark + 44.0 + 56.0 + if self.cfg.tiles { 30.0 + 92.0 } else { 0.0 };
         let y = v.y + ((v.h - total) / 2.0).max(24.0);
-        Home { art: R::new(0.0, v.y, aw, v.h), cx, cw, y, mark, search: R::new(cx - cw / 2.0, y + mark + 44.0, cw, 56.0) }
+        let up = if self.cfg.glass > 0 || self.cfg.hide { v.y } else { 0.0 }; let (aw, cx) = if self.cfg.wall == 2 { (v.w, v.w / 2.0) } else { (aw, cx) };
+        Home { art: R::new(0.0, v.y - up, aw, v.h + up), cx, cw, y, mark, search: R::new(cx - cw / 2.0, y + mark + 44.0, cw, 56.0) }
     }
-    fn find_box(&self) -> R { let w = 380f32.min(self.w - 40.0); R::new(self.w - w - 24.0, self.top() + 12.0, w, 46.0) }
+    fn find_box(&self) -> R { let w = 380f32.min(self.w - 40.0); R::new(self.w - w - 24.0, self.low() + 12.0, w, 46.0) }
     fn dlg_box(&self) -> R { let w = 420f32.min(self.w - 40.0); R::new((self.w - w) / 2.0, (self.hh - 196.0) / 2.0, w, 196.0) }
     pub fn field_font(&self, x: Field) -> FontKey { if x == Field::Home { f().search.clone() } else { f().addr.clone() } }
     pub fn field_rect(&self, x: Field) -> R {
@@ -42,13 +43,26 @@ impl App {
             Field::Dlg => { let b = self.dlg_box(); R::new(b.x + 40.0, b.y + 74.0, b.w - 80.0, 42.0) }
         }
     }
-    fn hot(&mut self, h: Hot, r: R) { self.hots.push((h, r)); }
+    fn hot(&mut self, h: Hot, r: R) { self.hots.push((h, R { y: r.y + self.slide, ..r })); }
+    /// Нижний край видимой части верхней панели
+    fn low(&self) -> f32 { if self.full { 0.0 } else if self.cfg.hide { TOP * self.bar } else { TOP } }
+    /// Нужна ли сейчас спрятанная панель: курсор у верхнего края, набирают адрес, открыто меню или тащат вкладку
+    pub fn bar_want(&self) -> bool {
+        let (x, y) = self.mouse; let zone = if self.bar > 0.01 { TOP + 10.0 } else { 4.0 };
+        !self.cfg.hide || (x >= -1.0 && y >= -1.0 && y < zone) || self.focus == Some(Field::Addr) || (self.menu.is_some() && self.bar > 0.5) || matches!(self.drag, Drag::Tab(..))
+    }
+    fn bar_step(&mut self, dt: f32, now: Instant) {
+        if !self.cfg.hide { self.bar = 1.0; return; }
+        let want = self.bar_want(); if want { self.peek = self.peek.max(now + std::time::Duration::from_millis(280)); }
+        let to = (want || now < self.peek) as u8 as f32; if to == 1.0 && !want { self.ui.moving = true; }
+        self.bar += (to - self.bar) * (1.0 - (-dt * 17.0).exp()); if (self.bar - to).abs() < 0.004 { self.bar = to; } else { self.ui.moving = true; }
+    }
     fn caret(&self) -> bool { let e = self.blink.elapsed().as_millis(); self.active && (e >= 14_000 || e % 1060 < 530) }
 
     pub fn frame(&mut self) {
         if self.iconic || self.w < 2.0 || self.hh < 2.0 { return; }
         let now = Instant::now(); let dt = (now - self.last).as_secs_f32().min(0.05); self.last = now; self.dirty = false;
-        self.ui.start(dt, self.mouse);
+        let _p = aska::perf("окно"); self.ui.start(dt, self.mouse); self.bar_step(dt, now);
         // Плавная прокрутка
         // Первый кадр после покоя не прыгает, а пока страница едет, рисуем с частотой монитора
         { let sd = if self.anim { dt } else { dt.min(0.010) }; let go = self.tabs[self.cur].sy != self.tabs[self.cur].to; self.g.interval = if go { 1 } else { (self.hz / 100.0).floor().clamp(1.0, 4.0) as u32 };
@@ -56,13 +70,14 @@ impl App {
         let v = self.view(); let start = self.tab().start();
         if start {
             if self.cfg.art && self.active { let (mx, my) = self.mouse; let look = if mx < -100.0 { (0.0, 0.0) } else { ((mx / self.w - 0.27) * 1.7, (my / self.hh - 0.45) * 1.8) }; self.art.step(dt, look); }
-            let r = self.home().art; self.art.render(&self.g, r, bg());
+            let own = self.cfg.wall > 0 && self.art.own(&wall());
+            if !own { let r = self.home().art; self.art.render(&self.g, r, bg()); }
         }
         self.g.begin(); self.g.clear(bg());
         self.hots.clear();
         self.hot(Hot::Page, v);
         if start { self.draw_home(); } else { self.draw_page(v); }
-        if !self.full { self.draw_bar(); self.draw_strip(); }
+        if !self.full { self.draw_top(); }
         if self.find { self.draw_find(); }
         if !self.full { self.draw_hint(); self.draw_ask(); }
         self.draw_status(v); self.draw_sugg(); self.draw_menu(); self.draw_dlg(); self.draw_toast();
@@ -93,9 +108,21 @@ impl App {
     }
 
     // ---------- Верх окна ----------
+    fn draw_top(&mut self) {
+        if self.bar <= 0.0 { return; }
+        // На стекле кнопки подстраиваются под страницу: на светлой они тёмные, на тёмной светлые
+        let old = light(); let lv = self.cfg.glass as usize;
+        if lv > 0 && !self.tab().start() { if let Some(l) = &self.tab().list { set_light((l.bg >> 24) + (l.bg >> 16 & 255) + (l.bg >> 8 & 255) >= 380); } }
+        let root = self.g.base; let r = R::new(0.0, 0.0, self.w, TOP); self.slide = -TOP * (1.0 - self.bar);
+        self.g.set(aska::svg::mul(root, [1.0, 0.0, 0.0, 1.0, 0.0, self.slide]));
+        self.hot(Hot::None, r);
+        let ok = lv > 0 && self.g.glass(r, [0.0, 26.0, 16.0, 7.0][lv], bg(), [1.0, 0.78, 0.48, 0.20][lv]); if !ok { self.g.fill(r, 0.0, bg(), 1.0); }
+        if self.cfg.hide { if let Some(b) = self.g.linear((0.0, TOP), (0.0, TOP + 16.0), &[(0.0, 0x00000048), (1.0, 0x00000000)], 1.0) { self.g.fill_with(R::new(0.0, TOP, self.w, 16.0), 0.0, &b.into()); } }
+        self.clear = ok; self.draw_bar(); self.draw_strip(); self.clear = false;
+        self.slide = 0.0; self.g.set(root); set_light(old);
+    }
     fn draw_strip(&mut self) {
         let w = self.w;
-        self.g.fill(R::new(0.0, 0.0, w, STRIP), 0.0, bg(), 1.0);
         logo(&mut self.g, 26.0, STRIP / 2.0 + 1.0, 19.0, ink(), if self.active { 1.0 } else { 0.6 });
         let tw = self.tab_w(); let n = self.tabs.len();
         let (mut act, mut hov) = (R::default(), None);
@@ -108,8 +135,8 @@ impl App {
             if i == self.cur { act = r; } else if matches!(self.hover, Hot::Tab(t) | Hot::TabX(t) if t == id) { hov = Some(r); }
         }
         self.ui.glide(&self.g, "tabs", hov, 12.0, false, ink(), 0.055);
-        let g = &self.g; if matches!(self.drag, Drag::Tab(_, _, true)) { g.fill(act, 12.0, active(), 1.0); } else { self.ui.glide(g, "act", Some(act), 12.0, false, active(), 1.0); }
-        g.stroke(act, 12.0, 1.0, ink(), 0.07);
+        let g = &self.g; let al = if self.clear { 0.55 } else { 1.0 }; if matches!(self.drag, Drag::Tab(_, _, true)) { g.fill(act, 12.0, active(), al); } else { self.ui.glide(g, "act", Some(act), 12.0, false, active(), al); }
+        g.stroke(act, 12.0, 1.0, ink(), 0.07); if self.clear { g.gloss(act, 12.0, 0.55); }
         let cur = self.cur;
         for i in (0..n).filter(|&i| i != cur).chain([cur]) {
             let r = rects[i]; let t = &self.tabs[i]; let (id, name, load, x) = (t.id, t.name(), t.loading, t.shown().clone()); let cur = i == cur;
@@ -156,7 +183,6 @@ impl App {
     }
     fn draw_bar(&mut self) {
         let w = self.w; let y = STRIP + 6.0;
-        self.g.fill(R::new(0.0, STRIP, w, TOP - STRIP), 0.0, bg(), 1.0);
         let t = self.tab(); let (back, fwd, load, web, blocked, zoom) = (t.at > 0, t.at + 1 < t.hist.len(), t.loading, t.url.is_web(), t.blocked, t.zoom); let shown = t.shown().clone(); let bad = t.err.is_some(); let starred = web && self.st.marked(&t.url);
         let b = |x: f32| R::new(x, y, 37.0, 37.0);
         let l = [(Hot::Back, b(10.0)), (Hot::Fwd, b(48.0)), (Hot::Reload, b(86.0)), (Hot::Home, b(124.0))];
@@ -180,7 +206,7 @@ impl App {
         let a = self.addr_box(); let foc = self.focus == Some(Field::Addr);
         self.hot(Hot::Addr, a);
         let e = self.ui.on("addr", foc); let h = self.ui.on("addrh", self.hover == Hot::Addr || foc);
-        self.g.fill(a, 18.5, field(), 1.0); self.g.fill(a, 18.5, ink(), 0.025 * h); self.g.stroke(a, 18.5, 1.0, ink(), 0.06 + 0.08 * h);
+        self.g.fill(a, 18.5, field(), if self.clear && !foc { 0.50 } else { 1.0 }); if self.clear { self.g.gloss(a, 18.5, 0.55); } self.g.fill(a, 18.5, ink(), 0.025 * h); self.g.stroke(a, 18.5, 1.0, ink(), 0.06 + 0.08 * h);
         if e > 0.0 { self.g.stroke(a.inset(-3.0), 21.5, 3.0, ink(), 0.10 * e); self.g.stroke(a, 18.5, 1.2, ink(), 0.55 * e); }
         let ic = if shown.scheme == "aska" || foc { Ic::Globe } else if shown.scheme == "http" || bad { Ic::Unlock } else { Ic::Lock };
         icon(&mut self.g, ic, a.x + 22.0, a.y + 18.5, 17.0, 1.5, dim(), 1.0);
@@ -210,7 +236,7 @@ impl App {
         let root = self.g.base; let vz = R::new(v.x / z, v.y / z, v.w / z, v.h / z);
         self.g.set(aska::svg::mul(root, [z, 0.0, 0.0, z, 0.0, 0.0]));
         let caret = t.focus && self.caret();
-        self.g.list(&l, vz, sy, caret);
+        self.g.lift = if self.cfg.glass > 0 && !self.cfg.hide && !self.full { TOP / z } else { 0.0 }; self.g.list(&l, vz, sy, caret); self.g.lift = 0.0;
         self.g.clip(vz);
         let dark = { let c = l.bg; ((c >> 24) + (c >> 16 & 255) + (c >> 8 & 255)) < 380 };
         let mut mark = |a: Spot, b: Spot, c: u32, al: f32| { let (a, b) = if a <= b { (a, b) } else { (b, a) }; for i in a.0..=b.0.min(l.items.len().saturating_sub(1)) { let it = &l.items[i]; let Item::Text { r, text, font, .. } = &it.it else { continue }; let y = vz.y + r.y - l.off(it.layer, sy); if y > vz.y + vz.h || y + r.h < vz.y { continue; } let x0 = if i == a.0 { self.g.caret_x(text, font, a.1) } else { 0.0 }; let x1 = if i == b.0 { self.g.caret_x(text, font, b.1) } else { r.w }; if x1 > x0 { self.g.fill(R::new(vz.x + r.x + x0, y, x1 - x0, r.h), 3.0, c, al); } } };
@@ -238,12 +264,12 @@ impl App {
         // Звёзды на тёмной стороне
         for i in 0..if light() { 0 } else { 54u32 } { let q = |k: u32| { let mut x = (i * 7 + k + 11).wrapping_mul(0x9E3779B1); x ^= x >> 15; x = x.wrapping_mul(0x85EBCA77); x ^= x >> 13; (x & 0xffff) as f32 / 65535.0 }; let x = v.w * (0.44 + 0.56 * q(1)); let y = v.y + v.h * q(2); self.g.circle(x, y, 0.5 + q(3) * 0.9, ink(), (0.12 + 0.42 * (0.5 + 0.5 * (t * (0.4 + q(4)) + q(5) * 6.3).sin())) * ((x / v.w - 0.44) * 4.0).min(1.0)); }
         let c = t % 13.0; if t > 4.0 && c < 1.1 && !light() { let s = c / 1.1; let n = (t / 13.0) as u32 as f32; let x = v.w * (0.95 - 0.1 * (n % 3.0)) - s * 300.0; let y = v.y + 30.0 + (n % 4.0) * 26.0 + s * 130.0; if let Some(b) = self.g.linear((x, y), (x + 120.0, y - 52.0), &[(0.0, ink()), (1.0, 0xffffff00)], (s * std::f32::consts::PI).sin() * 0.8) { let b: windows::Win32::Graphics::Direct2D::ID2D1Brush = b.into(); unsafe { self.g.dc.DrawLine(pt(x, y), pt(x + 120.0, y - 52.0), &b, 1.6, None); } } }
-        self.art.draw(&mut self.g, h.art);
+        if self.cfg.wall > 0 && self.art.has() { self.art.draw_own(&mut self.g, h.art, self.cfg.wall == 2, bg()); } else { self.art.draw(&mut self.g, h.art); }
         if v.w < 780.0 { self.g.fill(v, 0.0, bg(), 0.62); }
         // Элементы появляются друг за другом
         let mut inn = |k: u32| self.ui.from(("in", id, k), 0.0, 1.0, 7.0 - k as f32 * 0.9);
         let (a0, a1, a2, a3) = (inn(0), inn(1), inn(2), inn(3));
-        if self.cfg.clock { let l = local_time(now()); let r = R::new(v.w - 340.0, v.y + 18.0, 304.0, 56.0); self.g.label(&format!("{:02}:{:02}", l.4, l.5), r, &f().clock, fg(), a3, Al::R); self.g.label(&date(now()), R::new(r.x, r.y + 56.0, r.w, 22.0), &f().date, dim(), a3, Al::R); }
+        if self.cfg.clock { let l = local_time(now()); let r = R::new(v.w - 340.0, v.y + 18.0, 304.0, 56.0); self.g.label(&format!("{:02}:{:02}", l.4, l.5), r, &f().clock, fg(), a3, Al::R); self.g.label(&date(now()), R::new(r.x, r.y + 56.0, r.w, 22.0), &f().date, if self.cfg.wall == 2 { fg() } else { dim() }, a3, Al::R); }
         let mw = wordmark(&mut self.g, 0.0, 0.0, h.mark, ink(), 0.0); wordmark(&mut self.g, h.cx - mw / 2.0, h.y + 14.0 * (1.0 - a0), h.mark, ink(), a0);
         // Поиск
         let mut s = h.search; s.y += 14.0 * (1.0 - a1); let foc = self.focus == Some(Field::Home);
@@ -266,7 +292,7 @@ impl App {
                 let (cx, cy) = (r.x + r.w / 2.0, r.y + 34.0 - 3.0 * e); let z = 1.0 + 0.05 * e - 0.08 * p; let q = R::new(cx - 23.0 * z, cy - 23.0 * z, 46.0 * z, 46.0 * z);
                 self.g.fill(q, 15.0, tile(), a2); self.g.stroke(q, 15.0, 1.0, ink(), (0.08 + 0.16 * e) * a2);
                 let name = if let Hot::Tile(i) = hh { let t = self.st.tiles[i].clone(); let x = Url::parse(&t.url).unwrap_or_default(); let ic = match x.site().as_str() { "youtube.com" => Some(Ic::Tube), "telegram.org" => Some(Ic::Plane), "vk.com" => None, "github.com" => Some(Ic::Git), _ => None }; if let Some(i) = ic { icon(&mut self.g, i, cx, cy, 23.0 * z, 1.6, fg(), a2); } else if x.site() == "vk.com" { self.g.label("VK", q, &f().bold, fg(), a2, Al::C); } else { self.site_icon(&x, cx, cy, 24.0 * z, a2); } t.title } else { icon_rot(&mut self.g, Ic::Plus, cx, cy, 21.0 * z, 1.7, dim(), a2, e * 1.57); "Добавить".into() };
-                self.g.label(&name, R::new(r.x + 3.0, r.y + 62.0, r.w - 6.0, 20.0), &f().tile, if e > 0.5 { fg() } else { dim() }, a2, Al::C);
+                self.g.label(&name, R::new(r.x + 3.0, r.y + 62.0, r.w - 6.0, 20.0), &f().tile, if e > 0.5 || self.cfg.wall == 2 { fg() } else { dim() }, a2, Al::C);
             }
         }
         // Нижний ряд
@@ -343,7 +369,7 @@ impl App {
     /// Вопрос «сохранить пароль?»
     fn draw_ask(&mut self) {
         let Some(a) = self.tab().ask.clone() else { return }; let id = self.tab().id; let e = self.ui.from(("ask", id), 0.0, 1.0, 14.0);
-        let w = 372f32.min(self.w - 24.0); let b = R::new(self.w - w - 14.0, self.top() + 10.0 - 12.0 * (1.0 - e), w, 176.0); popup(&self.g, b, 20.0, e); self.hot(Hot::AskBox, b);
+        let w = 372f32.min(self.w - 24.0); let b = R::new(self.w - w - 14.0, self.low() + 10.0 - 12.0 * (1.0 - e), w, 176.0); popup(&self.g, b, 20.0, e); self.hot(Hot::AskBox, b);
         icon(&mut self.g, Ic::Key, b.x + 32.0, b.y + 32.0, 21.0, 1.6, fg(), e); self.g.label(if a.change { "Обновить пароль?" } else { "Сохранить пароль?" }, R::new(b.x + 54.0, b.y + 18.0, w - 100.0, 28.0), &FontKey::new("Segoe UI", 16.0, 600), fg(), e, Al::L);
         let host = Url::parse(&a.site).map(|u| u.display_host()).unwrap_or_default(); let q = R::new(b.x + 18.0, b.y + 56.0, w - 36.0, 52.0); self.g.fill(q, 13.0, field(), e);
         self.g.label(&host, R::new(q.x + 14.0, q.y + 6.0, q.w - 28.0, 20.0), &f().small, dim(), e, Al::L); self.g.label(&format!("{}   ••••••••", if a.user.is_empty() { "Без имени" } else { &a.user }), R::new(q.x + 14.0, q.y + 24.0, q.w - 28.0, 22.0), &f().addr, fg(), e, Al::L);

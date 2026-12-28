@@ -5,6 +5,7 @@ use crate::img::Img;
 use crate::paint::R;
 use crate::svg::mul;
 use std::f32::consts::TAU;
+use std::sync::Arc;
 use windows::core::*;
 use windows::Win32::Graphics::Direct2D::Common as D2;
 use windows::Win32::Graphics::{Direct2D::*, Direct3D::*, Direct3D11::*, Dxgi::Common::*, Dxgi::*};
@@ -22,7 +23,8 @@ fn hash(n: u32) -> f32 { let mut x = n.wrapping_mul(0x9E3779B1); x ^= x >> 15; x
 fn smooth(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
 
 struct Gpu { cx: ID3D11DeviceContext, vs: ID3D11VertexShader, ps: ID3D11PixelShader, cb: ID3D11Buffer, sm: ID3D11SamplerState, pic: ID3D11ShaderResourceView, out: Option<(u32, u32, ID3D11RenderTargetView, ID2D1Bitmap1)> }
-pub struct Art { pub t: f32, look: (f32, f32), blink: f32, next: f32, gpu: Option<Gpu> }
+pub struct Art { pub t: f32, look: (f32, f32), blink: f32, next: f32, gpu: Option<Gpu>, /// своя картинка пользователя; None внутри — файл не открылся
+    pic: Option<Option<Arc<Img>>> }
 impl Default for Art { fn default() -> Self { Self::new() } }
 
 impl Gpu {
@@ -60,7 +62,7 @@ impl Gpu {
 }
 
 impl Art {
-    pub fn new() -> Art { Art { t: 0.0, look: (0.0, 0.0), blink: -9.0, next: 2.5, gpu: None } }
+    pub fn new() -> Art { Art { t: 0.0, look: (0.0, 0.0), blink: -9.0, next: 2.5, gpu: None, pic: None } }
     /// target — направление взгляда, -1..1
     pub fn step(&mut self, dt: f32, target: (f32, f32)) {
         self.t += dt;
@@ -72,7 +74,20 @@ impl Art {
     /// Фиксированный момент времени (для снимков); shut — веки закрыты
     pub fn at(&mut self, t: f32, shut: bool) { self.t = t; self.blink = if shut { t - 0.11 } else { -9.0 }; }
     /// Освобождает видеопамять, когда стартовая страница не видна
-    pub fn free(&mut self) { self.gpu = None; }
+    pub fn free(&mut self) { self.gpu = None; self.pic = None; }
+    /// Своя картинка: читается, когда понадобилась; false — её нет или файл испорчен
+    pub fn own(&mut self, p: &std::path::Path) -> bool { if self.pic.is_none() { self.pic = Some(std::fs::read(p).ok().and_then(Img::new).map(Arc::new)); } self.has() }
+    pub fn has(&self) -> bool { matches!(self.pic, Some(Some(_))) }
+    pub fn draw_own(&self, g: &mut Gfx, r: R, full: bool, bg: u32) {
+        let Some(Some(i)) = &self.pic else { return };
+        // Картинка чуть больше места под неё: медленно дышит и отходит вслед за курсором
+        let k = (r.w / i.w as f32).max(r.h / i.h as f32) * 1.045; let (w, h) = (i.w as f32 * k, i.h as f32 * k); let z = 1.0 + 0.010 * (self.t * 0.35).sin(); let (w, h) = (w * z, h * z);
+        let (x, y) = (r.x + (r.w - w) / 2.0 - self.look.0 * r.w * 0.014, r.y + (r.h - h) / 2.0 - self.look.1 * r.h * 0.014);
+        g.clip(r); g.image(i, R::new(x, y, w, h), 0.0); let c = bg & 0xffffff00;
+        if full { g.fill(r, 0.0, bg, 0.24); if let Some(b) = g.radial((r.x + r.w / 2.0, r.y + r.h * 0.5), (r.w * 0.42, r.h * 0.46), &[(0.0, bg), (1.0, c)], 0.45) { g.fill_with(r, 0.0, &b.into()); } }
+        else if let Some(b) = g.linear((r.x + r.w * 0.55, 0.0), (r.x + r.w, 0.0), &[(0.0, c), (0.55, c | 0x8c), (1.0, bg)], 1.0) { g.fill_with(r, 0.0, &b.into()); }
+        g.unclip(); self.petals(g, r);
+    }
 
     /// Готовит кадр на видеокарте. Вызывать до Gfx::begin.
     pub fn render(&mut self, g: &Gfx, r: R, bg: u32) {

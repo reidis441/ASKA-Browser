@@ -4,6 +4,17 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+/// Быстрый хэш для таблиц скрипта. Стандартный защищён от подобранных ключей, но здесь страница может замедлить только саму себя
+#[derive(Default, Clone, Copy)]
+pub struct Quick(u64);
+impl Quick { #[inline] fn put(&mut self, x: u64) { self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95); } }
+impl Hasher for Quick {
+    fn write(&mut self, b: &[u8]) { let mut c = b.chunks_exact(8); for x in &mut c { self.put(u64::from_le_bytes(x.try_into().unwrap())); } let mut l = [0u8; 8]; let r = c.remainder(); l[..r.len()].copy_from_slice(r); self.put(u64::from_le_bytes(l) ^ (b.len() as u64) << 56); }
+    #[inline] fn write_u8(&mut self, x: u8) { self.put(x as u64) } #[inline] fn write_u16(&mut self, x: u16) { self.put(x as u64) } #[inline] fn write_u32(&mut self, x: u32) { self.put(x as u64) } #[inline] fn write_u64(&mut self, x: u64) { self.put(x) } #[inline] fn write_usize(&mut self, x: usize) { self.put(x as u64) } #[inline] fn write_isize(&mut self, x: isize) { self.put(x as u64) }
+    #[inline] fn finish(&self) -> u64 { self.0 ^ self.0 >> 29 }
+}
+pub type Map<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Quick>>;
+
 #[derive(Debug)]
 pub enum Flat { L(Box<[u8]>), W(Box<[u16]>) }
 #[derive(Debug)]
@@ -20,7 +31,8 @@ impl JStr {
     pub fn new(s: &str) -> JStr { if s.is_ascii() { JStr::flat(Flat::L(s.as_bytes().into())) } else { JStr::from16(&s.encode_utf16().collect::<Vec<_>>()) } }
     pub fn from16(v: &[u16]) -> JStr { if v.iter().all(|&c| c < 256) { JStr::flat(Flat::L(v.iter().map(|&c| c as u8).collect())) } else { JStr::flat(Flat::W(v.into())) } }
     pub fn latin(v: Vec<u8>) -> JStr { JStr::flat(Flat::L(v.into())) }
-    pub fn unit(c: u16) -> JStr { if c < 256 { JStr::flat(Flat::L(Box::new([c as u8]))) } else { JStr::flat(Flat::W(Box::new([c]))) } }
+    /// Строки из одного знака Latin-1 общие: их создают чаще всего
+    pub fn unit(c: u16) -> JStr { thread_local!(static ONE: [JStr; 256] = std::array::from_fn(|c| JStr::flat(Flat::L(Box::new([c as u8]))))); if c < 256 { ONE.with(|o| o[c as usize].clone()) } else { JStr::flat(Flat::W(Box::new([c]))) } }
     pub fn len(&self) -> usize { self.0.len as usize }
     pub fn is_empty(&self) -> bool { self.0.len == 0 }
     pub fn f(&self) -> &Flat {
@@ -38,7 +50,7 @@ impl JStr {
     pub fn cat(&self, o: &JStr) -> JStr {
         if self.is_empty() { return o.clone(); } if o.is_empty() { return self.clone(); }
         let n = self.len() + o.len();
-        if n < 24 { return match (self.f(), o.f()) { (Flat::L(a), Flat::L(b)) => JStr::latin([&a[..], &b[..]].concat()), _ => { let mut v = self.to16(); v.extend(o.to16()); JStr::from16(&v) } }; }
+        if n < 24 { return match (self.f(), o.f()) { (Flat::L(a), Flat::L(b)) => { let mut v = Vec::with_capacity(n); v.extend_from_slice(a); v.extend_from_slice(b); JStr::latin(v) } _ => { let mut v = self.to16(); v.extend(o.to16()); JStr::from16(&v) } }; }
         let d = |s: &JStr| if s.0.flat.get().is_some() { 0 } else { s.0.depth };
         let mut depth = d(self).max(d(o)) + 1; if depth > 1500 { self.f(); o.f(); depth = 1; }
         JStr(Rc::new(S { len: n as u32, depth, flat: Default::default(), parts: RefCell::new(Some((self.clone(), o.clone()))), atom: Cell::new(u32::MAX) }))
@@ -52,7 +64,8 @@ impl JStr {
         match (self.f(), n.f()) {
             (Flat::L(a), Flat::L(b)) => { let c = b[0]; let mut i = from; while i <= l - m { i += a[i..=l - m].iter().position(|&x| x == c)?; if a[i..i + m] == b[..] { return Some(i); } i += 1; } None }
             (Flat::L(_), Flat::W(_)) => None,
-            _ => { let (a, b) = (self.to16(), n.to16()); (from..=l - m).find(|&i| a[i..i + m] == b[..]) }
+            // Длинную строку не копируем: сайты режут так целые страницы
+            (Flat::W(a), f) => { let b: std::borrow::Cow<[u16]> = match f { Flat::W(b) => (&b[..]).into(), Flat::L(b) => b.iter().map(|&c| c as u16).collect::<Vec<_>>().into() }; let c = b[0]; let mut i = from; while i <= l - m { i += a[i..=l - m].iter().position(|&x| x == c)?; if a[i..i + m] == b[..] { return Some(i); } i += 1; } None }
         }
     }
     pub fn cmp(&self, o: &JStr) -> std::cmp::Ordering { match (self.f(), o.f()) { (Flat::L(a), Flat::L(b)) => a.cmp(b), (Flat::W(a), Flat::W(b)) => a.cmp(b), _ => self.to16().cmp(&o.to16()) } }
@@ -69,7 +82,7 @@ impl From<String> for JStr { fn from(s: String) -> JStr { JStr::new(&s) } }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct Atom(pub u32);
 #[derive(Default)]
-struct Tab { m: HashMap<JStr, u32>, v: Vec<JStr> }
+struct Tab { m: Map<JStr, u32>, v: Vec<JStr> }
 thread_local!(static T: RefCell<Tab> = RefCell::default());
 pub fn atom(s: &str) -> Atom { atom_j(&JStr::new(s)) }
 pub fn atom_j(s: &JStr) -> Atom {

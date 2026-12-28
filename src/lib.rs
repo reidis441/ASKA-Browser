@@ -35,3 +35,7 @@ pub mod jail;
 pub mod wire;
 pub mod guest;
 pub mod host;
+/// Замер этапа: ASKA_PERF=1 печатает всё, что длилось дольше половины миллисекунды
+pub struct Perf(&'static str, std::time::Instant);
+pub fn perf(n: &'static str) -> Option<Perf> { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); ON.get_or_init(|| std::env::var_os("ASKA_PERF").is_some()).then(|| Perf(n, std::time::Instant::now())) }
+impl Drop for Perf { fn drop(&mut self) { let t = self.1.elapsed().as_secs_f32() * 1e3; if t > 0.5 { let _g = std::io::stdout().lock(); println!("  {:<12}{t:.1}", self.0); } } }

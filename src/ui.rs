@@ -67,10 +67,10 @@ impl Ui {
             if e.a < 0.02 { let z = t.inset(t.h.min(t.w) * 0.16); for (a, v) in e.r.iter_mut().zip([z.x, z.y, z.x + z.w, z.y + z.h]) { a.x = v; a.v = 0.0; } }
             // Передний край едет быстрее заднего: плашка вытягивается по ходу движения
             let dx = q[0] - e.r[0].x;
-            for i in 0..4 { let lead = match i { 0 => dx < 0.0, 2 => dx > 0.0, _ => true }; let (k, c) = if lead { (620.0, 38.0) } else { (300.0, 30.0) }; if Self::spring(&mut e.r[i], q[i], k, c, dt) { self.moving = true; } }
+            for i in 0..4 { let lead = match i { 0 => dx < 0.0, 2 => dx > 0.0, _ => true }; let (k, c) = if lead { (1500.0, 72.0) } else { (850.0, 56.0) }; if Self::spring(&mut e.r[i], q[i], k, c, dt) { self.moving = true; } }
         }
         let ta = if to.is_some() { 1.0 } else { 0.0 };
-        e.a += (ta - e.a) * (1.0 - (-dt * if to.is_some() { 20.0 } else { 9.0 }).exp());
+        e.a += (ta - e.a) * (1.0 - (-dt * if to.is_some() { 34.0 } else { 14.0 }).exp());
         if (e.a - ta).abs() < 0.006 { e.a = ta } else { self.moving = true; }
         if e.a <= 0.0 { return; }
         let r = R::new(e.r[0].x, e.r[1].x, (e.r[2].x - e.r[0].x).max(1.0), (e.r[3].x - e.r[1].x).max(1.0));

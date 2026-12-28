@@ -389,7 +389,7 @@ impl Compound {
     /// Относится к хозяину теневого дерева
     pub fn host(&self) -> bool { self.pseudo.iter().any(|p| matches!(p, Pseudo::Host(..))) }
     /// Имена составного селектора: zone 1 — слева от + и ~, 2 — внутри :has
-    fn names(&self, zone: u8, s: &mut Sens) {
+    fn names(&self, zone: u8, deep: bool, s: &mut Sens) {
         let mut l: Vec<u32> = self.id.iter().map(|x| mark(1, x)).chain(self.classes.iter().map(|x| mark(2, x))).chain(self.attrs.iter().map(|x| mark(3, &x.name))).collect(); let mut own = !l.is_empty();
         if zone == 2 { if let Some(t) = &self.tag { l.push(mark(0, t)); own = true; } }
         for p in &self.pseudo {
@@ -399,25 +399,32 @@ impl Compound {
                 Pseudo::State(..) | Pseudo::FocusText => l.push(mark(4, "state")),
                 Pseudo::Nth(..) | Pseudo::OnlyChild(_) => { s.loose |= zone == 2; continue; } Pseudo::Empty => { s.loose |= zone == 2; s.empty |= zone == 1; continue; }
                 Pseudo::Not(v) | Pseudo::Is(v) | Pseudo::Host(v, _) => {
-                    let k = s.rules.len(); for x in v { x.names(zone, s); }
+                    let k = s.rules.len(); for x in v { x.names(zone, deep || matches!(p, Pseudo::Host(_, true)), s); }
                     // .a:not(:has(…)) — :has стоит на том же элементе .a
                     if !matches!(p, Pseudo::Host(..)) { for h in s.rules[k..].iter_mut().filter(|h| h.own) { let c = &mut h.host; c.classes.extend(self.classes.iter().cloned()); c.attrs.extend(self.attrs.iter().cloned()); c.tag = c.tag.take().or(self.tag.clone()); c.id = c.id.take().or(self.id.clone()); } } continue;
                 }
-                Pseudo::Has(v) => { let mut t = Sens::default(); for (_, x) in v { x.names(2, &mut t); } let mut host = self.clone(); let plain = |v: &Vec<Selector>| { let mut t = Sens::default(); for x in v { x.names(2, &mut t); } !t.loose && t.rules.is_empty() };
-                    host.pseudo.retain(|p| match p { Pseudo::Is(v) | Pseudo::Not(v) => plain(v), Pseudo::Has(_) | Pseudo::Nth(..) | Pseudo::OnlyChild(_) | Pseudo::Empty | Pseudo::Scope => false, _ => true }); s.seen.extend(&t.seen); s.has.extend(&t.has); s.rules.extend(t.rules.into_iter().map(|mut h| { h.own = false; h })); s.rules.push(HasRule { own: true, host, side: v.iter().any(|x| matches!(x.0, Comb::Next | Comb::Sibling)), loose: t.loose, names: t.has }); continue; }
+                Pseudo::Has(v) => { let mut t = Sens { aim: s.aim, ..Default::default() }; for (_, x) in v { x.names(2, false, &mut t); } let mut host = self.clone(); let plain = |v: &Vec<Selector>| { let mut t = Sens::default(); for x in v { x.names(2, false, &mut t); } !t.loose && t.rules.is_empty() };
+                    host.pseudo.retain(|p| match p { Pseudo::Is(v) | Pseudo::Not(v) => plain(v), Pseudo::Has(_) | Pseudo::Nth(..) | Pseudo::OnlyChild(_) | Pseudo::Empty | Pseudo::Scope => false, _ => true }); s.seen.extend(&t.seen); s.has.extend(&t.has); s.rules.extend(t.rules.into_iter().map(|mut h| { h.own = false; h })); s.rules.push(HasRule { own: true, test: Compound { pseudo: vec![p.clone()], ..Default::default() }, far: zone == 1, deep, aim: s.aim, host, side: v.iter().any(|x| matches!(x.0, Comb::Next | Comb::Sibling)), loose: t.loose, names: t.has }); continue; }
                 Pseudo::Root | Pseudo::Scope | Pseudo::Never => continue,
             }
             own = true;
         }
-        s.loose |= zone == 2 && !own; s.seen.extend(&l); if zone == 1 { s.far.extend(&l); } if zone == 2 { s.has.extend(&l); }
+        s.loose |= zone == 2 && !own; s.seen.extend(&l); if deep { let a = s.aim; for x in &l { let v = s.deep.entry(*x).or_default(); if v.first() == Some(&0) || v.contains(&a) { continue; } if a == 0 || v.len() > 60 { v.clear(); v.push(0); } else { v.push(a); } } } if zone == 1 { s.far.extend(&l); } if zone == 2 { s.has.extend(&l); }
     }
     /// Чего требует селектор от предков (отпечаток имён)
     fn above(&self, m: &mut Bloom) { if self.host() { return; } for x in self.tag.iter().map(|t| mark(0, t)).chain(self.id.iter().map(|x| mark(1, x))).chain(self.classes.iter().map(|x| mark(2, x))) { put(m, x); } }
+    /// Имя, без которого элементу не подойти; 0 — подойдёт любой
+    pub fn aim(&self) -> u32 { if self.host() { 0 } else if let Some(x) = &self.id { mark(1, x) } else if let Some(x) = self.classes.first() { mark(2, x) } else if let Some(x) = &self.tag { mark(0, x) } else if let Some(x) = self.needs() { mark(3, x) } else { 0 } }
     pub fn needs(&self) -> Option<&str> { self.attrs.first().map(|a| &*a.name) }
-    pub fn live(&self, k: u8, o: &mut Vec<Compound>) {
+    /// at: 1 — за ним следят соседи, 2 — потомки
+    pub fn live(&self, k: u8, at: u8, o: &mut Vec<(Compound, u8)>) {
         let own = self.pseudo.iter().any(|p| matches!(p, Pseudo::State(x, _) if *x == k) || k == 2 && matches!(p, Pseudo::FocusText));
-        if own { let mut c = self.clone(); c.pseudo.retain(|p| !matches!(p, Pseudo::Not(_) | Pseudo::Is(_) | Pseudo::Has(_))); o.push(c); }
-        for p in &self.pseudo { match p { Pseudo::Not(v) | Pseudo::Is(v) | Pseudo::Host(v, _) => for s in v { s.live(k, o); }, Pseudo::Has(v) => for (_, s) in v { s.live(k, o); }, _ => {} } }
+        let bare = || { let mut c = self.clone(); c.pseudo.retain(|p| !matches!(p, Pseudo::Not(_) | Pseudo::Is(_) | Pseudo::Has(_))); c };
+        if own { o.push((bare(), at)); }
+        for p in &self.pseudo { match p {
+            // .a:not(:hover): смотреть надо на .a, а не на любой узел под курсором
+            Pseudo::Not(v) | Pseudo::Is(v) => for s in v { let n = o.len(); s.live(k, at, o); if s.parts.len() == 1 && o.len() > n { o.truncate(n); o.push((bare(), at)); } },
+            Pseudo::Host(v, _) => for s in v { s.live(k, if matches!(p, Pseudo::Host(_, true)) { at | 2 } else { at }, o); }, Pseudo::Has(v) => for (_, s) in v { s.live(k, 0, o); }, _ => {} } }
     }
 }
 
@@ -427,9 +434,9 @@ fn put(m: &mut Bloom, x: u32) { let b = (x ^ x >> 15) & 255; m[b as usize >> 6] 
 /// Добавляет имена элемента
 pub fn stamp(d: &Dom, n: Id, m: &mut Bloom) { if let Data::Element { tag, id, classes, .. } = &d.node(n).data { put(m, mark(0, tag)); if !id.is_empty() { put(m, mark(1, id)); } for c in classes { put(m, mark(2, c)); } } }
 impl Selector {
-    pub fn names(&self, zone: u8, s: &mut Sens) { for (i, (k, c)) in self.parts.iter().enumerate() { let side = i > 0 && matches!(k, Comb::Next | Comb::Sibling); s.loose |= side && zone == 2; let n = s.rules.len(); c.names(zone.max(side as u8), s); if i > 0 { for h in &mut s.rules[n..] { h.own = false; } } } }
+    pub fn names(&self, zone: u8, deep: bool, s: &mut Sens) { let mut deep = deep; for (i, (k, c)) in self.parts.iter().enumerate() { let side = i > 0 && matches!(k, Comb::Next | Comb::Sibling); s.loose |= side && zone == 2; deep |= i > 0 && !side; let n = s.rules.len(); c.names(zone.max(side as u8), deep, s); if i > 0 { for h in &mut s.rules[n..] { h.own = false; } } } }
     pub fn above(&self) -> Bloom { let mut m = [0; 4]; for (k, c) in self.parts.iter().skip(1) { if matches!(k, Comb::Desc | Comb::Child) { c.above(&mut m); } } m }
-    pub fn live(&self, k: u8, o: &mut Vec<Compound>) { for (_, c) in self.parts.iter() { c.live(k, o); } }
+    pub fn live(&self, k: u8, at: u8, o: &mut Vec<(Compound, u8)>) { let mut at = at; for (i, (c, x)) in self.parts.iter().enumerate() { let side = i > 0 && matches!(c, Comb::Next | Comb::Sibling); if i > 0 && !side { at |= 2; } x.live(k, at & !1 | side as u8 | at & 1 & (i == 0) as u8, o); } }
     pub fn matches(&self, d: &Dom, n: Id) -> bool { self.parts[0].1.matches(d, n) && self.rest(d, n, 0) }
     fn rest(&self, d: &Dom, n: Id, i: usize) -> bool {
         if i + 1 >= self.parts.len() { return true; }
@@ -462,7 +469,8 @@ pub struct Sheet {
     pub media: Vec<(String, Option<usize>)>,
     pub imports: Vec<String>, pub faces: Vec<crate::webfont::Rule>, /// @keyframes: имя, условие media, кадры
     pub frames: Vec<(Rc<str>, Option<usize>, Rc<crate::anim::Frames>)>,
-    pub layers: Vec<String>,
+    pub layers: Vec<String>, /// @scope, внутри которого идёт разбор: корни и нижняя граница
+    scope: Option<(String, String)>,
 }
 
 fn has_var(t: &[Tok]) -> bool { t.iter().any(|t| match t { Tok::Func(n, a) => &**n == "var" || &**n == "env" || has_var(a), Tok::Block(_, a) => has_var(a), _ => false }) }
@@ -513,6 +521,12 @@ fn block_end(s: &[u8], mut i: usize) -> usize {
     s.len()
 }
 
+/// Содержимое скобок верхнего уровня: «(.a) to (.b)» → [.a, .b]
+fn tokenless(s: &str) -> Vec<String> {
+    let (mut v, mut n, mut st) = (vec![], 0, 0);
+    for (i, c) in s.char_indices() { match c { '(' => { if n == 0 { st = i + 1; } n += 1; } ')' => { n -= 1; if n == 0 { v.push(s[st..i].trim().to_string()); } if n < 0 { break; } } _ => {} } }
+    v
+}
 impl Sheet {
     pub fn parse(src: &str) -> Sheet {
         let mut sh = Sheet::default();
@@ -579,13 +593,20 @@ impl Sheet {
                     }
                     "font-face" => { if self.faces.len() < 4000 { self.faces.extend(crate::webfont::rule(body)); } }
                     "keyframes" | "-webkit-keyframes" => { if self.frames.len() < 4000 { let n = rest.trim().trim_matches(['"', '\'']); let l = frames(body); if !(name.starts_with('-') && self.frames.iter().any(|f| &*f.0 == n)) { self.frames.push((n.into(), media, Rc::new(l))); } } }
-                    "scope" | "starting-style" => {}
+                    "scope" => {
+                        let l: Vec<String> = tokenless(rest); let Some(a) = l.first().filter(|a| !a.is_empty()) else { continue };
+                        let old = self.scope.replace((a.clone(), l.get(1).cloned().unwrap_or_default())); self.block(body, media, layer, None, depth + 1); self.scope = old;
+                    }
+                    "starting-style" => {}
                     _ => {}
                 }
                 continue;
             }
             let sel = match parent {
-                None => prelude.to_string(),
+                None => match &self.scope { None => prelude.to_string(), Some((a, z)) => split_top(prelude, ',').iter().map(|x| {
+                    // Правило действует только внутри корня: на сам корень и его потомков, но не ниже границы
+                    let x = x.trim().replace(":scope", &format!(":where({a})")).replace('&', &format!(":where({a})")); let x = if x.starts_with(['>', '+', '~']) { format!(":where({a}) {x}") } else { x };
+                    let at = x.find("::").unwrap_or(x.len()); let low = if z.is_empty() { String::new() } else { format!(":not(:where({z}, :is({z}) *))") }; format!("{}:where({a}, :is({a}) *){low}{}", &x[..at], &x[at..]) }).collect::<Vec<_>>().join(",") },
                 Some(p) => split_top(prelude, ',').iter().map(|x| { let x = x.trim(); if x.contains('&') { x.replace('&', &format!(":is({p})")) } else { format!(":is({p}) {x}") } }).collect::<Vec<_>>().join(","),
             };
             if body.contains('{') { self.block(body, media, layer, Some(&sel), depth + 1); }
@@ -598,11 +619,12 @@ impl Sheet {
         let decls = parse_decls(body);
         if !decls.is_empty() { self.rules.push(Rule { sels, decls: decls.into(), media, layer }); }
     }
-    pub fn media_flags(&self, env: &Env) -> Vec<bool> {
-        let mut v: Vec<bool> = Vec::with_capacity(self.media.len());
-        for (q, p) in &self.media { let ok = p.map(|p| v[p]).unwrap_or(true) && media_matches(q, env); v.push(ok); }
+    pub fn media_flags(&self, env: &Env) -> Vec<bool> { flags(&self.media, env) }
+}
+pub fn flags(media: &[(String, Option<usize>)], env: &Env) -> Vec<bool> {
+        let mut v: Vec<bool> = Vec::with_capacity(media.len());
+        for (q, p) in media { let ok = p.map(|p| v[p]).unwrap_or(true) && media_matches(q, env); v.push(ok); }
         v
-    }
 }
 
 /// Кадры @keyframes по порядку: доля и правила
@@ -700,6 +722,11 @@ mod tests {
         assert_eq!(q("[class~=y], b"), 2);
         assert_eq!(q(":is(p, b):last-child"), 1);
         assert_eq!(q("a:hover"), 0);
+    }
+    #[test] fn scopes() {
+        let d = crate::html::parse("<div class=card><p class=t id=a>1</p><div class=in><p class=t id=b>2</p></div></div><p class=t id=c>3</p>"); let id = |s: &str| (0..d.nodes.len()).map(|n| n as u32).find(|&n| d.attr(n, "id") == Some(s)).unwrap();
+        let hit = |css: &str, s: &str| Sheet::parse(css).rules.iter().any(|r| r.sels.iter().any(|x| x.matches(&d, id(s))));
+        let q = "@scope (.card) to (.in) { .t { color: red } }"; assert!(hit(q, "a") && !hit(q, "b") && !hit(q, "c")); let q = "@scope (.card) { @media all { :scope > .t { color: red } } }"; assert!(hit(q, "a") && !hit(q, "b") && !hit(q, "c"));
     }
     #[test] fn specificity() { assert_eq!(parse_selector("#a .b[c] d::before").unwrap().spec, 0x010202); }
     #[test] fn nesting_and_layers() {

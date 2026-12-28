@@ -27,10 +27,12 @@ struct Bmp { b: ID2D1Bitmap1, size: usize, used: u64, w: u32, ver: u64 }
 /// Последний кадр видео: яркость и цвет лежат в видеопамяти отдельно, в RGB их переводит видеокарта
 struct Film { pic: Arc<Pic>, fresh: bool, y: Option<ID2D1Bitmap1>, c: Option<ID2D1Bitmap1>, used: std::time::Instant }
 pub struct Gfx {
-    pub dc: ID2D1DeviceContext, pub d2: ID2D1Factory1, pub dw: IDWriteFactory, pub dev: ID3D11Device, swap: Option<IDXGISwapChain1>, target: Option<ID2D1Bitmap1>,
+    pub dc: ID2D1DeviceContext, pub d2: ID2D1Factory1, pub dw: IDWriteFactory, pub dev: ID3D11Device, swap: Option<IDXGISwapChain1>, /// показ прошлого кадра закончен, можно рисовать следующий
+    pub ready: Option<HANDLE>, pub free: bool, target: Option<ID2D1Bitmap1>,
     pub brush: ID2D1SolidColorBrush, round: ID2D1StrokeStyle, dash: ID2D1StrokeStyle, dot: ID2D1StrokeStyle,
     formats: HashMap<FontKey, IDWriteTextFormat>, texts: HashMap<u64, (IDWriteTextLayout, u64)>, geoms: HashMap<(usize, bool), (Arc<str>, ID2D1PathGeometry, u64)>, bmps: HashMap<u64, Bmp>, films: HashMap<u64, Film>, yuv: Option<ID2D1Effect>, back: Option<(ID2D1Bitmap1, u32, u32)>, soft: Option<ID2D1Effect>,
-    pub want: Vec<(Arc<Img>, u32, u32)>, asked: HashMap<u64, u32>, pub frame: u64, pub scale: f32, nest: u32, pub base: M, /// кадр на каждое N-е обновление экрана
+    pub want: Vec<(Arc<Img>, u32, u32)>, asked: HashMap<u64, u32>, pub frame: u64, pub scale: f32, nest: u32, /// насколько выше своей области рисуется страница: она видна под прозрачной панелью
+    pub lift: f32, pub base: M, /// кадр на каждое N-е обновление экрана
     pub interval: u32,
 }
 
@@ -103,6 +105,7 @@ impl Pen for Pb {
 
 /// Контур прямоугольника с разными скруглениями углов
 fn corners(p: &mut Pb, r: R, rad: &[f32; 4]) { let [a, b, c, d] = *rad; p.mv(r.x + a, r.y); p.ln(r.x + r.w - b, r.y); if b > 0.0 { p.arc(b, b, 0.0, false, true, r.x + r.w, r.y + b); } p.ln(r.x + r.w, r.y + r.h - c); if c > 0.0 { p.arc(c, c, 0.0, false, true, r.x + r.w - c, r.y + r.h); } p.ln(r.x + d, r.y + r.h); if d > 0.0 { p.arc(d, d, 0.0, false, true, r.x, r.y + r.h - d); } p.ln(r.x, r.y + a); if a > 0.0 { p.arc(a, a, 0.0, false, true, r.x + a, r.y); } p.fin(true); }
+impl Drop for Gfx { fn drop(&mut self) { if let Some(h) = self.ready { unsafe { let _ = CloseHandle(h); } } } }
 impl Gfx {
     pub fn new(hwnd: Option<HWND>, w: u32, h: u32, scale: f32) -> Result<Gfx> {
         unsafe {
@@ -119,16 +122,18 @@ impl Gfx {
             let swap = match hwnd {
                 Some(hw) => {
                     let f: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-                    let d = DXGI_SWAP_CHAIN_DESC1 { Width: w.max(1), Height: h.max(1), Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, Scaling: DXGI_SCALING_NONE, SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD, AlphaMode: DXGI_ALPHA_MODE_IGNORE, ..Default::default() };
+                    let d = DXGI_SWAP_CHAIN_DESC1 { Width: w.max(1), Height: h.max(1), Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, Scaling: DXGI_SCALING_NONE, Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32, SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD, AlphaMode: DXGI_ALPHA_MODE_IGNORE, ..Default::default() };
                     let s = f.CreateSwapChainForHwnd(&dev, hw, &d, None, None)?;
                     let _ = f.MakeWindowAssociation(hw, DXGI_MWA_NO_ALT_ENTER);
                     Some(s)
                 }
                 None => None,
             };
+            // Кадр начинаем, когда прошлый уже ушёл на экран: в нём окажется самое свежее положение мыши
+            let ready = swap.as_ref().and_then(|s: &IDXGISwapChain1| s.cast::<IDXGISwapChain2>().ok()).and_then(|s| { s.SetMaximumFrameLatency(1).ok()?; let h = s.GetFrameLatencyWaitableObject(); (!h.is_invalid()).then_some(h) });
             let brush = dc.CreateSolidColorBrush(&col(0xffffffff, 1.0), None)?;
             let ss = |cap, ds| d2.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES1 { startCap: cap, endCap: cap, dashCap: cap, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 4.0, dashStyle: ds, dashOffset: 0.0, transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL }, None).and_then(|s| s.cast::<ID2D1StrokeStyle>());
-            let mut g = Gfx { nest: 0, round: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID)?, dash: ss(D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_DASH)?, dot: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DOT)?, dc, d2, dw: crate::text::factory()?, dev, swap, target: None, brush, formats: HashMap::new(), texts: HashMap::new(), geoms: HashMap::new(), bmps: HashMap::new(), films: HashMap::new(), yuv: None, back: None, soft: None, want: vec![], asked: HashMap::new(), frame: 0, scale, interval: 1, base: crate::svg::ID };
+            let mut g = Gfx { nest: 0, lift: 0.0, round: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID)?, dash: ss(D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_DASH)?, dot: ss(D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DOT)?, dc, d2, dw: crate::text::factory()?, dev, swap, ready, free: false, target: None, brush, formats: HashMap::new(), texts: HashMap::new(), geoms: HashMap::new(), bmps: HashMap::new(), films: HashMap::new(), yuv: None, back: None, soft: None, want: vec![], asked: HashMap::new(), frame: 0, scale, interval: 1, base: crate::svg::ID };
             if g.swap.is_some() { g.bind()?; } else {
                 let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: PF, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default() };
                 let b = g.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &p)?;
@@ -147,11 +152,14 @@ impl Gfx {
         Ok(())
     }
     pub fn resize(&mut self, w: u32, h: u32) -> Result<()> {
-        unsafe { self.dc.SetTarget(None); self.target = None; if let Some(s) = &self.swap { s.ResizeBuffers(0, w.max(1), h.max(1), DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?; } self.bind() }
+        unsafe { self.dc.SetTarget(None); self.target = None; if let Some(s) = &self.swap { s.ResizeBuffers(0, w.max(1), h.max(1), DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)?; } self.bind() }
     }
+    /// Можно ли рисовать, не упираясь в очередь кадров
+    pub fn can(&mut self) -> bool { if !self.free { self.free = self.ready.is_none_or(|h| unsafe { windows::Win32::System::Threading::WaitForSingleObject(h, 0) == WAIT_OBJECT_0 }); } self.free }
     pub fn begin(&mut self) { self.frame += 1; self.base = [self.scale, 0.0, 0.0, self.scale, 0.0, 0.0]; unsafe { self.dc.BeginDraw(); self.dc.SetTransform(&mat(self.base)); } }
     pub fn end(&mut self, vsync: bool) -> Result<()> {
-        unsafe { self.dc.EndDraw(None, None)?; if let Some(s) = &self.swap { s.Present(if vsync { self.interval } else { 0 }, DXGI_PRESENT(0)).ok()?; } }
+        { let _p = crate::perf("D2D"); unsafe { self.dc.EndDraw(None, None)?; } } self.free = false; let _p = crate::perf("показ");
+        unsafe { if let Some(s) = &self.swap { s.Present(if vsync { self.interval } else { 0 }, DXGI_PRESENT(0)).ok()?; } }
         // Чистка кэшей: всё, что не рисовалось последние кадры
         if self.frame % 64 == 0 { let f = self.frame; if self.texts.len() > 1200 { self.texts.retain(|_, v| f - v.1 < 32); } if self.geoms.len() > 600 { self.geoms.retain(|_, v| f - v.2 < 32); } }
         let mut tot: usize = self.bmps.values().map(|b| b.size).sum();
@@ -271,6 +279,23 @@ impl Gfx {
             if g.is_some() { self.dc.PopLayer(); } self.unclip();
         } Some(())
     }
+    /// Панель «жидкое стекло»: размытая страница под ней, у нижнего края изображение преломляется, как в толще линзы
+    pub fn glass(&mut self, r: R, blur: f32, tint: Color, a: f32) -> bool {
+        let low = R::new(r.x, r.y, r.w, r.h + 18.0); if self.snap(low).is_none() || self.frost(R::new(r.x, r.y, r.w, r.h), blur, &[0.0; 4]).is_none() { return false; }
+        let (Some((_, [x0, y0, w, h])), Some(b)) = (self.pane(low), self.back.as_ref().map(|b| b.0.clone())) else { return false };
+        self.fill(r, 0.0, tint, a);
+        let m = self.base; let (w, h) = (w as f32, h as f32); let edge = 18.0 * m[3]; let band = (11.0 * m[3]).round(); let top = y0 as f32 + h - edge - band; if h < edge + band { return true; }
+        self.set(crate::svg::ID);
+        for i in 0..band as u32 {
+            // Чем ближе к кромке, тем дальше за неё заглядывает луч
+            let i = i as f32; let t = (i + 1.0) / band; let y = h - edge - band + i + edge * 0.92 * t * t;
+            let (d, s) = (D2D_RECT_F { left: x0 as f32, top: top + i, right: x0 as f32 + w, bottom: top + i + 1.0 }, D2D_RECT_F { left: 0.0, top: y, right: w, bottom: y + 1.0 });
+            unsafe { self.dc.DrawBitmap(&b, Some(&d), (1.0 - a) * 0.85 * t * t, D2D1_INTERPOLATION_MODE_LINEAR, Some(&s), None); }
+        }
+        self.set(m); true
+    }
+    /// Блик по контуру стеклянной детали: ярче сверху, слабее снизу
+    pub fn gloss(&self, r: R, rad: f32, a: f32) { if let Some(b) = self.linear((r.x, r.y), (r.x, r.y + r.h), &[(0.0, 0xffffffff), (0.35, 0xffffff28), (0.75, 0xffffff10), (1.0, 0xffffff90)], a) { self.stroke_with(r, rad, 1.0, &b.into()); } }
     /// Новый кадр видео
     pub fn film(&mut self, id: u64, pic: Arc<Pic>) {
         let now = std::time::Instant::now(); if self.films.len() > 3 { self.films.retain(|k, f| *k == id || f.used.elapsed().as_secs() < 10); }
@@ -300,13 +325,14 @@ impl Gfx {
     pub fn list(&mut self, l: &List, view: R, sy: f32, caret: bool) {
         let root = self.base;
         let tr = |m: M, x: f32, y: f32| crate::svg::mul(m, [1.0, 0.0, 0.0, 1.0, x, y]);
-        self.clip(view);
-        if self.nest == 0 || !l.clear { self.fill(view, 0.0, l.bg, 1.0); }
+        let up = if self.nest == 0 { self.lift } else { 0.0 }; let wide = R::new(view.x, view.y - up, view.w, view.h + up);
+        self.clip(wide);
+        if self.nest == 0 || !l.clear { self.fill(wide, 0.0, l.bg, 1.0); }
         let scroll = tr(root, view.x, view.y - sy);
         let mut cur: (u32, u16, u8) = (0, 0, 0); // клип, слой, вид (0 нет, 1 прямоугольник, 2 слой)
         self.set(scroll);
         for it in &l.items {
-            let o = l.off(it.layer, sy); let (a, b) = (o, o + view.h);
+            let o = l.off(it.layer, sy); let (a, b) = (o - up, o + view.h);
             if it.y1 < a || it.y0 > b { continue; }
             let cr = l.clips[it.clip as usize];
             if cr.0.w <= 0.0 || cr.0.h <= 0.0 { continue; }
@@ -324,7 +350,7 @@ impl Gfx {
             let bend = l.bends.get(it.tf as usize).filter(|_| it.tf > 0); let at = |m: M| if let Some(b) = bend { crate::svg::mul(m, *b) } else { m };
             if let Item::Frame { r, list, sy } = &it.it { let b = at(tr(root, view.x, view.y - o)); let old = std::mem::replace(&mut self.base, b); self.nest += 1; if self.nest < 8 { self.list(list, *r, *sy, caret); } self.nest -= 1; self.base = old; self.set(tr(root, view.x, view.y - o)); continue; }
             // Снимок уже нарисованного Direct2D делает только без обрезки: снимаем её и возвращаем со следующим элементом
-            if let Item::Frost { r, blur, rad } = &it.it { if self.nest == 0 { match cur.2 { 1 => self.unclip(), 2 => unsafe { self.dc.PopLayer() }, _ => {} } self.unclip(); let m = tr(root, view.x, view.y - o); self.set(m); let ok = self.snap(*r).is_some(); self.set(root); self.clip(view); self.set(m); self.clip(cr.0); if ok { self.frost(*r, *blur, rad); } self.unclip(); cur = (u32::MAX, 0, 0); } continue; }
+            if let Item::Frost { r, blur, rad } = &it.it { if self.nest == 0 { match cur.2 { 1 => self.unclip(), 2 => unsafe { self.dc.PopLayer() }, _ => {} } self.unclip(); let m = tr(root, view.x, view.y - o); self.set(m); let ok = self.snap(*r).is_some(); self.set(root); self.clip(wide); self.set(m); self.clip(cr.0); if ok { self.frost(*r, *blur, rad); } self.unclip(); cur = (u32::MAX, 0, 0); } continue; }
             if bend.is_some() { let m = tr(root, view.x, view.y - o); self.set(at(m)); self.item(&it.it, it.alpha, caret); self.set(m); } else { self.item(&it.it, it.alpha, caret); }
         }
         match cur.2 { 1 => self.unclip(), 2 => unsafe { self.dc.PopLayer() }, _ => {} }

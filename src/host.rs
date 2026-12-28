@@ -77,7 +77,7 @@ impl Proc {
     }
     /// Одно сообщение из закрытого процесса; None — такого честный процесс не пришлёт
     fn hear(self: &Arc<Proc>, m: Vec<u8>, ev: &dyn Fn(Ev)) -> Option<()> {
-        if m.first() == Some(&LIST) { let l = self.list(&m[1..])?; ev(Ev::List(l)); return Some(()); }
+        if m.first() == Some(&LIST) { let _p = crate::perf("разбор кадра"); let l = self.list(&m[1..])?; ev(Ev::List(l)); return Some(()); }
         match read::<Up>(&m)? {
             Up::Ev(e) => if let Some(e) = self.check(e) { ev(e); },
             Up::Call(n, c) => {

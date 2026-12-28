@@ -200,10 +200,12 @@ impl<'a> Painter<'a> {
                 let (mut cx, mut cy) = (x + c.x, y + c.y);
                 let mut p = pc;
                 p.alpha *= c.st.opacity;
-                if c.st.positioned() || c.st.opacity < 1.0 || c.st.tr.is_some() {
+                if c.st.positioned() || c.st.opacity < 1.0 || c.st.tr.is_some() || c.st.cut.is_some() {
                     if c.st.pos == Position::Absolute { p.clip = pc.aclip; cx += pc.off.0 - pc.aoff.0; cy += pc.off.1 - pc.aoff.1; p.off = pc.aoff; }
                     if c.st.pos == Position::Fixed { p.clip = 0; p.aclip = 0; p.layer = 1; cx += pc.off.0; cy += pc.off.1; p.off = (0.0, 0.0); p.aoff = p.off; }
                     if c.st.pos == Position::Sticky { self.sticky(b, c, (x, y), &mut cx, &mut cy, &mut p); }
+                    if let Some(k) = &c.st.cut { let e = |i: usize| k.0[i].px(Some(if i % 2 == 0 { c.h } else { c.w })).unwrap_or(0.0); let r = R::new(cx + e(3), cy + e(0), (c.w - e(1) - e(3)).max(0.0), (c.h - e(0) - e(2)).max(0.0));
+                        for own in [true, false] { let at = if own { p.clip } else { p.aclip }; let q = self.list.clips[at as usize].0.intersect(&r); self.list.clips.push((q, k.1)); let n = self.list.clips.len() as u32 - 1; if own { p.clip = n } else { p.aclip = n } } }
                     let z = if c.st.pos == Position::Static { 0 } else { c.st.z.unwrap_or(0) };
                     defs.push(Def { z, node: c.node, b: c, x: cx, y: cy, pc: p });
                 } else { self.decor(c, cx, cy, p); self.content(c, cx, cy, p, defs); }
@@ -446,6 +448,13 @@ impl<'a> Painter<'a> {
                         if radio { let i = bx.inset(b.w * 0.3); self.push(i.y, i.y + i.h, pc, Item::Rect { r: i, c: 0xffffffff, rad: [i.w / 2.0; 4] }); }
                         else { let k = b.w / 13.0; self.push(bx.y, bx.y + bx.h, pc, Item::Path { d: "M3 6.5L5.5 9L10 4".into(), m: [k, 0.0, 0.0, k, bx.x, bx.y], fill: None, stroke: Some(0xffffffff), sw: 1.8, evenodd: false }); }
                     },
+                    Ctl::Range(p, on) => {
+                        // Высокий и узкий ползунок стоит вертикально, внизу наименьшее
+                        let up = b.h > b.w * 1.5; let (len, wide) = if up { (b.h, b.w) } else { (b.w, b.h) }; let d = 16f32.min(len); let at = d / 2.0 + (len - d) * p; let mid = wide / 2.0; let c = if *on { 0x2f6fedff } else { 0x9a9a9aff };
+                        let part = |a: f32, z: f32, t: f32| if up { R::new(x + mid - t / 2.0, y + len - z, t, z - a) } else { R::new(x + a, y + mid - t / 2.0, z - a, t) };
+                        if st.bg & 255 == 0 && st.bgi.is_empty() { for (q, c) in [(part(0.0, len, 4.0), 0x8f8f8f66), (part(0.0, at, 4.0), c)] { self.push(q.y, q.y + q.h, pc, Item::Rect { r: q, c, rad: [2.0; 4] }); } }
+                        let q = part(at - d / 2.0, at + d / 2.0, d); self.push(q.y, q.y + q.h, pc, Item::Rect { r: q, c, rad: [d / 2.0; 4] });
+                    }
                     Ctl::Select(t, _) => {
                         let c = st.color;
                         self.text(&st, t, r.x, r.y + (r.h - asc - desc) / 2.0, c, pc);

@@ -85,7 +85,7 @@ impl Engine {
         // Большой стек только резервируется; память выделяется по мере использования.
         let _ = std::thread::Builder::new().name("engine".into()).stack_size(64 << 20).spawn(move || {
             let e2 = ev.clone();
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || { if let Ok(f) = Fonts::new() { let view = Rc::new(RefCell::new(View::new(f, Env { vw: w, vh: h, dark: o.dark, js: false }))); Run { tx: t2, ev: e2, view, o, vw: w, vh: h, gen: 0, id: 0, doc: None, blocked: 0, referrer: None, hidden: false, stop: s2, eaten: false, moved: None, more: false, clicks: 1, frame, key: None, grab: None, over: None, menu: None, at: (-1.0, -1.0), veil: false, far: false, tidy: None, sign: Default::default() }.run(rx); } }));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || { if let Ok(f) = Fonts::new() { let view = Rc::new(RefCell::new(View::new(f, Env { vw: w, vh: h, dark: o.dark, js: false }))); Run { tx: t2, ev: e2, view, o, vw: w, vh: h, gen: 0, id: 0, doc: None, blocked: 0, referrer: None, hidden: false, stop: s2, eaten: false, thumb: None, moved: None, sized: None, stir: Instant::now(), more: false, clicks: 1, frame, key: None, grab: None, over: None, menu: None, at: (-1.0, -1.0), veil: false, far: false, tidy: None, sign: Default::default() }.run(rx); } }));
             if r.is_err() { ev(Ev::Crashed); }
         });
         Engine { tx, stop, far: None }
@@ -104,7 +104,9 @@ struct Doc {
     anim: u8, workers: HashMap<u32, crate::js::work::Worker>, socks: HashMap<u32, crate::ws::Sock>, kids: Vec<Kid>, fver: u64, near: std::collections::HashSet<Id>, list: Option<Arc<List>>, policy: crate::js::bind::Csp, csp: Vec<String>,
 }
 
-struct Run<F: Fn(Ev) + Send + Sync + 'static> { tx: Sender<Cmd>, ev: Arc<F>, view: Rc<RefCell<View>>, o: Opts, vw: f32, vh: f32, gen: u64, id: u64, doc: Option<Doc>, blocked: u32, referrer: Option<Url>, hidden: bool, stop: Arc<AtomicU8>, eaten: bool, moved: Option<(Mouse, f32, f32, u8)>, more: bool, clicks: u32, frame: Option<Frame>, /// встроенная страница с клавиатурой, с нажатой кнопкой мыши, под курсором, с открытым списком
+struct Run<F: Fn(Ev) + Send + Sync + 'static> { tx: Sender<Cmd>, ev: Arc<F>, view: Rc<RefCell<View>>, o: Opts, vw: f32, vh: f32, gen: u64, id: u64, doc: Option<Doc>, blocked: u32, referrer: Option<Url>, hidden: bool, stop: Arc<AtomicU8>, eaten: bool, /// ползунок range, который сейчас тащат, и его значение до нажатия
+    thumb: Option<(Id, String)>, moved: Option<(Mouse, f32, f32, u8)>, sized: Option<(f32, f32)>, /// когда в последний раз что-то делал человек
+    stir: Instant, more: bool, clicks: u32, frame: Option<Frame>, /// встроенная страница с клавиатурой, с нажатой кнопкой мыши, под курсором, с открытым списком
     key: Option<u32>, grab: Option<u32>, over: Option<u32>, menu: Option<u32>, at: (f32, f32), veil: bool, far: bool, /// когда убрать за затихшей страницей
     tidy: Option<Instant>, /// что уже рассказано о входе: поле с курсором, видно ли поле пароля, отправленное
     sign: (Option<Id>, Option<bool>, Option<(String, String)>) }
@@ -114,7 +116,8 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
         loop {
             let wait = self.wait();
             let c = if wait.is_zero() { match rx.try_recv() { Ok(c) => Some(c), Err(TryRecvError::Empty) => None, Err(_) => return } } else { match rx.recv_timeout(wait) { Ok(c) => Some(c), Err(RecvTimeoutError::Timeout) => None, Err(_) => return } };
-            if let Some(c) = c { if !self.cmd(c) { return; } while let Ok(c) = rx.try_recv() { if !self.cmd(c) { return; } } }
+            // Очередь разбирается не дольше десятка миллисекунд подряд: иначе под потоком событий до рисования дело не дойдёт
+            if let Some(c) = c { let t = Instant::now(); if matches!(c, Cmd::Mouse(..) | Cmd::Scroll(_) | Cmd::Wheel { .. } | Cmd::Resize(..) | Cmd::Press { .. }) { self.stir = t; } if !self.cmd(c) { return; } while t.elapsed() < Duration::from_millis(10) { let Ok(c) = rx.try_recv() else { break }; if !self.cmd(c) { return; } } }
             self.work();
         }
     }
@@ -124,35 +127,38 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
         if !d.shown { return Some(if self.view.borrow().css.pending() > 0 { d.deadline } else if d.page.as_ref().is_some_and(|p| p.stage == 0) { d.deadline.min(d.born + Duration::from_millis(700)) } else { now }); }
         if (d.glide.is_some() || self.sliding()) && !self.hidden { return Some(d.last + Duration::from_millis(12).max(d.cost)); }
         if self.hidden { return (d.anim == 2).then(|| d.last + Duration::from_secs(1)); }
-        let anim = (d.anim > 0).then(|| d.last + Duration::from_millis(if d.anim == 2 { 14 } else { 32 }).max(d.cost * 2)); if !d.dirty { return anim; }
+        let anim = (d.anim > 0).then(|| d.last + if d.anim == 2 { Duration::from_millis(14).max(d.cost * 2) } else { /* бесконечное украшение не должно занимать процессор */ Duration::from_millis(32).max((d.cost * 8).min(Duration::from_millis(120))) }); if !d.dirty { return anim; }
         Some(if d.asap { now } else { let t = d.last + if d.page.is_some() { (d.cost * 2).max(Duration::from_millis(16)) } else { (d.cost * 4).max(Duration::from_millis(60)) }; anim.map_or(t, |a| a.min(t)) })
     }
     fn wait(&self) -> Duration {
-        if self.more || self.moved.is_some() || self.doc.as_ref().is_some_and(|d| !d.rolled.is_empty() && d.page.is_some()) { return Duration::ZERO; }
+        if self.more || self.moved.is_some() || self.sized.is_some() || self.doc.as_ref().is_some_and(|d| !d.rolled.is_empty() && d.page.is_some()) { return Duration::ZERO; }
         let now = Instant::now(); let mut t = self.tidy.unwrap_or(now + Duration::from_secs(3600)); if let Some(x) = self.due() { t = t.min(x); }
         if let Some(d) = &self.doc { if let Some(p) = &d.page { if let Some(x) = p.next_timer() { t = t.min(if self.hidden { x.max(d.frame + Duration::from_secs(1)) } else { x }); } if d.shown && !self.hidden && !p.vm.host.raf.is_empty() { t = t.min(d.frame + Duration::from_millis(16)); } if p.stage < 3 { t = t.min(now + Duration::from_millis(250)); } } if self.waiting() { t = t.min(now + Duration::from_millis(500)); } }
         t.saturating_duration_since(now)
     }
     fn work(&mut self) {
-        self.more = false; self.moves(); self.css();
+        self.more = false; self.fit(); self.moves(); self.css();
         if self.doc.as_ref().is_some_and(|d| d.page.is_some()) {
             let t0 = Instant::now();
-            loop { let (css, rest) = { let Some(d) = &self.doc else { break }; let c = self.view.borrow().css.pending() == 0 || Instant::now() >= d.deadline; (c, c && d.wait_img == 0 && d.shown && (!d.dirty || self.hidden || d.calm)) }; if self.js(|p| p.step(css, rest)) != Some(true) { break; } self.css(); if t0.elapsed() > Duration::from_millis(12) { self.more = true; break; } }
+            loop { let (css, rest) = { let Some(d) = &self.doc else { break }; let c = self.view.borrow().css.pending() == 0 || Instant::now() >= d.deadline; (c, c && d.wait_img == 0 && d.shown && (!d.dirty || self.hidden || d.calm)) }; let _p = crate::perf("шаг"); if self.js(|p| p.step(css, rest)) != Some(true) { break; } self.css(); if t0.elapsed() > Duration::from_millis(12) { self.more = true; break; } }
             let now = Instant::now(); let hidden = self.hidden; let slow = hidden && self.doc.as_ref().is_some_and(|d| now < d.frame + Duration::from_secs(1));
-            if !slow && self.doc.as_ref().and_then(|d| d.page.as_ref()).and_then(|p| p.next_timer()).is_some_and(|t| t <= now) { self.js(|p| p.timers(now)); if hidden { if let Some(d) = &mut self.doc { d.frame = now; } } }
-            if !hidden && self.doc.as_ref().is_some_and(|d| d.shown && now >= d.frame + Duration::from_millis(16) && d.page.as_ref().is_some_and(|p| !p.vm.host.raf.is_empty())) { if let Some(d) = &mut self.doc { d.frame = now; } self.js(|p| p.frame()); }
+            if !slow && self.doc.as_ref().and_then(|d| d.page.as_ref()).and_then(|p| p.next_timer()).is_some_and(|t| t <= now) { { let _p = crate::perf("таймеры"); self.js(|p| p.timers(now)); } if hidden { if let Some(d) = &mut self.doc { d.frame = now; } } }
+            if !hidden && self.doc.as_ref().is_some_and(|d| d.shown && now >= d.frame + Duration::from_millis(16) && d.page.as_ref().is_some_and(|p| !p.vm.host.raf.is_empty())) { if let Some(d) = &mut self.doc { d.frame = now; } { let _p = crate::perf("кадр скрипта"); self.js(|p| p.frame()); } }
             if self.doc.as_mut().is_some_and(|d| std::mem::take(&mut d.scrolled)) { self.js(|p| { p.fire_up(0, "scroll"); p.js("watchers", &[]); }); }
             let l = self.doc.as_mut().map(|d| std::mem::take(&mut d.rolled)).unwrap_or_default(); if !l.is_empty() { self.js(|p| { for n in l { p.fire(n, "scroll"); } p.js("watchers", &[]); }); }
             self.css();
         }
         if self.due().is_some_and(|t| Instant::now() >= t) { if self.hidden && self.doc.as_ref().is_some_and(|d| d.shown) { if let Some(d) = &mut self.doc { let mut v = self.view.borrow_mut(); v.tick(&d.dom); d.anim = v.busy(&d.dom, d.scroll); d.last = Instant::now(); } self.moved_events(); } else { self.render(); } }
         if self.doc.as_ref().is_some_and(|d| d.shown) { self.frames(); self.patience(); }
-        if !self.more && self.tidy.is_none() && self.doc.as_ref().is_some_and(|d| d.shown && d.done && !d.dirty && d.page.as_ref().is_some_and(|p| p.vm.ripe() && p.next_timer().is_none_or(|t| t > Instant::now() + Duration::from_millis(60)) && (self.hidden || p.vm.host.raf.is_empty()))) { self.js(|p| p.vm.gc()); }
-        if !self.more && self.tidy.is_some_and(|t| Instant::now() >= t) { self.tidy = None; self.js(|p| p.vm.tidy()); }
+        if !self.more && self.tidy.is_none() && self.stir.elapsed() > Duration::from_millis(400) && self.doc.as_ref().is_some_and(|d| d.shown && d.done && !d.dirty && d.page.as_ref().is_some_and(|p| p.vm.ripe() && p.next_timer().is_none_or(|t| t > Instant::now() + Duration::from_millis(60)) && (self.hidden || p.vm.host.raf.is_empty()))) { { let _p = crate::perf("уборка"); self.js(|p| p.vm.gc()); } }
+        if !self.more && self.tidy.is_some_and(|t| Instant::now() >= t) { if self.stir.elapsed() < Duration::from_millis(400) { self.tidy = Some(Instant::now() + Duration::from_millis(400)); } else { self.tidy = None; let _p = crate::perf("уборка2"); self.js(|p| p.vm.tidy()); } }
         if let Some(d) = &mut self.doc { if d.shown && (!d.dirty || self.hidden || d.calm) && d.wait_img == 0 && !d.done && self.view.borrow().css.pending() == 0 && d.page.as_ref().is_none_or(|p| p.stage == 3) { d.done = true; self.tidy = Some(Instant::now() + Duration::from_secs(1)); (self.ev)(Ev::Done); self.signs(); } }
     }
     fn cmd(&mut self, c: Cmd) -> bool {
         let Some(c) = self.pass(c) else { return true };
+        // Пока окно тянут за край, размеры приходят чаще, чем страница успевает перестроиться: нужен только последний
+        // Ждать его незачем только вводу; ответы сети, картинки и встроенные страницы подождут
+        if match &c { Cmd::Mouse(k, ..) => matches!(k, Mouse::Down | Mouse::Up), Cmd::Eval(s) => !s.is_empty(), Cmd::Press { .. } | Cmd::Release { .. } | Cmd::Key(_) | Cmd::Click(_) | Cmd::Choose(..) | Cmd::Wheel(..) | Cmd::Roll(..) | Cmd::Pop(..) | Cmd::Hash(_) | Cmd::Fill { .. } | Cmd::Full(_) | Cmd::Show(_) => true, _ => false } { self.fit(); }
         match c {
             Cmd::Kid(g, id, e) => if self.doc.as_ref().is_some_and(|d| d.id == g) { self.kid(id, *e); }, Cmd::Post(p) => self.route(p),
             Cmd::Inner { url, base, html, csp } => { self.gen += 1; (self.ev)(Ev::Loading(url.clone())); let html = if base != url { format!("<base href=\"{}\">{html}", esc(&base.to_string())) } else { html }; self.start(url, html, csp); }
@@ -216,8 +222,8 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
             Cmd::Work(g, n, s) => if let Some(d) = self.doc.as_mut().filter(|d| d.id == g) { if s == "X" { d.workers.remove(&n); } else if d.workers.contains_key(&n) || s.starts_with('E') { self.js(|p| p.told(n, &s)); } },
             Cmd::Media(g, n, t) => self.told(g, n, t), Cmd::Full(on) => if !on { self.js(|p| p.js("unfull", &[])); self.tell(|| Cmd::Full(false)); self.now(); },
             Cmd::Sock(g, n, s) => if let Some(d) = self.doc.as_mut().filter(|d| d.id == g) { if let crate::ws::Say::Close(..) = s { d.socks.remove(&n); } else if let Some(k) = d.socks.get(&n) { k.took(&s); } else { return true; } self.js(|p| p.sock(n, s)); },
-            Cmd::Net(g, n, r) => if self.doc.as_ref().is_some_and(|d| d.id == g) { self.js(|p| p.answer(n, r)); },
-            Cmd::Resize(w, h) => { if (w, h) != (self.vw, self.vh) { self.vw = w; self.vh = h; self.env(); self.js(|p| { p.js("fire", &[crate::js::vm::Value::Null, crate::js::vm::Value::s("resize")]); p.js("watchers", &[]); }); self.now(); } }
+            Cmd::Net(g, n, r) => if self.doc.as_ref().is_some_and(|d| d.id == g) { { let _p = crate::perf("ответ сети"); self.js(|p| p.answer(n, r)); } },
+            Cmd::Resize(w, h) => self.sized = Some((w, h)),
             Cmd::Opts(o) => { if o != self.o { self.tell(|| Cmd::Opts(o.clone())); self.o = o; self.env(); self.now(); } }
             Cmd::Fill { site, node, user, pass } => self.fill(&site, node, &user, &pass),
             Cmd::Click(n) => { if self.doc.as_ref().is_some_and(|d| (n as usize) < d.dom.nodes.len() && !editable(&d.dom, n)) { self.sent(); } self.click(n); self.changed(); }
@@ -226,7 +232,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
             Cmd::Press { vk, key, code, m, rep, act } => { self.moves(); if let Some(Key::Enter) = act { self.sent(); } let ok = self.js(|p| p.key("keydown", &key, &code, vk as u32, m, rep)).unwrap_or(true); self.eaten = !ok; if ok { let edit = self.doc.as_ref().is_some_and(|d| d.focus.is_some()); match act { Some(a) if edit => self.key(a), _ if !edit => (self.ev)(Ev::Unkey(vk, m)), _ => {} } } self.now(); }
             Cmd::Release { vk, key, code, m } => { self.js(|p| p.key("keyup", &key, &code, vk as u32, m, false)); self.changed(); }
             Cmd::Mouse(k @ (Mouse::Move | Mouse::Leave), x, y, _, m, _) => self.moved = Some((k, x, y, m)),
-            Cmd::Mouse(k, x, y, b, m, n) => { self.moves(); if k == Mouse::Up && b == 0 { self.sent(); } if self.mouse(k, x, y, b, m, n) { return true; } if self.frame.is_some() && k == Mouse::Up && self.doc.as_ref().is_some_and(|d| d.page.is_none()) { self.plain(x, y, b, m); return true; } if k == Mouse::Down { self.clicks = n; let h = self.doc.as_ref().and_then(|d| d.dom.chain[0].first().copied()); self.turn(1, h); } else { self.turn(1, None); } let dbl = k == Mouse::Up && self.clicks == 2; let ok = self.js(|p| { let r = p.mouse(if k == Mouse::Down { "down" } else { "up" }, x, y, b, m); if dbl { p.mouse("dbl", x, y, b, m); } r }); if k == Mouse::Down && ok == Some(false) { (self.ev)(Ev::Held); } self.now(); }
+            Cmd::Mouse(k, x, y, b, m, n) => { self.moves(); if k == Mouse::Up && b == 0 { self.sent(); } if self.mouse(k, x, y, b, m, n) { return true; } if self.frame.is_some() && k == Mouse::Up && self.doc.as_ref().is_some_and(|d| d.page.is_none()) { self.plain(x, y, b, m); return true; } if k == Mouse::Down { self.clicks = n; let h = self.doc.as_ref().and_then(|d| d.dom.chain[0].first().copied()); self.turn(1, h); } else { self.turn(1, None); } let dbl = k == Mouse::Up && self.clicks == 2; let ok = self.js(|p| { let r = p.mouse(if k == Mouse::Down { "down" } else { "up" }, x, y, b, m); if dbl { p.mouse("dbl", x, y, b, m); } r }); if k == Mouse::Down && ok == Some(false) { (self.ev)(Ev::Held); } if b == 0 { self.pull(k, x, ok != Some(false), y); } self.now(); }
             Cmd::Scroll(y) => if let Some(d) = &mut self.doc { if d.scroll != y { d.scroll = y; d.anim = self.view.borrow_mut().busy(&d.dom, y); d.scrolled = d.page.as_ref().is_some_and(|p| p.hears(&["scroll"]) || p.watching()); } if d.later.iter().any(|x| x.1 < y + self.vh * 3.0) { let v = self.lazy(vec![]); for u in v { self.picture(u); } } self.near(); self.films(); },
             Cmd::Wheel(n, dx, dy) => if !self.wheel(n, dx, dy) { if let Some(d) = &mut self.doc { if let Some(s) = ((n as usize) < d.dom.nodes.len()).then(|| self.view.borrow_mut().scroller(&d.dom, n)).flatten() { let (x, y) = match d.glide { Some((m, x, y)) if m == n => (x, y), _ => (s[0], s[1]) }; d.glide = Some((n, (x + dx).clamp(0.0, s[2]), (y + dy).clamp(0.0, s[3]))); } } },
             Cmd::Roll(x, y, dx, dy, m) => { self.moves(); let l = self.doc.as_ref().and_then(|d| d.list.clone().map(|l| (l, d.scroll))); let block = l.as_ref().is_some_and(|l| l.0.grabbed(x, y, l.1)); let ok = self.js(|p| p.wheel(x, y, dx, dy, m)).unwrap_or(true);
@@ -242,10 +248,24 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
     }
     fn now(&mut self) { if let Some(d) = &mut self.doc { d.dirty = true; d.asap = true; } }
     fn changed(&mut self) { if self.doc.as_ref().is_some_and(|d| d.dirty) { self.now(); } }
+    /// Последний из накопившихся размеров окна
+    fn fit(&mut self) { if let Some((w, h)) = self.sized.take() { if (w, h) != (self.vw, self.vh) { self.vw = w; self.vh = h; self.env(); self.js(|p| { { let _p = crate::perf("resize"); p.js("fire", &[crate::js::vm::Value::Null, crate::js::vm::Value::s("resize")]); } let _p = crate::perf("наблюдатели"); p.js("watchers", &[]); }); self.now(); } } }
     /// Последнее из накопившихся движений мыши
-    fn moves(&mut self) { if let Some((k, x, y, m)) = self.moved.take() { self.mouse(k, x, y, 0, m, 1); self.over(k == Mouse::Move, x, y); self.js(|p| { p.mouse(if k == Mouse::Move { "move" } else { "leave" }, x, y, 0, m); }); } }
+    fn moves(&mut self) { if let Some((k, x, y, m)) = self.moved.take() { let _p = crate::perf("мышь"); self.mouse(k, x, y, 0, m, 1); self.over(k == Mouse::Move, x, y); self.js(|p| { p.mouse(if k == Mouse::Move { "move" } else { "leave" }, x, y, 0, m); }); if k == Mouse::Move { self.pull(k, x, true, y); } } }
+    /// Ползунок range: нажатие ставит его под курсор, движение тащит
+    fn pull(&mut self, k: Mouse, x: f32, free: bool, y: f32) {
+        let Some(d) = &mut self.doc else { return };
+        if k == Mouse::Up { if let Some((n, old)) = self.thumb.take() { if value(&d.dom, n) != old { self.js(|p| { p.fire_up(n, "change"); }); } } return; }
+        if k == Mouse::Down { self.thumb = d.dom.chain[0].first().copied().filter(|&n| free && d.dom.tag(n) == "input" && d.dom.attr(n, "type").is_some_and(|t| t.eq_ignore_ascii_case("range")) && d.dom.attr(n, "disabled").is_none()).map(|n| (n, value(&d.dom, n))); }
+        let Some(n) = self.thumb.as_ref().map(|t| t.0) else { return }; let Some((r, fixed)) = self.view.borrow_mut().rect(&d.dom, n) else { return };
+        let (a, z, st, was) = d.dom.range(n); let up = r.h > r.w * 1.5; let len = if up { r.h } else { r.w }; let s = 16f32.min(len); let at = if up { r.y + r.h - y - if fixed { 0.0 } else { d.scroll } } else { x - r.x };
+        let p = ((at - s / 2.0) / (len - s).max(1.0)).clamp(0.0, 1.0); let mut v = a + (z - a) * p; if st > 0.0 { v = a + ((v - a) / st).round() * st; if v > z + st * 0.001 { v -= st; } } let v = (v as f64 * 1e5).round() / 1e5;
+        if (v as f32 - was).abs() < 1e-5 && d.dom.attr(n, "value").is_some() { return; } let v = v.to_string(); d.dom.set_attr(n, "value", Some(&v)); self.js(|p| { p.input(n, None, "insertReplacementText"); });
+    }
     /// :hover — узел под курсором и его предки
-    fn over(&mut self, on: bool, x: f32, y: f32) { let Some(d) = &mut self.doc else { return }; let mut v = self.view.borrow_mut(); let n = if on { v.hit(&d.dom, x, y + d.scroll, 0.0, d.scroll) } else { None }; if v.turn(&mut d.dom, 0, n) { d.dirty = true; d.asap = true; } }
+    fn over(&mut self, on: bool, x: f32, y: f32) { let Some(d) = &mut self.doc else { return }; let mut v = self.view.borrow_mut(); let n = if on { v.hit(&d.dom, x, y + d.scroll, 0.0, d.scroll) } else { None };
+        // Курсор перешёл на другой узел, но на вид страницы это не повлияло: рисовать нечего
+        let (ver, laid) = (d.dom.ver, v.laid); if v.turn(&mut d.dom, 0, n) { v.layout(&d.dom); if v.laid == laid && !d.dirty && d.seen == ver { d.seen = d.dom.ver; } else { d.dirty = true; d.asap = true; } } }
     fn turn(&mut self, k: usize, n: Option<Id>) { if let Some(d) = &mut self.doc { if self.view.borrow_mut().turn(&mut d.dom, k, n) { d.dirty = true; } } }
     fn blur(&mut self) -> bool { let Some(d) = &mut self.doc else { return false }; let (had, old) = (d.focus.take().is_some(), d.active.take()); let typed = std::mem::take(&mut d.before); if let Some(n) = old { let v = value(&d.dom, n); self.js(|p| { if had && v != typed { p.fire_up(n, "change"); } p.focus_from(None, Some(n)); }); } had }
     fn env(&mut self) { let Some(d) = &mut self.doc else { return }; self.view.borrow_mut().css.row = self.o.row; self.view.borrow_mut().set_env(Env { vw: self.vw, vh: self.vh, dark: self.o.dark, js: d.page.is_some() || d.dead }, self.o.images); self.view.borrow_mut().css.again = true; d.dirty = true; }
@@ -363,7 +383,7 @@ impl<F: Fn(Ev) + Send + Sync + 'static> Run<F> {
     }
 
     fn render(&mut self) {
-        let t0 = Instant::now(); self.pictures(); let typing = self.keys();
+        let _p = crate::perf("кадр"); let t0 = Instant::now(); self.pictures(); let typing = self.keys();
         let Some(d) = &mut self.doc else { return };
         if let Some((n, x, y)) = d.glide { let mut v = self.view.borrow_mut(); let s = v.scroller(&d.dom, n).unwrap_or([x, y, 0.0, 0.0]); let k = 1.0 - (-(d.last.elapsed().as_secs_f32().min(0.05)) * 17.0).exp(); let (a, b) = (s[0] + (x - s[0]) * k, s[1] + (y - s[1]) * k); let end = (a - x).abs() < 0.5 && (b - y).abs() < 0.5; let ok = v.scroll(&d.dom, n, if end { x } else { a }, if end { y } else { b }); if end || !ok { d.glide = None; } if ok && d.page.is_some() { d.rolled.push(n); } }
         d.dirty = false; d.shown = true; d.asap = false; d.seen = d.dom.ver; d.calm = d.page.as_ref().is_some_and(|p| p.stage >= 2);

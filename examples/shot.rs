@@ -45,6 +45,8 @@ fn main() {
     println!("память {} МБ", aska::js::vm::memory() >> 20);
     let Some(l) = last else { println!("no list"); return };
     println!("первый кадр {:?}, всего {:?}, перерисовок {n}, элементов {}, высота {}", first.unwrap(), t0.elapsed(), l.items.len(), l.h);
+    // ASKA_AT_POINT=x,y — что нарисовано в этой точке, снизу вверх
+    if let Some((x, y)) = std::env::var("ASKA_AT_POINT").ok().and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)))) { for (i, it) in l.items.iter().enumerate() { let s = format!("{:?}", it.it); let r = match &it.it { Item::Rect { r, .. } | Item::Gradient { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::Text { r, .. } | Item::Frost { r, .. } => *r, _ => R::new(0.0, it.y0, w, it.y1 - it.y0) }; if r.has(x, y + l.off(it.layer, sy)) { println!("{i} слой {} клип {} α {} {}", it.layer, it.clip, it.alpha, s.chars().take(260).collect::<String>()); } } }
     let mut g = Gfx::new(None, w as u32, h as u32, 1.0).unwrap(); for (i, p) in films { g.film(i, p); }
     for _ in 0..2 { g.begin(); g.list(&l, R::new(0.0, 0.0, w, h), sy, false); g.end(false).unwrap(); for (i, tw, th) in std::mem::take(&mut g.want) { if let Some(f) = &i.far { (f.0)(tw, th); let t = Instant::now(); while let Ok(v) = rx.recv_timeout(Duration::from_secs(5).saturating_sub(t.elapsed())) { if let Ev::Pix(id, p) = v { if let Some(p) = p { g.upload(id, &p); } if id == i.id { break; } } } continue; } if let Some(p) = i.decode(tw, th) { g.upload(i.id, &p); } } }
     g.save_png(&a[2]).unwrap();

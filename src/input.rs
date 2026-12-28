@@ -23,7 +23,7 @@ impl App {
     pub fn nc_hit(&mut self, x: i32, y: i32) -> u32 {
         let (x, y) = (x as f32 / self.g.scale, y as f32 / self.g.scale);
         if self.menu.is_some() || self.dlg.is_some() { return HTCLIENT; }
-        if y < STRIP && !self.full { match self.pick(x, y) { Hot::None => return HTCAPTION, Hot::Max => return HTMAXBUTTON, _ => {} } }
+        if y < STRIP && !self.full && self.bar > 0.5 { match self.pick(x, y) { Hot::None => return HTCAPTION, Hot::Max => return HTMAXBUTTON, _ => {} } }
         HTCLIENT
     }
     pub fn cursor(&self) -> PCWSTR {
@@ -56,6 +56,7 @@ impl App {
         self.mouse = p;
         let h = self.pick(p.0, p.1);
         if h != self.hover { self.hover = h; self.dirty = true; if let (Hot::Sugg(i), true) = (h, self.menu.is_none()) { self.spick = Some(i); } if let (Hot::Item(_), Some(m)) = (h, &mut self.menu) { m.key = usize::MAX; } }
+        if self.cfg.hide && self.bar_want() != (self.bar > 0.5) { self.dirty = true; }
         // Свет под курсором живёт только на кнопках
         if !matches!(h, Hot::None | Hot::Page | Hot::Shade | Hot::Bar) { self.dirty = true; }
         self.hover_page(p);
@@ -328,7 +329,7 @@ impl App {
     pub fn wheel(&mut self, d: f32, ctrl: bool) {
         if let Some(m) = &mut self.menu { let n = m.items.len().saturating_sub(crate::draw::ROWS); m.skip = (m.skip as i32 - d.signum() as i32 * 2).clamp(0, n as i32) as usize; self.dirty = true; return; }
         if ctrl { self.run(Do::Zoom(if d > 0.0 { 1 } else { -1 })); return; }
-        if self.mouse.1 < STRIP && !self.full && self.tabs.len() > 1 { return; }
+        if self.mouse.1 < STRIP && !self.full && self.bar > 0.5 && self.tabs.len() > 1 { return; }
         self.roll(0.0, -d * 120.0);
     }
     /// Прокрутка колесом: блок под курсором, а если ему некуда ехать — вся страница

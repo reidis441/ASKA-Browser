@@ -45,6 +45,7 @@ button{white-space:inherit}
 button,input[type=submit],input[type=button],input[type=reset]{background-color:#efefef;text-align:center;padding:3px 10px;cursor:pointer}
 input[type=checkbox],input[type=radio]{width:13px;height:13px;padding:0;margin:3px 4px;cursor:pointer}
 input[type=radio]{border-radius:50%}
+input[type=range]{width:129px;height:16px;padding:0;margin:2px;border:0;background-color:transparent;cursor:pointer}
 input[type=hidden]{display:none!important}
 input[type=image]{padding:0;border:0;background-color:transparent}
 select{cursor:pointer;padding-right:22px}
