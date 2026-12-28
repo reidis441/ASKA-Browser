@@ -1,0 +1,20 @@
+<!doctype html><meta charset=utf-8><title>идёт</title><style>
+*,:before,:after,::backdrop{--x:0;--r:0}body{margin:0;font:16px Arial}
+.mid{--x:-50%;position:absolute;left:300px;top:20px;width:200px;height:40px;transform:translate(var(--x),0) rotate(var(--r))}
+.row{display:flex;height:40px;align-items:center;margin-top:80px;width:400px}.sq{aspect-ratio:1;height:100%;flex-shrink:0}.sq svg{width:100%;height:100%}.st{aspect-ratio:1;height:16px;flex-shrink:0}.st svg{width:100%;height:100%}.gr{flex-grow:1}
+.top{position:relative;height:60px}.back{position:absolute;inset:0;z-index:-1;background:#c00}#ctx{position:relative;z-index:0}#sel::selection{color:red}:root{--old:#f00}.va{--bg:var(--old);background:var(--bg)}.va.vb{--bg:#00f}
+</style><div class=mid id=mid></div><div class=row><div class=sq><svg width=256px height=256px viewBox="0 0 256 256"></svg></div><div class=gr>текст</div><div class=st><svg width=256px height=256px viewBox="0 0 256 256"></svg></div></div>
+<div class=row style="margin-top:0;height:24px"><svg id=ic viewBox="0 0 36 36" style="height:100%"></svg><span>х</span></div>
+<div class='va vb' id=vv></div><svg id=sv width=20 height=20><g display=none><rect id=rr display=inline width=20 height=20 /></g></svg><div style='display:inline-flex;height:20px' id=nar><div class=sq></div><i style='display:block;width:15px'></i></div>
+<div id=ctx><div class=top><div class=back id=back></div><p id=txt style="margin:0;height:60px">над фоном</p></div></div><div dir=rtl><b id=rt>а</b></div>
+<script>
+const eq = (a, b, m) => { a = JSON.stringify(a); b = JSON.stringify(b); if (a !== b) throw Error(`${m}: ${a} вместо ${b}`); }, B = s => { const r = document.querySelector(s).getBoundingClientRect(); return [r.x, r.width, r.height].map(Math.round); };
+try {
+  eq(B('#mid'), [200, 200, 40], 'правило с ::backdrop'); eq(getComputedStyle(mid).transform, 'matrix(1, 0, 0, 1, -100, 0)', 'сдвиг в пикселях');
+  eq([B('.sq'), B('.sq svg'), B('.st'), B('.gr').slice(0, 2), B('#ic')], [[0, 40, 40], [0, 40, 40], [384, 16, 16], [40, 344], [0, 24, 24]], 'aspect-ratio в строке');
+  eq(getComputedStyle(vv).backgroundColor, 'rgb(0, 0, 255)', 'переопределённая переменная'); eq(B('#nar').slice(1), [35, 20], 'ширина строки по значку');
+  const r = txt.getBoundingClientRect(); eq(document.elementsFromPoint(5, r.top + 5).slice(0, 2).map(x => x.id), ['txt', 'back'].slice(0, 1).concat(document.elementsFromPoint(5, r.top + 5)[1].id), 'фон под текстом'); eq(document.elementsFromPoint(5, r.top + 5).findIndex(x => x.id === 'back') > 0, true, 'фон ниже');
+  eq([rt.matches(':dir(rtl)'), mid.matches(':dir(rtl)'), mid.matches(':dir(ltr)')], [true, false, true], ':dir'); let bad = 0; for (const s of [':first', ':button', ':horizontal', '::нет', 'a:eq(1)']) try { document.querySelector(s); } catch { bad++; } eq(bad, 5, 'неверные селекторы'); eq(document.querySelectorAll('div::backdrop,::-webkit-scrollbar-thumb:horizontal').length, 0, 'части без узлов');
+  eq([typeof (нетТакого), typeof ((нетТакого))], ['undefined', 'undefined'], 'typeof в скобках'); document.title = 'ГОТОВО';
+} catch (e) { document.title = 'ОШИБКА ' + e.message; }
+</script>

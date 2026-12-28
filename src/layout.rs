@@ -173,7 +173,7 @@ impl<'a> Ctx<'a> {
     fn flow_node(&mut self, c: Id, pst: &Rc<Style>, out: &mut Vec<Flow>) {
         let dom = self.dom;
         match &dom.node(c).data {
-            Data::Text(t) => { let t = Self::transform(t, pst); if !t.is_empty() { out.push(Flow::I(Inl::Text(t.into(), pst.clone(), dom.parent(c).unwrap_or(c)))); } }
+            Data::Text(t) => { let t = Self::transform(t, pst); if !t.is_empty() { out.push(Flow::I(Inl::Text(t.into(), pst.clone(), c))); } }
             Data::Element { tag, .. } => {
                 let Some(st) = self.style(c).cloned() else { return };
                 if st.display == Display::None || st.hidden_clip { return; }
@@ -394,6 +394,7 @@ impl<'a> Ctx<'a> {
         mn += e; mx += e;
         if let (Some(w), false) = (b.st.w.px(None), b.disp == Display::Cell || b.disp == Display::Table) { let w = self.to_border(b, w); mn = w; mx = w; }
         else if let Some(w) = b.st.w.px(None) { let w = self.to_border(b, w); mx = w.max(mn); if b.disp == Display::Table { mn = mn.max(w); } }
+        else if let (Some(r), Some(h), L::Auto, false) = (b.st.ratio, b.st.h.px(None), &b.st.w, b.replaced()) { let v = b.vedge(); let h = self.to_border_h(b, h); mx = if b.st.border_box { h * r } else { (h - v) * r + e }; mn = mn.min(mx); }
         if b.replaced() && matches!(b.st.w, L::Pct(_)) { mn = e; }
         if b.replaced() && matches!(b.st.maxw, L::Pct(_)) { mn = e; }
         if let Some(w) = b.st.maxw.px(None) { let w = self.to_border(b, w); mx = mx.min(w); mn = mn.min(w); }
@@ -402,6 +403,12 @@ impl<'a> Ctx<'a> {
         b.mm = Some((mn, mx));
         (mn, mx)
     }
+    /// Ширина, которую задаёт известная высота: у блока с aspect-ratio, картинки, значка SVG. up — блок растягивается на высоту строки ih
+    fn tied(&mut self, c: &LBox, ih: Option<f32>, up: bool) -> Option<f32> {
+        let cs = &c.st; if !cs.w.is_auto() || !(cs.ratio.is_some() || matches!(c.kind, Kind::Svg(_) | Kind::Image { .. })) { return None; } let (he, ve) = (c.hedge(), c.vedge());
+        let h = cs.h.px(ih).map(|h| self.to_border_h(c, h)).or_else(|| if cs.h.is_auto() && !c.replaced() && up && !cs.m[0].is_auto() && !cs.m[2].is_auto() { ih.map(|h| (h - c.m[0] - c.m[2]).max(0.0)) } else { None })?;
+        Some(if c.replaced() { self.natural(c, None, Some((h - ve).max(0.0))).0 + he } else { let r = cs.ratio.unwrap_or(1.0); if cs.border_box { (h * r).max(he) } else { (h - ve) * r + he } })
+    }
     fn outer_mm(&mut self, c: &mut LBox) -> (f32, f32) { let (a, b) = self.intrinsic(c); let m = c.st.m[1].px(None).unwrap_or(0.0) + c.st.m[3].px(None).unwrap_or(0.0); ((a + m).max(0.0), (b + m).max(0.0)) }
     fn intrinsic_content(&mut self, b: &mut LBox) -> (f32, f32) {
         if b.replaced() { let (w, _) = self.natural(b, None, None); return (w, w); }
@@ -409,9 +416,9 @@ impl<'a> Ctx<'a> {
             Display::Flex | Display::InlineFlex => {
                 let gap = b.st.gap.1.px(None).unwrap_or(0.0);
                 let (mut mn, mut mx, mut k) = (0.0f32, 0.0f32, 0);
-                let col = b.st.fdir_col; let wrap = b.st.fwrap;
+                let col = b.st.fdir_col; let wrap = b.st.fwrap; let ih = if col { None } else { b.st.h.px(None).map(|h| self.to_border_h(b, h) - b.vedge()) }; let ai = b.st.ai;
                 for c in b.ch.iter_mut().filter(|c| !c.st.out_of_flow()) {
-                    let (a, z) = self.outer_mm(c);
+                    let (mut a, mut z) = self.outer_mm(c); if ih.is_some() { let up = !wrap && matches!(if c.st.aself == Al::Auto { ai } else { c.st.aself }, Al::Normal | Al::Stretch); if let Some(t) = self.tied(c, ih, up) { let m = c.st.m[1].px(None).unwrap_or(0.0) + c.st.m[3].px(None).unwrap_or(0.0); (a, z) = (t + m, t + m); } }
                     if col { mn = mn.max(a); mx = mx.max(z); } else { if wrap { mn = mn.max(a) } else { mn += a } mx += z; k += 1; }
                 }
                 if !col && k > 1 { mx += gap * (k - 1) as f32; if !wrap { mn += gap * (k - 1) as f32; } }
@@ -499,7 +506,7 @@ impl<'a> Ctx<'a> {
             Kind::Frame => (300.0, 150.0, None),
             Kind::Box => (0.0, 0.0, None),
         };
-        if ratio.is_none() || st.ratio.is_some() && iw == 0.0 { ratio = st.ratio.or(ratio); }
+        if ratio.is_none() || st.ratio.is_some() && (iw == 0.0 || st.hard) { ratio = st.ratio.or(ratio); }
         match (w, h) { (Some(w), Some(h)) => (w, h), (Some(w), None) => (w, ratio.map(|r| w / r).unwrap_or(ih)), (None, Some(h)) => (ratio.map(|r| h * r).unwrap_or(iw), h), _ => (iw, ih) }
     }
 
@@ -1081,8 +1088,10 @@ impl<'a> Ctx<'a> {
                 if let Some(m) = c.st.minw.px(Some(iw)) { w = w.max(s.to_border(c, m)); }
                 w
             };
-            let base = match basis.px(avail) {
-                Some(v) => cv(self, c, v),
+            // Ширина из высоты: у элемента с пропорциями и у картинки высота может быть известна от строки
+            let tied = if col || !matches!(basis, L::Auto) { None } else { let up = align(c) == Al::Stretch && !st.fwrap; self.tied(c, ih, up) };
+            let base = match basis.px(avail).map(|v| cv(self, c, v)).or(tied) {
+                Some(v) => v,
                 None => if col { let w = cross_w(self, c); let r = c.replaced(); self.layout(c, iw, ih, if r && c.st.w.is_auto() { None } else { Some(w) }, None, None); if c.st.h.px(ih).is_some() && matches!(cs.basis, L::Pct(_)) { c.natural_h } else { c.h } } else { let (a, z) = self.intrinsic(c); self.edges(c, iw); if matches!(basis, L::MinC) { a } else { z } },
             };
             let mn = if col { &cs.minh } else { &cs.minw };
@@ -1090,7 +1099,7 @@ impl<'a> Ctx<'a> {
                 Some(v) => cv(self, c, v),
                 None => if cs.clips() { if col { ve } else { he } } else if col {
                     if basis.px(avail).is_some() { let w = cross_w(self, c); self.layout(c, iw, ih, Some(w), None, None); let nh = c.natural_h; match cs.h.px(ih) { Some(h) => nh.min(self.to_border_h(c, h)), None => nh } } else if c.replaced() { ve } else { base }
-                } else { let m = if !c.replaced() && cs.w.px(None).is_some() && !matches!(c.disp, Display::Table | Display::InlineTable) { self.edges(c, 0.0); self.intrinsic_content(c).0 + c.hedge() } else { self.intrinsic(c).0 }; self.edges(c, iw); match cs.w.px(avail) { Some(w) => m.min(self.to_border(c, w)), None => m } },
+                } else { let m = if !c.replaced() && cs.w.px(None).is_some() && !matches!(c.disp, Display::Table | Display::InlineTable) { self.edges(c, 0.0); self.intrinsic_content(c).0 + c.hedge() } else { self.intrinsic(c).0 }; self.edges(c, iw); match cs.w.px(avail) { Some(w) => m.min(self.to_border(c, w)), None => tied.map_or(m, |t| m.min(t)) } },
             };
             let max = (if col { &cs.maxh } else { &cs.maxw }).px(avail).map(|v| cv(self, c, v)).unwrap_or(f32::INFINITY);
             let main = base.min(max).max(min);

@@ -1,6 +1,6 @@
 //! HTTP-клиент поверх WinHTTP: TLS, прокси и HTTP/2 берёт ОС, политика безопасности — наша.
-use crate::url::Url;
-use std::collections::HashMap;
+use crate::{cache::{self, Kept}, url::Url};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -57,7 +57,8 @@ pub struct Req { pub url: Url, pub post: Option<(String, Vec<u8>)>, pub referrer
     pub top: Option<Url>, /// чужая страница, внутри которой открыта эта (iframe)
     pub outer: Option<Url>, pub accept: &'static str, pub range: Option<u64>, /// последний нужный байт
     pub until: Option<u64>, pub if_range: Option<String>, pub dl: bool, pub allow_http: bool, /// запрос скрипта: свой метод и заголовки
-    pub x: Option<Box<Own>> }
+    pub x: Option<Box<Own>>, /// файл уже есть в кэше: прислать, только если изменился
+    pub ask: Option<(&'static str, String)> }
 #[derive(Clone, Default, Debug)]
 pub struct Own { pub method: String, pub headers: Vec<(String, String)>, pub body: Vec<u8>, pub origin: Option<String>, pub cookies: bool, /// переход на WebSocket
     pub ws: bool }
@@ -75,7 +76,7 @@ impl Resp {
     pub fn read_all(&mut self, max: usize) -> std::result::Result<Vec<u8>, NetErr> {
         let mut v = Vec::with_capacity(self.header("content-length").and_then(|l| l.parse().ok()).unwrap_or(0usize).min(max).min(8 << 20));
         let mut buf = vec![0u8; 64 << 10];
-        loop { let n = self.read(&mut buf)?; if n == 0 { return Ok(v); } if v.len() + n > max { return Err(NetErr::TooBig); } v.extend_from_slice(&buf[..n]); }
+        let t = tick(); loop { let n = self.read(&mut buf)?; if n == 0 { if tick() - t > 40 && crate::perf("").is_some() { println!("ТЕЛО {} мс {} {} {}", tick() - t, tick(), v.len(), self.url.path.chars().rev().take(30).collect::<String>().chars().rev().collect::<String>()); } return Ok(v); } if v.len() + n > max { return Err(NetErr::TooBig); } v.extend_from_slice(&buf[..n]); }
     }
 }
 
@@ -128,7 +129,13 @@ pub fn open(rq: &Req) -> std::result::Result<Resp, NetErr> {
 /// Страница, открытая по HTTP с согласия пользователя, берёт свои файлы так же
 fn same_http(rq: &Req, u: &Url) -> bool { rq.top.as_ref().is_some_and(|t| t.scheme == "http" && t.host == u.host) }
 
+/// Время с запуска, мс — для разбора загрузки (ASKA_PERF)
+pub fn tick() -> u128 { static T: OnceLock<Instant> = OnceLock::new(); T.get_or_init(Instant::now).elapsed().as_millis() }
 fn once(rq: &Req, u: &Url, post: &Option<(String, Vec<u8>)>) -> std::result::Result<Resp, NetErr> {
+    let t = tick(); let r = ask(rq, u, post);
+    if crate::perf("").is_some() { println!("СЕТЬ {t} {} {} {}{}", tick(), r.as_ref().map_or(0, |r| r.status), u.host, u.path_query().chars().take(70).collect::<String>()); } r
+}
+fn ask(rq: &Req, u: &Url, post: &Option<(String, Vec<u8>)>) -> std::result::Result<Resp, NetErr> {
     unsafe {
         let s = session(rq.dl);
         let last = || neterr(Error::from_win32());
@@ -149,6 +156,7 @@ fn once(rq: &Req, u: &Url, post: &Option<(String, Vec<u8>)>) -> std::result::Res
         // Сторонние cookies не отправляются; межсайтовый POST идёт без cookies (защита от CSRF).
         let use_cookies = !third && !(post.is_some() && cross) && rq.x.as_ref().map(|x| x.cookies).unwrap_or(true);
         if use_cookies { let c = cookies(u); if !c.is_empty() { h += &format!("Cookie: {c}\r\n"); } }
+        if let Some((k, v)) = rq.ask.as_ref().filter(|a| !a.1.contains(['\r', '\n'])) { h += &format!("{k}: {v}\r\n"); }
         if let Some(p) = rq.range { h += &format!("Range: bytes={p}-{}\r\n", rq.until.map(|u| u.to_string()).unwrap_or_default()); if let Some(e) = &rq.if_range { h += &format!("If-Range: {e}\r\n"); } }
         if let Some((t, _)) = post { h += &format!("Content-Type: {t}\r\n"); if let Some(rf) = &rq.referrer { if rf.is_web() { h += &format!("Origin: {}://{}\r\n", rf.scheme, rf.host); } } }
         if let Some(x) = &rq.x { if let Some(o) = &x.origin { h += &format!("Origin: {o}\r\n"); } for (k, v) in &x.headers { if k == "accept" { let i = h.find("\r\n").unwrap(); h.replace_range(..i, &format!("Accept: {v}")); } else { h += &format!("{k}: {v}\r\n"); } } let _ = WinHttpSetTimeouts(r.0, 10_000, 10_000, 30_000, 60_000); }
@@ -236,7 +244,7 @@ fn put_cookie(u: &Url, s: &str, doc: bool) {
     j.retain(|x| !(x.name == c.name && x.domain == c.domain && x.path == c.path));
     if c.val.len() < 8192 && c.exp.map(|e| e > SystemTime::now()).unwrap_or(true) { j.push(c); if j.len() > 3000 { j.remove(0); } }
 }
-fn http_date(s: &str) -> Option<SystemTime> {
+pub fn http_date(s: &str) -> Option<SystemTime> {
     let t: Vec<&str> = s.split([' ', '-', ',']).filter(|x| !x.is_empty()).collect();
     let d: i64 = t.get(1)?.parse().ok()?;
     let m = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| t[2].to_ascii_lowercase().starts_with(m))? as i64 + 1;
@@ -251,13 +259,9 @@ fn http_date(s: &str) -> Option<SystemTime> {
     if s < 0 { Some(SystemTime::UNIX_EPOCH) } else { SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(s as u64)) }
 }
 
-// ---------- Кэш подресурсов в памяти ----------
+// ---------- Файлы страниц ----------
 
 pub type Body = std::sync::Arc<(Url, Vec<(String, String)>, Vec<u8>)>;
-struct Cache { m: HashMap<String, (Body, Instant)>, size: usize }
-const CACHE: usize = 16 << 20;
-fn cache() -> &'static Mutex<Cache> { static C: OnceLock<Mutex<Cache>> = OnceLock::new(); C.get_or_init(|| Mutex::new(Cache { m: HashMap::new(), size: 0 })) }
-pub fn clear_cache() { let mut c = cache().lock().unwrap(); c.m.clear(); c.size = 0; }
 
 /// Подресурс страницы: CSS или картинка.
 /// Кусок видео или звука. Сервер без Range отдаёт файл целиком — до 64 МБ
@@ -271,22 +275,17 @@ pub fn part(rq: &Req, from: u64, len: u32, cors: bool) -> std::result::Result<cr
 }
 pub fn sub(rq: &Req, max: usize) -> std::result::Result<Body, NetErr> {
     if let Some(g) = crate::guest::get() { return g.sub(rq, max); }
-    // Ключ включает сайт верхнего уровня: иначе по кэшу можно узнать, где вы были.
-    let key = format!("{} {} {}", rq.outer.as_ref().map(|t| t.site()).unwrap_or_default(), rq.top.as_ref().map(|t| t.site()).unwrap_or_default(), rq.url.without_fragment());
-    if let Some((b, t)) = cache().lock().unwrap().m.get_mut(&key) { *t = Instant::now(); return Ok(b.clone()); }
-    let mut r = open(rq)?;
+    let key = key(rq, ""); let hit = cache::get(&key); if let Some(k) = hit.as_ref().filter(|k| k.fresh()) { return Ok(k.body.clone()); }
+    let mut r = open(&Req { ask: hit.as_ref().and_then(|k| cache::ask(&k.body.1)), ..rq.clone() })?;
+    if let (304, Some(k)) = (r.status, &hit) { return Ok(cache::renew(key, k, &r.headers).body); }
     if r.status >= 400 { return Err(NetErr::Other(format!("HTTP {}", r.status))); }
-    let b = r.read_all(max)?;
-    let nostore = r.header("cache-control").map(|c| c.contains("no-store")).unwrap_or(false);
+    let b = r.read_all(max)?; let life = if r.status == 200 { cache::life(&r.headers) } else { None };
     let v: Body = std::sync::Arc::new((r.url.clone(), std::mem::take(&mut r.headers), b));
-    if !nostore && v.2.len() < CACHE / 4 {
-        let mut c = cache().lock().unwrap();
-        c.size += v.2.len();
-        c.m.insert(key, (v.clone(), Instant::now()));
-        while c.size > CACHE { let k = match c.m.iter().min_by_key(|x| x.1 .1) { Some(k) => k.0.clone(), None => break }; if let Some(x) = c.m.remove(&k) { c.size = c.size.saturating_sub(x.0 .2.len()); } }
-    }
+    if let Some(life) = life { cache::put(key, Kept { body: v.clone(), at: crate::store::now(), life }); }
     Ok(v)
 }
+/// Имя файла в кэше: сайт вкладки, сайт страницы, условия запроса, адрес
+fn key(rq: &Req, how: &str) -> String { let s = |u: &Option<Url>| u.as_ref().map(|t| t.site()).unwrap_or_default(); format!("{} {} {how} {}", if rq.outer.is_some() { s(&rq.outer) } else { s(&rq.top) }, s(&rq.top), rq.url.without_fragment()) }
 
 // ---------- Запросы скриптов ----------
 
@@ -317,7 +316,12 @@ pub fn fetch(f: &Fetch, max: usize) -> std::result::Result<Fetched, NetErr> {
         let mut rq = Req { url: url.clone(), referrer: Some(f.page.clone()), top: Some(f.page.clone()), outer: f.outer.clone(), ..Default::default() };
         if cors { preflight(&rq, &method, &head, &from, creds)?; }
         rq.x = Some(Box::new(Own { method: method.clone(), headers: head.clone(), body: body.clone(), origin: (cors || !matches!(method.as_str(), "GET" | "HEAD")).then(|| from.clone()), cookies: creds, ws: false }));
-        let mut r = once(&rq, &url, &None)?;
+        // Шрифты и картинки, которые сам браузер берёт для страницы, живут в кэше
+        let key = (method == "GET" && body.is_empty() && f.mode == 0 && head.len() == 1 && head[0].0 == "accept" && (head[0].1.starts_with("image/") || head[0].1.starts_with("font/"))).then(|| key(&rq, &format!("cors:{creds}:{from}")));
+        let hit = key.as_deref().and_then(cache::get); let good = |k: &Kept| !cors || granted(&k.body.1, &from, creds); let ready = |k: Kept| Fetched { status: 200, url: url.clone(), headers: k.body.1.iter().filter(|x| x.0 == "content-type").cloned().collect(), body: k.body.2.clone(), opaque: false };
+        if let Some(k) = hit.as_ref().filter(|k| k.fresh() && good(k)) { return Ok(ready(k.clone())); }
+        rq.ask = hit.as_ref().and_then(|k| cache::ask(&k.body.1)); let mut r = once(&rq, &url, &None)?;
+        if let (304, Some(k), Some(key)) = (r.status, &hit, &key) { let k = cache::renew(key.clone(), k, &r.headers); return if good(&k) { Ok(ready(k)) } else { Err(NetErr::Blocked) }; }
         if cors && !granted(&r.headers, &from, creds) { return Err(NetErr::Blocked); }
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) { if let Some(n) = r.header("location").and_then(|l| url.join(l)) {
             match f.redirect { 1 => return Err(NetErr::Blocked), 2 => return Ok(Fetched { status: 0, url: f.url.clone(), headers: vec![], body: vec![], opaque: true }), _ => {} }
@@ -325,7 +329,7 @@ pub fn fetch(f: &Fetch, max: usize) -> std::result::Result<Fetched, NetErr> {
             if origin(&n) != origin(&url) { head.retain(|h| h.0 != "authorization"); if cross { from = "null".into(); } } url = n; continue;
         } }
         if cross && f.mode == 1 { return Ok(Fetched { status: 0, url, headers: vec![], body: vec![], opaque: true }); }
-        let b = r.read_all(max)?; let mut h = std::mem::take(&mut r.headers); let expose: Vec<String> = h.iter().filter(|x| x.0 == "access-control-expose-headers").flat_map(|x| x.1.split(',').map(|s| s.trim().to_ascii_lowercase()).collect::<Vec<_>>()).collect(); let star = !creds && expose.iter().any(|x| x == "*");
+        let b = r.read_all(max)?; let mut h = std::mem::take(&mut r.headers); if let (200, Some(key), Some(life)) = (r.status, key, cache::life(&h)) { cache::put(key, Kept { body: std::sync::Arc::new((url.clone(), h.clone(), b.clone())), at: crate::store::now(), life }); } let expose: Vec<String> = h.iter().filter(|x| x.0 == "access-control-expose-headers").flat_map(|x| x.1.split(',').map(|s| s.trim().to_ascii_lowercase()).collect::<Vec<_>>()).collect(); let star = !creds && expose.iter().any(|x| x == "*");
         h.retain(|(k, _)| k != "set-cookie" && k != "set-cookie2" && (!cors || star || matches!(k.as_str(), "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma") || expose.contains(k)));
         return Ok(Fetched { status: r.status, url, headers: h, body: b, opaque: false });
     }
@@ -345,21 +349,59 @@ fn preflight(rq: &Req, method: &str, head: &[(String, String)], from: &str, cred
 // ---------- Пул потоков ----------
 
 type Job = Box<dyn FnOnce() + Send>;
-pub fn spawn(f: impl FnOnce() + Send + 'static) {
-    use std::sync::mpsc::*;
-    static P: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
-    let tx = P.get_or_init(|| {
-        let (tx, rx) = channel::<Job>();
-        let rx = std::sync::Arc::new(Mutex::new(rx));
-        for _ in 0..14 { let rx = rx.clone(); let _ = std::thread::Builder::new().name("net".into()).stack_size(512 << 10).spawn(move || loop { let j = { rx.lock().unwrap().recv() }; match j { Ok(j) => { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)); } Err(_) => return } }); }
-        Mutex::new(tx)
-    });
-    let _ = tx.lock().unwrap().send(Box::new(f));
+/// Потоков столько, сколько запросов ждут ответа: они почти всё время спят, а лишние через 20 секунд исчезают
+const MOST: usize = 96;
+/// Картинок сразу: пока едут скрипты и стили — немного, чтобы не отнимать у них канал
+const FEW: usize = 6;
+const MANY: usize = 40;
+#[derive(Default)]
+struct Pool { q: VecDeque<(bool, Job)>, low: VecDeque<Job>, idle: usize, total: usize, hot: usize, pics: usize }
+impl Pool {
+    fn room(&self) -> usize { (if self.hot > 0 { FEW } else { MANY }).saturating_sub(self.pics).min(self.low.len()) }
+    fn grow(&mut self) { let want = self.q.len() + self.room(); let mut n = want.saturating_sub(self.idle).min(MOST - self.total); while n > 0 { n -= 1; if std::thread::Builder::new().name("net".into()).stack_size(512 << 10).spawn(work).is_err() { break; } self.total += 1; } if want > 0 { BELL.notify_all(); } }
 }
+static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
+static BELL: std::sync::Condvar = std::sync::Condvar::new();
+fn pool() -> std::sync::MutexGuard<'static, Pool> { POOL.get_or_init(Default::default).lock().unwrap() }
+fn work() {
+    let mut p = pool(); loop {
+        let (kind, j) = if let Some((hot, j)) = p.q.pop_front() { (hot as u8, j) } else if p.room() > 0 { p.pics += 1; (2, p.low.pop_front().unwrap()) } else {
+            p.idle += 1; let (g, t) = BELL.wait_timeout(p, Duration::from_secs(20)).unwrap(); p = g; p.idle -= 1; if t.timed_out() && p.q.is_empty() && p.room() == 0 && p.total > 4 { p.total -= 1; return; } continue; };
+        drop(p); let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)); p = pool();
+        match kind { 1 => { p.hot -= 1; if p.hot == 0 { p.grow(); } } 2 => p.pics -= 1, _ => {} }
+    }
+}
+/// Работа в стороне: запрос к серверу, разбор картинки
+pub fn spawn(f: impl FnOnce() + Send + 'static) { let mut p = pool(); p.q.push_back((false, Box::new(f))); p.grow(); }
+/// Скрипты и стили: без них страницу не показать
+pub fn urgent(f: impl FnOnce() + Send + 'static) { let mut p = pool(); p.hot += 1; p.q.push_back((true, Box::new(f))); p.grow(); }
+/// Картинки: уступают дорогу остальному
+pub fn lazy(f: impl FnOnce() + Send + 'static) { let mut p = pool(); p.low.push_back(Box::new(f)); p.grow(); }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn queue_keeps_order_of_need() {
+        use std::sync::{atomic::AtomicUsize, mpsc::channel, Arc}; let (go, wait) = channel::<()>(); let (tx, rx) = channel(); let up = Arc::new(AtomicUsize::new(0)); let open = Arc::new(AtomicBool::new(false));
+        let hold = |o: &Arc<AtomicBool>| { let o = o.clone(); move || while !o.load(Relaxed) { std::thread::sleep(Duration::from_millis(5)); } }; let soon = |f: &dyn Fn() -> bool| { let t = Instant::now(); while !f() { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(5)); } };
+        urgent(move || { let _ = wait.recv(); }); for _ in 0..30 { let (u, h) = (up.clone(), hold(&open)); lazy(move || { u.fetch_add(1, Relaxed); h(); u.fetch_add(100, Relaxed); }); }
+        std::thread::sleep(Duration::from_millis(100)); assert!(up.load(Relaxed) <= FEW);
+        // Сорок занятых потоков не задерживают новый запрос; скрипт загружен — картинки идут все сразу
+        for _ in 0..40 { spawn(hold(&open)); } spawn(move || { let _ = tx.send(1); }); assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(1));
+        go.send(()).unwrap(); soon(&|| up.load(Relaxed) > 2 * FEW); open.store(true, Relaxed); soon(&|| up.load(Relaxed) == 3030);
+    }
+    #[test] fn cached_files_are_asked_again() {
+        use std::io::{Read, Write}; let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let port = l.local_addr().unwrap().port(); let seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new())); let log = seen.clone();
+        std::thread::spawn(move || for s in l.incoming() { let Ok(mut s) = s else { return }; let mut b = vec![]; let mut c = [0u8; 1024]; while !b.windows(4).any(|w| w == b"\r\n\r\n") { match s.read(&mut c) { Ok(n) if n > 0 => b.extend(&c[..n]), _ => break } }
+            let t = String::from_utf8_lossy(&b).to_string(); let path = t.split(' ').nth(1).unwrap_or("").to_string(); let same = t.to_ascii_lowercase().contains("if-none-match: \"v1\""); log.lock().unwrap().push(format!("{path}{}", if same { " прежний?" } else { "" }));
+            let head = match path.as_str() { "/long" => "Cache-Control: max-age=900\r\n", "/never" => "Cache-Control: no-store\r\n", _ => "Cache-Control: no-cache\r\nETag: \"v1\"\r\n" };
+            let _ = s.write_all(if same { format!("HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n") } else { format!("HTTP/1.1 200 OK\r\nContent-Type: text/css\r\n{head}Content-Length: 4\r\nConnection: close\r\n\r\nфя") }.as_bytes()); });
+        let at = |p: &str| Url::parse(&format!("http://127.0.0.1:{port}{p}")).unwrap(); let get = |p: &str, top: &str| sub(&Req { url: at(p), top: Some(Url::parse(top).unwrap()), ..Default::default() }, 100).unwrap().2.clone();
+        let home = at("/").to_string(); for p in ["/long", "/long", "/never", "/never", "/check"] { assert_eq!(get(p, &home), "фя".as_bytes()); }
+        // Пять секунд прошло: сервер отвечает «не изменился», содержимое берётся из кэша. Другой сайт чужого кэша не видит
+        let k = key(&Req { url: at("/check"), top: Some(at("/")), ..Default::default() }, ""); let mut old = cache::get(&k).unwrap(); old.at -= 60; cache::put(k, old); assert_eq!(get("/check", &home), "фя".as_bytes()); get("/long", "http://localhost/");
+        assert_eq!(*seen.lock().unwrap(), ["/long", "/never", "/never", "/check", "/check прежний?", "/long"]);
+    }
     #[test] fn cookie_rules() {
         let u = Url::parse("https://a.shop.com/x/y").unwrap();
         set_cookie(&u, "s=1; Path=/; Secure"); set_cookie(&u, "t=2; Domain=shop.com; Path=/"); set_cookie(&u, "evil=1; Domain=com"); set_cookie(&u, "o=1; Domain=other.com"); set_cookie(&u, "__Host-z=1; Domain=shop.com; Path=/; Secure");

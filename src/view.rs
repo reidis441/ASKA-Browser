@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
+mod edit;
+pub use edit::{Align, Pick};
 
 /// Файл стилей: None — ещё грузится, Some(None) — не загрузился
 type File = Option<Option<Rc<Sheet>>>;
@@ -64,7 +66,8 @@ pub struct View {
     /// Прокрутка вложенных блоков
     pub motions: Motions, anew: bool, /// таблицы теневых деревьев и какой набор у какого корня
     sets: Vec<Vec<Rc<Sheet>>>, of: HashMap<Id, usize>, pub scrolls: HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, crate::canvas::Canvas>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>, pub media: Media, /// чужие картинки, взятые по правилам CORS: их пиксели скрипту можно читать
-    pub cors: HashSet<String>,
+    pub cors: HashSet<String>, /// выделение, заданное скриптом или правкой текста: начало и конец
+    pub chosen: Option<((Id, u32), (Id, u32))>,
 }
 /// Узлы, внутри которых с прошлой вёрстки не менялись ни стили, ни содержимое
 fn untouched(d: &Dom, a: &Styles, b: &Styles, wet: &std::collections::HashSet<Id>) -> Vec<bool> {
@@ -74,8 +77,8 @@ fn untouched(d: &Dom, a: &Styles, b: &Styles, wet: &std::collections::HashSet<Id
     let mut ok = vec![true; d.nodes.len()]; for n in l { let mut x = Some(n); while let Some(i) = x { let Some(o) = ok.get_mut(i as usize) else { break }; if !std::mem::replace(o, false) { break; } x = d.up(i); } } ok
 }
 impl View {
-    pub fn new(fonts: Fonts, env: Env) -> View { View { fonts, env, show: true, base: Url::default(), cors: HashSet::new(), images: HashMap::new(), data: HashMap::new(), want: vec![], css: Css::default(), sheets: vec![], ver: 1, sver: 1, laid: 1, shift: 0, fit: vec![], styler: None, styles: None, boxes: None, prev: None, last: None, dyed: HashSet::new(), swap: vec![], rects: HashMap::new(), sizes: HashMap::new(), fixed: Default::default(), hits: vec![], hver: (0, 0), sticks: vec![], motions: Motions::default(), anew: true, sets: vec![], of: HashMap::new(), scrolls: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), media: HashMap::new() } }
-    pub fn reset(&mut self, base: Url) { self.base = base; self.shift = 0; self.images.clear(); self.data.clear(); self.scrolls.clear(); self.canvas.clear(); self.media.clear(); self.cors.clear(); self.frames.clear(); self.want.clear(); self.sheets.clear(); self.motions.clear(); self.sets.clear(); self.of.clear(); self.fonts.web = Default::default(); self.fonts.renew(); self.css = Css { again: true, ..Default::default() }; self.styler = None; self.touch(); }
+    pub fn new(fonts: Fonts, env: Env) -> View { View { chosen: None, fonts, env, show: true, base: Url::default(), cors: HashSet::new(), images: HashMap::new(), data: HashMap::new(), want: vec![], css: Css::default(), sheets: vec![], ver: 1, sver: 1, laid: 1, shift: 0, fit: vec![], styler: None, styles: None, boxes: None, prev: None, last: None, dyed: HashSet::new(), swap: vec![], rects: HashMap::new(), sizes: HashMap::new(), fixed: Default::default(), hits: vec![], hver: (0, 0), sticks: vec![], motions: Motions::default(), anew: true, sets: vec![], of: HashMap::new(), scrolls: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), media: HashMap::new() } }
+    pub fn reset(&mut self, base: Url) { self.base = base; self.shift = 0; self.images.clear(); self.data.clear(); self.scrolls.clear(); self.chosen = None; self.canvas.clear(); self.media.clear(); self.cors.clear(); self.frames.clear(); self.want.clear(); self.sheets.clear(); self.motions.clear(); self.sets.clear(); self.of.clear(); self.fonts.web = Default::default(); self.fonts.renew(); self.css = Css { again: true, ..Default::default() }; self.styler = None; self.touch(); }
     /// Изменились картинки или размеры — вёрстка устарела
     pub fn touch(&mut self) { self.sver += 1; self.styles = None; self.fit.clear(); self.swap.clear(); self.relay(); }
     /// Стили прежние, вёрстка — новая
@@ -191,16 +194,17 @@ impl View {
     fn measure(&mut self, d: &Dom) {
         self.layout(d); if !self.rects.is_empty() { return; } let _p = crate::perf("рамки");
         fn add(m: &mut HashMap<Id, R>, n: Id, r: R) { m.entry(n).and_modify(|o| { let (x, y) = (o.x.min(r.x), o.y.min(r.y)); *o = R { x, y, w: (o.x + o.w).max(r.x + r.w) - x, h: (o.y + o.h).max(r.y + r.h) - y }; }).or_insert(r); }
-        fn walk(b: &LBox, x: f32, y: f32, fx: bool, m: &mut HashMap<Id, R>, z: &mut HashMap<Id, [f32; 4]>, fs: &mut std::collections::HashSet<Id>, sc: &HashMap<Id, (f32, f32)>, mut off: (f32, f32), mut aoff: (f32, f32), tm: Option<crate::svg::M>) {
+        #[allow(clippy::too_many_arguments)]
+        fn walk(dm: &Dom, b: &LBox, x: f32, y: f32, fx: bool, m: &mut HashMap<Id, R>, z: &mut HashMap<Id, [f32; 4]>, fs: &mut std::collections::HashSet<Id>, sc: &HashMap<Id, (f32, f32)>, mut off: (f32, f32), mut aoff: (f32, f32), tm: Option<crate::svg::M>) {
             let tm = match (tm, bend(b, x, y)) { (Some(a), Some(b)) => Some(crate::svg::mul(a, b)), (a, b) => a.or(b) }; let see = |r: R| match tm { Some(m) => r.bent(m), None => r };
             let fx = fx || b.st.pos == Position::Fixed;
             if b.node != NONE && !b.anon { add(m, b.node, see(R::new(x, y, b.w, b.h))); z.entry(b.node).or_insert(b.b); if fx { fs.insert(b.node); } }
             let (mut x, mut y) = (x, y); if b.node != NONE && !b.anon { if let Some(p) = sc.get(&b.node) { x -= p.0; y -= p.1; off = (off.0 + p.0, off.1 + p.1); } }
             if b.st.positioned() || b.st.tr.is_some() { aoff = off; }
-            for f in &b.frags { match f { Frag::Text { x: a, y: c, w, h, node, .. } | Frag::Bg { x: a, y: c, w, h, node, .. } => if *node != NONE && *node != b.node { add(m, *node, see(R::new(x + a, y + c, *w, *h))); if fx { fs.insert(*node); } } } }
-            for c in &b.ch { let (d, o) = match c.st.pos { Position::Absolute => ((off.0 - aoff.0, off.1 - aoff.1), aoff), Position::Fixed => (off, (0.0, 0.0)), _ => ((0.0, 0.0), off) }; walk(c, x + c.x + d.0, y + c.y + d.1, fx, m, z, fs, sc, o, aoff, tm); }
+            for f in &b.frags { match f { Frag::Text { x: a, y: c, w, h, node, .. } | Frag::Bg { x: a, y: c, w, h, node, .. } => { let node = if *node != NONE && !dm.is_element(*node) { dm.parent(*node).unwrap_or(*node) } else { *node }; if node != NONE && node != b.node { add(m, node, see(R::new(x + a, y + c, *w, *h))); if fx { fs.insert(node); } } } } }
+            for c in &b.ch { let (d, o) = match c.st.pos { Position::Absolute => ((off.0 - aoff.0, off.1 - aoff.1), aoff), Position::Fixed => (off, (0.0, 0.0)), _ => ((0.0, 0.0), off) }; walk(dm, c, x + c.x + d.0, y + c.y + d.1, fx, m, z, fs, sc, o, aoff, tm); }
         }
-        if let Some((_, Some(r), _)) = &self.boxes { walk(r, r.x, r.y, false, &mut self.rects, &mut self.sizes, &mut self.fixed, &self.scrolls, (0.0, 0.0), (0.0, 0.0), None); }
+        if let Some((_, Some(r), _)) = &self.boxes { walk(d, r, r.x, r.y, false, &mut self.rects, &mut self.sizes, &mut self.fixed, &self.scrolls, (0.0, 0.0), (0.0, 0.0), None); }
     }
     /// Рамка элемента в координатах документа; true — элемент закреплён в окне
     pub fn rect(&mut self, d: &Dom, n: Id) -> Option<(R, bool)> {
@@ -240,8 +244,9 @@ impl View {
         self.layout(d);
         let (base, h) = (&self.base, self.boxes.as_ref().unwrap().2);
         let res = |u: &str| if u.starts_with("data:") || u.starts_with("blob:") { Some(u.to_string()) } else { base.join(u).map(|u| u.to_string()) };
+        let pick = self.pick(d, focus.map(|f| f.node));
         let mut l = match &self.boxes.as_ref().unwrap().1 {
-            Some(root) => { let mut p = Painter::new(d, &mut self.fonts, self.env, &self.images, &self.data, &res, focus, &self.scrolls); p.nodes = nodes; self.canvas.retain(|n, _| (*n as usize) < d.nodes.len() && d.tag(*n) == "canvas"); p.canvas = self.canvas.iter_mut().filter(|c| d.live(*c.0)).filter_map(|(n, c)| Some((*n, c.image()?))).collect(); p.frames = std::mem::take(&mut self.frames); p.media = Some(&self.media); p.run(root, h) }
+            Some(root) => { let mut p = Painter::new(d, &mut self.fonts, self.env, &self.images, &self.data, &res, focus, &self.scrolls); p.pick = pick; p.nodes = nodes; self.canvas.retain(|n, _| (*n as usize) < d.nodes.len() && d.tag(*n) == "canvas"); p.canvas = self.canvas.iter_mut().filter(|c| d.live(*c.0)).filter_map(|(n, c)| Some((*n, c.image()?))).collect(); p.frames = std::mem::take(&mut self.frames); p.media = Some(&self.media); p.run(root, h) }
             None => List { bg: 0xffffffff, clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() },
         };
         self.hits = std::mem::take(&mut l.boxes).into_iter().map(|(r, c, f, n)| (r, l.clips[c as usize].0, f, n)).collect(); self.sticks = l.sticks.clone(); self.hver = (d.ver, self.ver);
@@ -278,6 +283,8 @@ impl View {
         }
         let st = self.styles(d);
         let Some(s) = (match pseudo { 1 => st.before.get(&n), 2 => st.after.get(&n), _ => st.node.get(n as usize).and_then(|s| s.as_ref()) }).cloned() else { return String::new() };
+        // Сдвиг в процентах — от размеров самого элемента
+        if let ("transform", 0, Some((x, y, k))) = (name, pseudo, &s.tr) { if matches!(x, L::Px(_)) && matches!(y, L::Px(_)) { return style_text(&s, name).unwrap_or_default(); } let r = self.rect(d, n).map(|r| r.0).unwrap_or(R::new(0.0, 0.0, 0.0, 0.0)); let mut s = (*s).clone(); let k = *k; s.tr = Some((L::Px(x.px(Some(r.w)).unwrap_or(0.0)), L::Px(y.px(Some(r.h)).unwrap_or(0.0)), k)); return style_text(&s, name).unwrap_or_default(); }
         style_text(&s, name).unwrap_or_default()
     }
 }

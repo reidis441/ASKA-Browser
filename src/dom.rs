@@ -32,7 +32,8 @@ pub enum Data {
 pub struct Node { pub parent: Id, pub children: Vec<Id>, pub data: Data }
 
 #[derive(Debug, Clone)]
-pub struct Dom { pub nodes: Vec<Node>, pub quirks: bool, /// растёт при любом изменении
+pub struct Dom { /// есть ли на странице contenteditable
+    pub edits: bool, pub nodes: Vec<Node>, pub quirks: bool, /// растёт при любом изменении
     pub ver: u64, /// растёт, когда меняются <style> и <link>
     pub css: u64, pub free: Vec<Id>, /// цепочки предков: под курсором, под нажатой кнопкой, в фокусе
     pub chain: [Vec<Id>; 3], /// теневые деревья: хозяин → корень (true — закрытое) и обратно
@@ -48,8 +49,8 @@ pub const NONE: Id = u32::MAX;
 pub const STATE: u8 = 0; pub const OWN: u8 = 1; pub const DEEP: u8 = 2;
 
 impl Dom {
-    pub fn new() -> Dom { Dom { film: HashMap::new(), nodes: vec![Node { parent: NONE, children: vec![], data: Data::Document }], quirks: false, ver: 1, css: 1, free: vec![], chain: Default::default(), shadow: Default::default(), defined: Default::default(), log: vec![], sens: Default::default(), hosts: Default::default(), xml: Default::default(), wet: Default::default(), asks: Default::default(), said: Default::default() } }
-    pub fn create(&mut self, data: Data) -> Id { let n = Node { parent: NONE, children: vec![], data }; if let Some(i) = self.free.pop() { self.nodes[i as usize] = n; return i; } self.nodes.push(n); (self.nodes.len() - 1) as Id }
+    pub fn new() -> Dom { Dom { edits: false, film: HashMap::new(), nodes: vec![Node { parent: NONE, children: vec![], data: Data::Document }], quirks: false, ver: 1, css: 1, free: vec![], chain: Default::default(), shadow: Default::default(), defined: Default::default(), log: vec![], sens: Default::default(), hosts: Default::default(), xml: Default::default(), wet: Default::default(), asks: Default::default(), said: Default::default() } }
+    pub fn create(&mut self, data: Data) -> Id { if let Data::Element { attrs, .. } = &data { self.edits |= attrs.iter().any(|a| &*a.0 == "contenteditable"); } let n = Node { parent: NONE, children: vec![], data }; if let Some(i) = self.free.pop() { self.nodes[i as usize] = n; return i; } self.nodes.push(n); (self.nodes.len() - 1) as Id }
     pub fn element(&mut self, tag: &str, mut attrs: Vec<(Box<str>, Box<str>)>) -> Id {
         let mut seen = std::collections::HashSet::new();
         attrs.retain(|(k, _)| seen.insert(k.clone()));
@@ -172,6 +173,7 @@ impl Dom {
         match &self.nodes[i as usize].data { Data::Element { attrs, .. } => attrs.iter().find(|a| &*a.0 == n).map(|a| &*a.1), _ => None }
     }
     pub fn set_attr(&mut self, i: Id, n: &str, v: Option<&str>) {
+        self.edits |= n == "contenteditable" && v.is_some();
         let mut old = vec![]; if let Data::Element { attrs, id, classes, .. } = &mut self.nodes[i as usize].data {
             if n == "class" { old = classes.clone(); } else if n == "id" { old.push(id.clone()); }
             match (attrs.iter().position(|a| &*a.0 == n), v) { (Some(k), Some(v)) => { if &*attrs[k].1 == v { return; } attrs[k].1 = v.into(); } (Some(k), None) => { attrs.remove(k); } (None, Some(v)) => attrs.push((n.into(), v.into())), (None, None) => return }
@@ -185,6 +187,15 @@ impl Dom {
             if quiet && !m.iter().any(|x| s.seen.contains(x)) { self.hit(NONE); } else { let own = quiet || matches!(n, "style" | "hidden" | "width" | "height" | "fill" | "stroke" | "opacity" | "checked" | "selected" | "disabled"); self.alter(i, &m, &s, own); }
         }
     }
+    /// Редактируемое поле (contenteditable), внутри которого лежит узел: самое внешнее
+    pub fn host(&self, n: Id) -> Option<Id> {
+        if !self.edits { return None; } let (mut x, mut o) = (Some(n), None);
+        while let Some(i) = x { match self.attr(i, "contenteditable") { Some("false") => break, Some(_) => o = Some(i), None => {} } x = self.parent(i); } o
+    }
+    /// Нередактируемый островок внутри поля
+    pub fn host_free(&self, n: Id) -> bool { self.edits && self.ancestor(n, |d, x| d.attr(x, "contenteditable").is_some()).is_some_and(|x| self.attr(x, "contenteditable") == Some("false")) }
+    /// Лежит ли узел внутри p или совпадает с ним
+    pub fn within(&self, n: Id, p: Id) -> bool { self.ancestor(n, |_, x| x == p).is_some() }
     pub fn text_of(&self, i: Id) -> String {
         let mut s = String::new();
         self.collect_text(i, &mut s);

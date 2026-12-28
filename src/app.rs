@@ -88,7 +88,7 @@ impl App {
         let dl = Manager::new(|| post(Msg::Dl));
         dl.restore(&cfg.dir, true);
         let now = Instant::now();
-        if cfg.sites { net::load_cookies(); aska::js::bind::load_storage(); } aska::js::idb::keep(cfg.sites);
+        aska::cache::disk(cfg.sites); if cfg.sites { net::load_cookies(); aska::js::bind::load_storage(); } aska::js::idb::keep(cfg.sites);
         let mut a = App { h, g, ui: Ui::new(), w: w as f32 / scale, hh: hh as f32 / scale, st: Store::load(), tabs: vec![], cur: 0, ids: 0, closed: vec![], acts: vec![], dirty: true, iconic: false, zoomed: false, full: false, fpage: false, active: true, last: now, anim: false, hots: vec![], hover: Hot::None, press: Hot::None, mouse: (-9e3, -9e3), phit: None, drag: Drag::None, held: false, inside: false, rep: false, focus: None, ed: Default::default(), blink: now, sugg: vec![], spick: None, typed: String::new(), menu: None, find: false, fhits: vec![], fcur: 0, ffrom: 0.0, toast: None, dlg: None, vault: Vault::load(), sure: None, asked: None, wipe: None, from: None, report: String::new(), art: Art::new(), bar: 1.0, slide: 0.0, peek: now + Duration::from_secs(2), moved: now, rush: false, clear: false, dl, up: UpSt::Idle("Проверка ещё не проводилась".into()), rel: None, next_up: now + Duration::from_secs(6), key: random(), favs: HashMap::new(), tick: now, saved_note: false, hz, flush: now, born: now, title: String::new(), cfg };
         a.paint_theme();
         if a.cfg.session || restore { for x in session() { let i = a.add(u("aska://start"), true); a.tabs[i].hist = vec![Entry { url: x.clone(), title: String::new(), sy: 0.0, doc: 0, idx: 0 }]; a.tabs[i].url = x; a.tabs[i].asleep = true; } }
@@ -397,7 +397,7 @@ impl App {
             "row" => self.row(param(q, "v").parse().unwrap_or(0)),
             "engine" => { self.cfg.engine = param(q, "v").parse().ok().filter(|&n: &usize| n < ENGINES.len()).unwrap_or(0); self.cfg.save(); self.refresh("settings"); }
             "set" => { let on = !param(q, "v").is_empty(); let k = param(q, "k"); if k == "hello" && !on && self.cfg.hello { return self.guard(Sure::Off); } if let Some(b) = self.cfg.flag(&k) { *b = on; } self.applied(&k); }
-            "clear-data" => { net::clear_cookies(); net::clear_cache(); aska::js::bind::clear_storage(); aska::host::cleared(); self.save_sites(); self.say("Данные сайтов очищены"); }
+            "clear-data" => { net::clear_cookies(); aska::cache::clear(); aska::js::bind::clear_storage(); aska::host::cleared(); self.save_sites(); self.say("Данные сайтов очищены"); }
             "pick-dir" => self.acts.push(WinAct::PickDir),
             "pw-add" => { let (s, n, p) = (param(q, "s"), param(q, "n"), param(q, "p")); match from_user_input(&s).as_ref().and_then(site).filter(|_| !p.is_empty()) { Some(s) => { let ok = self.vault.put(&s, &n, &p); self.kept(ok); if ok { self.say("Пароль сохранён"); } self.internal(i, u("aska://passwords"), Nav::New); } None => self.say("Нужны адрес сайта и пароль") } }
             "pw-edit" => { let p = param(q, "p"); if p.is_empty() { self.say("Пароль не может быть пустым"); } else { let ok = self.vault.edit(id, &param(q, "n"), &p); self.kept(ok); if ok { self.say("Сохранено"); } self.internal(i, u("aska://passwords"), Nav::New); } }
@@ -465,10 +465,10 @@ impl App {
     fn save_tabs(&self, force: bool) { if self.cfg.session || force { save_session(&self.tabs.iter().filter(|t| t.url.is_web()).map(|t| t.url.to_string()).collect::<Vec<_>>()); } }
     pub fn closing(&mut self, r: (i32, i32, i32, i32, bool)) { self.cfg.win = Some(r); self.cfg.save(); self.save_tabs(false); if !self.cfg.session { save_session(&[]); } }
     pub fn save_all(&mut self) { if let Some((_, n)) = self.wipe.take() { crate::input::clip_wipe(self.h, n); } self.st.flush(); self.save_sites(); aska::js::idb::save(true); self.dl.pause_all(); }
-    fn save_sites(&self) { net::save_cookies(self.cfg.sites); aska::js::bind::save_storage(self.cfg.sites); aska::js::idb::keep(self.cfg.sites); aska::js::idb::save_soon(); }
+    fn save_sites(&self) { aska::cache::disk(self.cfg.sites); net::save_cookies(self.cfg.sites); aska::js::bind::save_storage(self.cfg.sites); aska::js::idb::keep(self.cfg.sites); aska::js::idb::save_soon(); }
     /// Стереть всё, что сайт открытой вкладки хранит на компьютере
     pub fn clear_site(&mut self) {
-        let x = self.tab().url.clone(); if !x.is_web() { return; } let s = x.site(); net::clear_site(&s); for o in aska::js::bind::clear_site(&s) { aska::host::cleared_at(&o); } self.save_sites(); self.reload(); self.say("Данные сайта стёрты");
+        let x = self.tab().url.clone(); if !x.is_web() { return; } let s = x.site(); net::clear_site(&s); aska::cache::clear_site(&s); for o in aska::js::bind::clear_site(&s) { aska::host::cleared_at(&o); } self.save_sites(); self.reload(); self.say("Данные сайта стёрты");
     }
 
     /// Один шаг: нужен ли кадр и сколько можно спать (мс). 0 — сразу следующий.

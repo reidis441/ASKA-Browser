@@ -1,0 +1,32 @@
+<!doctype html><meta charset=utf-8><title>идёт</title><style>body{font:18px Arial;margin:20px}.b{border:1px solid #888;padding:10px;margin:8px 0;min-height:24px;white-space:pre-wrap}p{margin:0 0 6px}</style>
+<div id=pm class=b contenteditable=true><p>Привет, мир</p><p><br></p><p>третья <b>жирная</b> строка</p></div>
+<div id=em class=b contenteditable></div><div id=po class=b contenteditable=plaintext-only>abc</div><div id=nw contenteditable style="border:1px solid">раз</div>
+<p id=txt>обычный   текст
+ страницы <i>с наклоном</i></p>
+<script>
+const eq = (a, b, m) => { a = JSON.stringify(a); b = JSON.stringify(b); if (a !== b) throw Error(`${m}: ${a} вместо ${b}`); }, S = getSelection(), X = (c, v) => document.execCommand(c, false, v), $ = id => document.getElementById(id);
+const tick = () => new Promise(r => setTimeout(r, 5));
+(async () => {
+  const pm = $('pm'), em = $('em'), po = $('po'), nw = $('nw');
+  eq([pm.isContentEditable, pm.querySelector('b').isContentEditable, document.body.isContentEditable, pm.contentEditable, em.contentEditable, document.body.contentEditable, pm.tabIndex], [true, true, false, 'true', 'true', 'inherit', 0], 'свойства');
+  // Range
+  const r = document.createRange(), b = pm.querySelector('b').firstChild; r.setStart(pm.firstChild.firstChild, 8); r.setEnd(b, 3); eq(r.toString(), 'миртретья жир', 'текст диапазона'); eq(r.cloneContents().childNodes.length, 3, 'куски');
+  const box = document.createElement('div'); box.innerHTML = '<p>один <b>два</b></p><p>три</p><p>четыре</p>'; const q = document.createRange(); q.setStart(box.querySelector('b').firstChild, 1); q.setEnd(box.lastChild.firstChild, 2); const f = q.extractContents(), d = document.createElement('div'); d.append(f);
+  eq([d.innerHTML, box.innerHTML, q.startContainer === box, q.startOffset, q.collapsed], ['<p><b>ва</b></p><p>три</p><p>че</p>', '<p>один <b>д</b></p><p>тыре</p>', true, 1, true], 'вырезка');
+  const t = $('txt').firstChild, m = document.createRange(); m.setStart(t, 0); m.setEnd(t, 7); const w = m.getBoundingClientRect(); m.setEnd(t, 12); const w2 = m.getBoundingClientRect(); if (!(w.width > 40 && w2.width > w.width && w.left === $('txt').getBoundingClientRect().left && w.height > 10)) throw Error('рамка текста ' + JSON.stringify([w, w2]));
+  const at = document.caretPositionFromPoint(w.right, w.top + 5); eq([at.offsetNode === t, at.offset], [true, 7], 'место под точкой');
+  // Выделение
+  let n = 0; document.addEventListener('selectionchange', () => n++); S.collapse(t, 5); S.extend(t, 2); eq([S.direction, S.anchorOffset, S.focusOffset, '' + S, S.type, S.getRangeAt(0).startOffset], ['backward', 5, 2, 'ычн', 'Range', 2], 'выделение назад'); eq(n, 0, 'событие не сразу'); await tick(); eq(n, 1, 'событие одно');
+  S.modify('extend', 'backward', 'character'); eq('' + S, 'бычн', 'modify');
+  // Ввод
+  em.focus(); eq(document.activeElement === em, true, 'фокус'); X('insertText', 'а'); X('insertText', 'б в'); eq(em.innerHTML, 'аб в', 'ввод'); X('delete'); X('delete'); eq([em.innerHTML, S.focusOffset], ['аб', 2], 'удаление'); X('selectAll'); X('delete'); eq(em.innerHTML, '<br>', 'пусто'); X('insertText', '😀👨‍👩‍👧é'); X('delete'); X('delete'); eq(em.textContent, '😀', 'знаки целиком');
+  // Абзацы, как в ProseMirror
+  const ev = []; for (const e of ['beforeinput', 'input']) pm.addEventListener(e, x => ev.push(e[0] + ':' + x.inputType + ':' + x.data)); let rec = []; const mo = new MutationObserver(l => rec.push(...l.map(x => x.type))); mo.observe(pm, { childList: true, characterData: true, subtree: true });
+  pm.focus(); S.collapse(pm.firstChild.firstChild, 6); X('insertText', '!'); await tick(); eq([pm.firstChild.innerHTML, S.focusOffset, ev, rec], ['Привет!, мир', 7, ['b:insertText:!', 'i:insertText:!'], ['characterData']], 'ввод в абзац');
+  S.collapse(pm.childNodes[1], 0); X('insertText', 'х'); eq(pm.childNodes[1].innerHTML, 'х', 'пустой абзац'); X('insertParagraph'); eq(pm.childNodes[2].innerHTML, '<br>', 'новый абзац'); X('insertText', 'ю'); eq(pm.children.length, 4, 'абзацев'); X('delete'); eq(pm.childNodes[2].innerHTML, '<br>', 'абзац опустел'); X('delete'); eq([pm.children.length, S.focusNode.data, S.focusOffset], [3, 'х', 1], 'слияние');
+  S.collapse(b, 3); X('insertParagraph'); eq([pm.childNodes[2].innerHTML, pm.childNodes[3].innerHTML], ['третья <b>жир</b>', '<b>ная</b> строка'], 'разрыв'); X('delete'); eq([pm.children.length, pm.childNodes[2].textContent], [3, 'третья жирная строка'], 'обратно');
+  const stop = e => e.preventDefault(); pm.addEventListener('beforeinput', stop); X('insertText', 'нет'); pm.removeEventListener('beforeinput', stop); eq(pm.childNodes[2].textContent, 'третья жирная строка', 'отмена');
+  po.focus(); S.collapse(po.firstChild, 3); X('insertLineBreak'); X('insertText', 'd'); eq(po.textContent.trimEnd(), 'abc\nd', 'простой текст'); nw.focus(); S.collapse(nw.firstChild, 3); X('insertText', ' '); X('insertText', 'д'); eq(nw.innerHTML, 'раз д', 'пробел в конце'); X('insertParagraph'); X('insertText', 'в'); eq(nw.innerHTML, 'раз д<div>в</div>', 'строка в div');
+  document.title = 'ГОТОВО';
+})().catch(e => { document.title = 'ОШИБКА ' + e.message; });
+</script>

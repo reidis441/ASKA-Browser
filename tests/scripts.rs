@@ -224,3 +224,23 @@ fn inline_is_a_containing_block() {
 /// WebGL 1 и 2: глубина, трафарет, смешивание, текстуры, рисование в текстуру, шейдеры
 #[test]
 fn webgl() { titled_in(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/js/gl.html")).unwrap(), "ГОТОВО", 40); }
+/// Правка прямо на странице: диапазоны, выделение, ввод, абзацы
+#[test]
+fn editing() { titled(include_str!("js/edit.html"), "ГОТОВО"); }
+/// То же руками: щелчок, печать, клавиши, вставка, копирование. Ссылка под накрывшим её меню не нажимается
+#[test]
+fn typing_on_the_page() {
+    let h = r#"<!doctype html><title>-</title><style>body{margin:0;font:20px Arial}p{margin:0}#e{position:absolute;left:20px;top:20px;width:400px;height:100px;white-space:pre-wrap}</style><div id=e contenteditable><p>раз два</p></div><a href="/no" style="position:absolute;left:20px;top:200px;width:200px;height:40px">ссылка</a><div style="position:absolute;left:10px;top:190px;width:300px;height:60px;background:#fff"></div>
+<script>const e=document.getElementById('e');e.addEventListener('paste',x=>{if(x.clipboardData.getData('text/plain')==='стоп')x.preventDefault()});e.addEventListener('input',()=>document.title=e.innerHTML)</script>"#;
+    let mut step = 0; let mut under = None; let key = |k: Key, vk: u16, n: &str, m: u8| Cmd::Press { vk, key: n.into(), code: n.into(), m, rep: false, act: Some(k) };
+    page(h, 20, |e, v| match v {
+        Ev::List(l) if step == 0 => { under = l.hits.iter().rev().find(|h| h.r.has(60.0, 220.0)).map(|h| matches!(h.kind, aska::paint::HitKind::Cover)); step = 1; for k in [Mouse::Down, Mouse::Up] { e.send(Cmd::Mouse(k, 300.0, 30.0, 0, 0, 1)); } e.send(Cmd::Key(Key::Char("!".into()))); false }
+        Ev::Title(t) if step == 1 && t == "<p>раз два!</p>" => { step = 2; e.send(key(Key::Enter, 13, "Enter", 0)); e.send(Cmd::Key(Key::Char("я".into()))); false }
+        Ev::Title(t) if step == 2 && t == "<p>раз два!</p><p>я</p>" => { step = 3; e.send(key(Key::Up, 38, "ArrowUp", 0)); e.send(key(Key::Home, 36, "Home", 0)); e.send(key(Key::Right, 39, "ArrowRight", 3)); e.send(Cmd::Key(Key::Copy(true))); false }
+        Ev::Copy(s) if step == 3 => { assert_eq!(s, "раз "); step = 4; e.send(Cmd::Key(Key::Paste("стоп".into()))); e.send(Cmd::Key(Key::Paste("а\nб".into()))); false }
+        Ev::Title(t) if step == 4 && t == "<p>а</p><p>бдва!</p><p>я</p>" => true, _ => false });
+    assert_eq!(under, Some(true));
+}
+/// Вид страницы: правила с ::backdrop, пропорции в строке, фон с отрицательным z-index, :dir()
+#[test]
+fn looks_right() { titled(include_str!("js/look.html"), "ГОТОВО"); }

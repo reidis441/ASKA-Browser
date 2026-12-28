@@ -29,7 +29,7 @@ impl App {
     pub fn cursor(&self) -> PCWSTR {
         match self.hover {
             Hot::Addr | Hot::Search | Hot::Find | Hot::DlgField => IDC_IBEAM,
-            Hot::Page => match (&self.drag, self.phit, &self.tab().list) { (Drag::Select, ..) => IDC_IBEAM, (_, Some(i), Some(l)) => match l.hits.get(i) { Some(h) if h.edit || h.kind == HitKind::Text => IDC_IBEAM, Some(h) if h.kind == HitKind::Frame(false) => IDC_ARROW, Some(_) => IDC_HAND, None => IDC_ARROW }, _ => IDC_ARROW },
+            Hot::Page => match (&self.drag, self.phit, &self.tab().list) { (Drag::Select, ..) => IDC_IBEAM, (_, Some(i), Some(l)) => match l.hits.get(i) { Some(h) if h.edit || h.kind == HitKind::Text => IDC_IBEAM, Some(h) if matches!(h.kind, HitKind::Frame(false) | HitKind::Cover) => IDC_ARROW, Some(_) => IDC_HAND, None => IDC_ARROW }, _ => IDC_ARROW },
             Hot::None | Hot::Shade | Hot::Bar | Hot::Dlg => IDC_ARROW, _ => IDC_ARROW,
         }
     }
@@ -106,7 +106,7 @@ impl App {
                 let live = self.tab().scripted; if live || self.framed() { self.held = true; self.tell(Mouse::Down, p, 0, bits(m), n); }
                 let on = self.phit.and_then(|i| self.tab().list.as_ref().and_then(|l| l.hits.get(i).cloned()));
                 let t = self.tabm(); if t.focus && !live && !matches!(&on, Some(h) if matches!(h.kind, HitKind::Node(_))) { if let Some(e) = &t.eng { e.send(Cmd::Blur); } }
-                if matches!(&on, Some(h) if h.kind != HitKind::Text) { return; }
+                if matches!(&on, Some(h) if !matches!(h.kind, HitKind::Text | HitKind::Cover)) { return; }
                 let s = self.spot(p); let t = self.tabm();
                 if m.shift && t.sel.is_some() { if let (Some(q), Some(s)) = (&mut t.sel, s) { q.1 = s; } }
                 else if n == 2 { let w = s.and_then(|s| self.word(s)); self.tabm().sel = w; return; }
@@ -152,7 +152,7 @@ impl App {
             Hot::FindNext => self.step_find(1), Hot::FindPrev => self.step_find(-1), Hot::FindX => { self.find = false; self.fhits.clear(); }
             Hot::Page => { let Some(k) = self.phit.and_then(|i| self.tab().list.as_ref().and_then(|l| l.hits.get(i)).map(|h| h.kind.clone())) else { return }; match k {
                 HitKind::Link(s) => if let Some(x) = Url::parse(&s) { if m.ctrl { self.open_bg(x); } else { let i = self.cur; self.follow(i, x, None); } },
-                HitKind::Node(n) => { if let Some(e) = &self.tab().eng { e.send(Cmd::Click(n)); } } HitKind::Text | HitKind::Frame(_) => {} } }
+                HitKind::Node(n) => { if let Some(e) = &self.tab().eng { e.send(Cmd::Click(n)); } } HitKind::Text | HitKind::Frame(_) | HitKind::Cover => {} } }
             _ => {}
         }
     }
@@ -240,7 +240,7 @@ impl App {
         if self.tab().focus { if let Some(e) = &self.tab().eng { e.send(Cmd::Key(Key::Copy(cut))); } return; }
         let s = self.selected(); if !s.is_empty() { clip_set(self.h, &s); }
     }
-    fn paste(&mut self) { let s = clip_get(self.h); if let Some(f) = self.focus { let s = s.trim_end_matches(['\r', '\n']).replace(['\r', '\n'], " "); self.ed[f as usize].insert(&s); self.edited(f); } else if self.tab().focus { let t = self.tabm(); t.typed = true; if let Some(e) = &t.eng { e.send(Cmd::Key(Key::Char(s.replace("\r\n", "\n")))); } } }
+    fn paste(&mut self) { let s = clip_get(self.h); if let Some(f) = self.focus { let s = s.trim_end_matches(['\r', '\n']).replace(['\r', '\n'], " "); self.ed[f as usize].insert(&s); self.edited(f); } else if self.tab().focus { let t = self.tabm(); t.typed = true; if let Some(e) = &t.eng { e.send(Cmd::Key(Key::Paste(s.replace("\r\n", "\n")))); } } }
     fn edited(&mut self, f: Field) {
         self.blink = Instant::now(); self.dirty = true;
         match f { Field::Addr | Field::Home => { self.typed = self.ed[f as usize].text(); self.sugg = self.st.suggest(&self.typed); self.spick = None; } Field::Find => self.search(true), Field::Dlg => {} }

@@ -277,7 +277,7 @@ impl<'a> C<'a> {
             }
             E::Fn(f) => self.closure(f), E::Class(c) => self.class(c),
             E::Un(op, x) => match *op {
-                "typeof" => { if let E::Id(a) = &**x { if self.find(*a).is_none_or(|f| matches!(f.0, Loc::Global)) { let a = *a; self.within(a, |c| c.e(Op::Get(a)), |c| c.e(Op::GlobT(a))); self.e(Op::Typeof); return; } } self.ex(x); self.e(Op::Typeof); }
+                "typeof" => { let mut y = &**x; while let E::Paren(z) = y { y = z; } if let E::Id(a) = y { if self.find(*a).is_none_or(|f| matches!(f.0, Loc::Global)) { let a = *a; self.within(a, |c| c.e(Op::Get(a)), |c| c.e(Op::GlobT(a))); self.e(Op::Typeof); return; } } self.ex(x); self.e(Op::Typeof); }
                 "void" => { self.ex(x); self.e(Op::Pop); self.e(Op::Undef); }
                 "delete" => { let mut y = &**x; while let E::Paren(z) = y { y = z; } self.del(y); }
                 "!" => { self.ex(x); self.e(Op::Not); } "-" => { self.ex(x); self.e(Op::Neg); } "+" => { self.ex(x); self.e(Op::Plus); } _ => { self.ex(x); self.e(Op::BitNot); }

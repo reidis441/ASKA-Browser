@@ -114,7 +114,9 @@ pub struct Style {
     pub cols: Rc<Template>, pub rows: Rc<Template>, pub areas: Rc<Vec<Vec<Rc<str>>>>, pub acols: Vec<Track>, pub arows: Vec<Track>, pub gflow_col: bool, pub dense: bool,
     pub gc: (GLine, GLine), pub gr: (GLine, GLine), pub tr: Option<(L, L, Lin)>, /// transform-origin; None — середина
     pub origin: Option<(L, L)>, pub shadow: Vec<Shadow>, pub content: Option<Rc<[Tok]>>, pub fit: Fit,
-    pub ratio: Option<f32>, pub fixed_table: bool, /// scrollbar-width: none
+    pub ratio: Option<f32>, /// aspect-ratio без auto: важнее собственных пропорций картинки
+    pub hard: bool, /// filter: opacity()
+    pub dim: f32, pub fixed_table: bool, /// scrollbar-width: none
     pub nobar: bool, pub hidden_clip: bool, /// clip-path: inset(…) — отступы и скругление
     pub cut: Option<Box<([L; 4], f32)>>, pub columns: u32, /// filter: blur()
     pub blur: f32, pub frost: f32, pub deco_own: bool, /// переходы и анимации
@@ -135,7 +137,7 @@ impl Style {
             valign: VAlign::Baseline, ofx: Overflow::Visible, ofy: Overflow::Visible, ellipsis: false, clamp: 0, opacity: 1.0, z: None, inset: [L::Auto, L::Auto, L::Auto, L::Auto],
             fdir_col: false, frev: false, fwrap: false, grow: 0.0, shrink: 1.0, basis: L::Auto, order: 0, jc: Al::Normal, ai: Al::Normal, aself: Al::Auto, ac: Al::Normal, ji: Al::Normal, jself: Al::Auto, gap: (L::Px(0.0), L::Px(0.0)),
             cols: Default::default(), rows: Default::default(), areas: Default::default(), acols: vec![], arows: vec![], gflow_col: false, dense: false,
-            gc: (GLine::Auto, GLine::Auto), gr: (GLine::Auto, GLine::Auto), tr: None, origin: None, shadow: vec![], content: None, fit: Fit::Fill, ratio: None, fixed_table: false, nobar: false, hidden_clip: false, cut: None, columns: 0, blur: 0.0, frost: 0.0, deco_own: false, motion: None, leans: false, vp: false,
+            gc: (GLine::Auto, GLine::Auto), gr: (GLine::Auto, GLine::Auto), tr: None, origin: None, shadow: vec![], content: None, fit: Fit::Fill, ratio: None, hard: false, dim: 1.0, fixed_table: false, nobar: false, hidden_clip: false, cut: None, columns: 0, blur: 0.0, frost: 0.0, deco_own: false, motion: None, leans: false, vp: false,
         }
     }
     /// Стиль потомка до применения правил: наследуемое от родителя, остальное начальное.
@@ -499,7 +501,7 @@ pub fn apply(s: &mut Style, parent: &Style, name: &str, t: &[Tok], cx: &Cx, fam:
         "text-wrap" | "text-wrap-mode" => { if idr == Some("nowrap") { s.ws = Ws::Nowrap } else if s.ws == Ws::Nowrap { s.ws = Ws::Normal } }
         "word-break" => { s.break_all = idr == Some("break-all"); if idr == Some("break-word") { s.break_word = true; s.any = true; } }
         "backdrop-filter" | "-webkit-backdrop-filter" => s.frost = p.iter().find_map(|t| if let Tok::Func(f, a) = t { if &**f == "blur" { a.first().and_then(|t| pxlen(t, cx)) } else { None } } else { None }).unwrap_or(0.0).clamp(0.0, 200.0),
-        "filter" | "-webkit-filter" => s.blur = p.iter().find_map(|t| if let Tok::Func(f, a) = t { if &**f == "blur" { a.first().and_then(|t| pxlen(t, cx)) } else { None } } else { None }).unwrap_or(0.0),
+        "filter" | "-webkit-filter" => { s.dim = p.iter().map(|t| match t { Tok::Func(f, a) if f.eq_ignore_ascii_case("opacity") => match a.first() { Some(Tok::Pct(v)) => v / 100.0, Some(t) => num(t, cx).unwrap_or(1.0), None => 1.0 }.clamp(0.0, 1.0), _ => 1.0 }).product(); s.blur = p.iter().find_map(|t| if let Tok::Func(f, a) = t { if &**f == "blur" { a.first().and_then(|t| pxlen(t, cx)) } else { None } } else { None }).unwrap_or(0.0); }
         "overflow-wrap" | "word-wrap" => { s.break_word = matches!(idr?, "break-word" | "anywhere"); s.any = idr == Some("anywhere"); }
         "list-style" | "list-style-type" => for x in &p { match ident(x).as_deref() {
             Some("none") => s.list = ListType::None, Some("disc") => s.list = ListType::Disc, Some("circle") => s.list = ListType::Circle, Some("square") => s.list = ListType::Square, Some("decimal" | "decimal-leading-zero") => s.list = ListType::Decimal,
@@ -649,7 +651,7 @@ pub fn apply(s: &mut Style, parent: &Style, name: &str, t: &[Tok], cx: &Cx, fam:
         }
         "content" => set!(content, if matches!(idr, Some("none" | "normal")) { None } else { Some(t.into()) }),
         "object-fit" => set!(fit, match idr? { "contain" => Fit::Contain, "cover" => Fit::Cover, "none" => Fit::None, "scale-down" => Fit::ScaleDown, _ => Fit::Fill }),
-        "aspect-ratio" => { let n: Vec<f32> = p.iter().filter_map(|t| num(t, cx)).collect(); s.ratio = match n[..] { [a] if a > 0.0 => Some(a), [a, b] if a > 0.0 && b > 0.0 => Some(a / b), _ => None }; }
+        "aspect-ratio" => { let n: Vec<f32> = p.iter().filter_map(|t| num(t, cx)).collect(); s.ratio = match n[..] { [a] if a > 0.0 => Some(a), [a, b] if a > 0.0 && b > 0.0 => Some(a / b), _ => None }; s.hard = s.ratio.is_some() && !p.iter().any(|t| matches!(t, Tok::Ident(i) if i.eq_ignore_ascii_case("auto"))); }
         "table-layout" => set!(fixed_table, idr? == "fixed"),
         "clip" => set!(hidden_clip, matches!(f0, Tok::Func(_, a) if a.iter().all(|t| matches!(t, Tok::Ws | Tok::Comma | Tok::Num(_) | Tok::Dim(..)) && !matches!(t, Tok::Num(n) | Tok::Dim(n, _) if *n > 1.0)))),
         "clip-path" => { s.cut = None; if let Tok::Func(f, a) = f0 { if &**f == "inset" {
@@ -761,7 +763,9 @@ impl Styler {
             ds.extend(rules[ua..].iter().flat_map(|&i| at(all, i).decls.iter()).filter(|d| d.important == imp));
             ds.extend(inline.iter().filter(|d| d.important == imp));
         }
-        let custom: Vec<&&Decl> = ds.iter().filter(|d| d.name.starts_with("--")).collect();
+        // Из нескольких объявлений одной переменной действует только последнее
+        let mut custom: Vec<&&Decl> = ds.iter().filter(|d| d.name.starts_with("--")).collect();
+        if custom.len() > 1 && custom.iter().any(|d| d.has_var) { let mut seen: std::collections::HashSet<&str> = Default::default(); custom.reverse(); custom.retain(|d| seen.insert(&d.name)); custom.reverse(); }
         // Повторное объявление тех же значений (правила вида *{--x:…}) не создаёт новую таблицу
         let same = custom.iter().all(|d| !d.has_var && s.vars.get(&d.name).is_some_and(|v| Rc::ptr_eq(v, &d.val) || v == &d.val));
         let key = || (Rc::as_ptr(&s.vars) as usize, custom.iter().map(|d| (Rc::as_ptr(&d.name) as *const u8 as usize, Rc::as_ptr(&d.val) as *const u8 as usize)).collect::<Vec<_>>());
@@ -932,7 +936,7 @@ fn presentational(d: &Dom, n: Id) -> Vec<Decl> {
     if matches!(t, "img" | "table" | "td" | "th" | "iframe" | "video" | "canvas" | "object" | "embed" | "hr" | "col" | "svg") {
         if let Some(w) = a("width").and_then(dim) { o += &format!("width:{w};"); }
         if t != "table" { if let Some(h) = a("height").and_then(dim) { o += &format!("height:{h};"); } }
-        if t == "img" { if let (Some(w), Some(h)) = (a("width").and_then(|v| v.parse::<f32>().ok()), a("height").and_then(|v| v.parse::<f32>().ok())) { if w > 0.0 && h > 0.0 { o += &format!("aspect-ratio:{w}/{h};"); } } }
+        if t == "img" { if let (Some(w), Some(h)) = (a("width").and_then(|v| v.parse::<f32>().ok()), a("height").and_then(|v| v.parse::<f32>().ok())) { if w > 0.0 && h > 0.0 { o += &format!("aspect-ratio:auto {w}/{h};"); } } }
     }
     if t == "iframe" && a("frameborder").is_some_and(|b| b == "0" || b.eq_ignore_ascii_case("no")) { o += "border:0;"; }
     if matches!(t, "body" | "table" | "tr" | "td" | "th" | "tbody" | "thead") { if let Some(c) = a("bgcolor") { o += &format!("background-color:{};", col(c)); } }
@@ -960,7 +964,7 @@ fn presentational(d: &Dom, n: Id) -> Vec<Decl> {
     }
     if t == "ol" { if let Some(v) = d.attr(n, "type") { o += match v { "a" => "list-style-type:lower-alpha;", "A" => "list-style-type:upper-alpha;", "i" => "list-style-type:lower-roman;", "I" => "list-style-type:upper-roman;", _ => "" }; } }
     if d.attr(n, "hidden").is_some() { o += "display:none;"; }
-    if matches!(t, "path" | "g" | "circle" | "rect" | "polygon" | "polyline" | "line" | "ellipse" | "svg" | "use") { for k in ["fill", "stroke", "stroke-width", "opacity"] { if let Some(v) = d.attr(n, k) { if !v.contains([';', '{']) { o += &format!("{k}:{v};"); } } } }
+    if matches!(t, "path" | "g" | "circle" | "rect" | "polygon" | "polyline" | "line" | "ellipse" | "svg" | "use") { for k in ["fill", "stroke", "stroke-width", "opacity", "display", "visibility"] { if let Some(v) = d.attr(n, k) { if !v.contains([';', '{']) { o += &format!("{k}:{v};"); } } } }
     if o.is_empty() { vec![] } else { parse_decls(&o) }
 }
 

@@ -60,10 +60,10 @@ macro_rules! cases { ($t:path { $($n:literal $v:ident $(($($a:ident),*))? $({$($
 } } }
 
 rec! { Url { scheme, host, port, path, query, fragment } Opts { dark, block, images, js, row } R { x, y, w, h } Stick { y, h, top, bottom, down, up } Area { r, clip, layer, node, at, max } Hit { r, clip, layer, kind, edit } Post { to, from, data, origin, want } Frame { path, anc, opaque, nofull, deny, name } }
-cases! { Key { 0 Char(a); 1 Back; 2 Delete; 3 Left; 4 Right; 5 Up; 6 Down; 7 Home; 8 End; 9 Enter; 10 Tab; 11 SelectAll; 12 Escape; 13 Copy(a); } }
+cases! { Key { 0 Char(a); 1 Back; 2 Delete; 3 Left; 4 Right; 5 Up; 6 Down; 7 Home; 8 End; 9 Enter; 10 Tab; 11 SelectAll; 12 Escape; 13 Copy(a); 14 Paste(a); } }
 cases! { Mouse { 0 Down; 1 Up; 2 Move; 3 Leave; } }
 cases! { BStyle { 0 None; 1 Solid; 2 Dashed; 3 Dotted; 4 Double; } }
-cases! { HitKind { 0 Link(a); 1 Node(a); 2 Text; 3 Frame(a); } }
+cases! { HitKind { 0 Link(a); 1 Node(a); 2 Text; 3 Frame(a); 4 Cover; } }
 cases! { Page { 0 Doc { url, status, ctype, csp, body }; 1 Download { url, name, size }; } }
 cases! { Say { 0 Open(a); 1 Text(a); 2 Bin(a); 3 Close(a, b, c); } }
 // Команды окна вкладке. Load ходит только наверх, от страницы к её встроенной: загружает всегда главный процесс и отдаёт готовое.

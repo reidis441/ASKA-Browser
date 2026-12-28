@@ -43,7 +43,8 @@ pub struct DItem { pub y0: f32, pub y1: f32, pub clip: u32, /// 0 — едет �
     pub tf: u16, pub alpha: f32, pub it: Item }
 #[derive(Clone, Debug, PartialEq)]
 pub enum HitKind { Link(Arc<str>), Node(Id), Text, /// встроенная страница; true — под курсором ссылка или кнопка
-    Frame(bool) }
+    Frame(bool), /// блок поверх страницы (меню, окно, затемнение): закрывает собой ссылки и кнопки под ним
+    Cover }
 #[derive(Clone, Debug)]
 pub struct Hit { pub r: R, pub clip: u32, pub layer: u16, pub kind: HitKind, pub edit: bool }
 /// position: sticky у прокрутки страницы: насколько блок может сдвинуться вниз или вверх от своего места
@@ -88,7 +89,7 @@ pub fn extent(b: &LBox) -> (f32, f32) {
 pub struct Painter<'a> {
     pub dom: &'a Dom, pub fonts: &'a mut Fonts, pub env: Env, pub images: &'a HashMap<String, Option<ImgInfo>>, pub data: &'a HashMap<String, Arc<Img>>,
     pub resolve: &'a dyn Fn(&str) -> Option<String>, pub focus: Option<&'a Focus>, pub list: List, pub nodes: bool,
-    pub scrolls: &'a HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, Arc<Img>>, pub media: Option<&'a crate::view::Media>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>, bars: Vec<DItem>, body: Id, links: HashMap<Id, Option<Arc<str>>>, keys: HashMap<*const Style, Arc<FontKey>>, skip_bg: Id, /// место узлов в документе; считается, когда впервые понадобится
+    pub pick: Option<crate::view::Pick>, pub scrolls: &'a HashMap<Id, (f32, f32)>, pub canvas: HashMap<Id, Arc<Img>>, pub media: Option<&'a crate::view::Media>, pub frames: HashMap<Id, (Arc<List>, f32, f32)>, bars: Vec<DItem>, body: Id, links: HashMap<Id, Option<Arc<str>>>, keys: HashMap<*const Style, Arc<FontKey>>, skip_bg: Id, /// место узлов в документе; считается, когда впервые понадобится
     ord: Vec<u32>,
 }
 #[derive(Clone, Copy)]
@@ -101,7 +102,7 @@ struct Def<'b> { z: i32, node: Id, b: &'b LBox, x: f32, y: f32, pc: Pc }
 impl<'a> Painter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(dom: &'a Dom, fonts: &'a mut Fonts, env: Env, images: &'a HashMap<String, Option<ImgInfo>>, data: &'a HashMap<String, Arc<Img>>, resolve: &'a dyn Fn(&str) -> Option<String>, focus: Option<&'a Focus>, scrolls: &'a HashMap<Id, (f32, f32)>) -> Self {
-        Painter { media: None, dom, fonts, env, images, data, resolve, focus, list: List { clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() }, nodes: false, scrolls, canvas: HashMap::new(), frames: HashMap::new(), bars: vec![], body: NONE, links: HashMap::new(), keys: HashMap::new(), skip_bg: NONE, ord: vec![] }
+        Painter { pick: None, media: None, dom, fonts, env, images, data, resolve, focus, list: List { clips: vec![(R::new(-1e6, -1e6, 4e6, 1e8), 0.0)], ..Default::default() }, nodes: false, scrolls, canvas: HashMap::new(), frames: HashMap::new(), bars: vec![], body: NONE, links: HashMap::new(), keys: HashMap::new(), skip_bg: NONE, ord: vec![] }
     }
     /// Слои с равным z-index идут в порядке документа, а не в порядке создания узлов
     fn order(&mut self, n: usize) { if n < 2 || !self.ord.is_empty() { return; } self.ord = vec![u32::MAX; self.dom.nodes.len()]; let (mut i, mut st) = (0, vec![0]); while let Some(n) = st.pop() { if self.ord[n as usize] != u32::MAX { continue; } self.ord[n as usize] = i; i += 1; st.extend(self.dom.kids(n).iter().rev()); } }
@@ -119,6 +120,7 @@ impl<'a> Painter<'a> {
         let pc = Pc { clip: 0, alpha: 1.0, layer: 0, inner: false, off: (0.0, 0.0), aoff: (0.0, 0.0), aclip: 0 };
         if !src.st.bgi.is_empty() { let h = height.max(self.env.vh); self.bg_images(&src.st, R::new(0.0, 0.0, self.env.vw, h), [0.0; 4], pc); }
         self.stack(root, root.x, root.y, pc);
+        if let Some((i, it)) = self.pick.take().and_then(|p| p.item) { self.list.items.insert((i + 1).min(self.list.items.len()), it); }
         let mut h = height;
         for i in &self.list.items { if i.layer == 0 && i.clip == 0 { h = h.max(i.y1); } }
         // Приложение во весь экран: страница целиком не прокручивается
@@ -147,21 +149,26 @@ impl<'a> Painter<'a> {
         let mut defs: Vec<Def> = vec![];
         let start = self.list.items.len();
         self.decor(b, x, y, pc);
-        let mark = self.list.items.len().max(start);
+        let mut mark = (self.list.items.len().max(start), self.list.boxes.len(), self.list.hits.len());
         self.content(b, x, y, pc, &mut defs);
-        let (mut neg, mut rest): (Vec<Def>, Vec<Def>) = defs.into_iter().partition(|d| d.z < 0);
-        if !neg.is_empty() {
-            let tail = self.list.items.split_off(mark);
-            self.order(neg.len()); neg.sort_by_key(|d| (d.z, self.place(d.node)));
-            for d in neg { self.stack(d.b, d.x, d.y, d.pc); }
-            self.list.items.extend(tail);
-        }
+        let (neg, mut rest): (Vec<Def>, Vec<Def>) = defs.into_iter().partition(|d| d.z < 0);
+        self.under(neg, &mut mark); let mut late = vec![];
         while !rest.is_empty() {
             self.order(rest.len()); let i = (0..rest.len()).min_by_key(|&i| (rest[i].z, self.place(rest[i].node))).unwrap();
             let d = rest.swap_remove(i);
-            let own = d.b.st.z.is_some() || d.b.st.opacity < 1.0 || d.b.st.tr.is_some() || matches!(d.b.st.pos, Position::Fixed | Position::Sticky);
-            if own { self.stack(d.b, d.x, d.y, d.pc); } else { self.decor(d.b, d.x, d.y, d.pc); self.content(d.b, d.x, d.y, d.pc, &mut rest); }
+            let own = d.b.st.z.is_some() || d.b.st.opacity < 1.0 || d.b.st.dim < 1.0 || d.b.st.tr.is_some() || matches!(d.b.st.pos, Position::Fixed | Position::Sticky);
+            if own { self.stack(d.b, d.x, d.y, d.pc); } else { self.decor(d.b, d.x, d.y, d.pc); let mut new = vec![]; self.content(d.b, d.x, d.y, d.pc, &mut new); for n in new { if n.z < 0 { late.push(n); } else { rest.push(n); } } }
         }
+        self.under(late, &mut mark);
+    }
+    /// Блоки с отрицательным z-index: рисуются последними, но переносятся под содержимое, начинающееся с mark
+    fn under(&mut self, mut neg: Vec<Def>, mark: &mut (usize, usize, usize)) {
+        if neg.is_empty() { return; } self.order(neg.len()); neg.sort_by_key(|d| (d.z, self.place(d.node))); let l = &self.list; let at = (l.items.len(), l.boxes.len(), l.hits.len());
+        for d in neg { self.stack(d.b, d.x, d.y, d.pc); }
+        let l = &mut self.list; let n = (l.items.len() - at.0, l.boxes.len() - at.1, l.hits.len() - at.2);
+        l.items[mark.0..].rotate_right(n.0); l.boxes[mark.1..].rotate_right(n.1); l.hits[mark.2..].rotate_right(n.2);
+        if let Some((i, _)) = self.pick.as_mut().and_then(|p| p.item.as_mut()) { if *i >= at.0 { *i -= at.0 - mark.0; } else if *i >= mark.0 { *i += n.0; } }
+        *mark = (mark.0 + n.0, mark.1 + n.1, mark.2 + n.2);
     }
     /// Полоса прокрутки поверх содержимого блока
     fn bar(&mut self, st: &Style, r: R, at: (f32, f32), max: (f32, f32), pc: Pc) {
@@ -200,8 +207,8 @@ impl<'a> Painter<'a> {
                 if (c.st.float != Side::None) != fl { continue; }
                 let (mut cx, mut cy) = (x + c.x, y + c.y);
                 let mut p = pc;
-                p.alpha *= c.st.opacity;
-                if c.st.positioned() || c.st.opacity < 1.0 || c.st.tr.is_some() || c.st.cut.is_some() {
+                p.alpha *= c.st.opacity * c.st.dim;
+                if c.st.positioned() || c.st.opacity < 1.0 || c.st.dim < 1.0 || c.st.tr.is_some() || c.st.cut.is_some() {
                     if c.st.pos == Position::Absolute { p.clip = pc.aclip; cx += pc.off.0 - pc.aoff.0; cy += pc.off.1 - pc.aoff.1; p.off = pc.aoff; }
                     if c.st.pos == Position::Fixed { p.clip = 0; p.aclip = 0; p.layer = 1; cx += pc.off.0; cy += pc.off.1; p.off = (0.0, 0.0); p.aoff = p.off; }
                     if c.st.pos == Position::Sticky { self.sticky(b, c, (x, y), &mut cx, &mut cy, &mut p); }
@@ -237,10 +244,14 @@ impl<'a> Painter<'a> {
         if self.nodes && b.node != NONE && !st.noev { self.list.boxes.push((r, pc.clip, pc.layer, b.node)); }
         if b.node != self.skip_bg { self.bg(&st, r, rad, pc); }
         self.border(&st, r, [b.b[0], b.b[1], b.b[2], b.b[3]], rad, pc);
+        if b.node != NONE && !b.anon && !st.noev && matches!(st.pos, Position::Absolute | Position::Fixed) && self.link(b.node).is_none() && self.press(b.node) == HitKind::Text { self.hit(r, pc, HitKind::Cover, false); }
         // Кликабельность блока целиком (ссылка-карточка)
         if b.node != NONE && !b.anon {
             let t = self.dom.tag(b.node);
             if t == "a" || b.replaced() { if let Some(l) = self.link(b.node) { self.hit(r, pc, HitKind::Link(l), false); } }
+            if self.dom.edits && self.dom.attr(b.node, "contenteditable").is_some_and(|v| v != "false") { if let Some(h) = self.dom.host(b.node) { self.hit(r, pc, HitKind::Node(h), true); } }
+            // Курсор в пустой строке
+            if self.pick.as_ref().is_some_and(|p| p.caret.is_some_and(|c| c.0 == b.node)) { let f = self.fonts.id(&st); let h = st.line_height().unwrap_or(self.fonts.get(f).asc + self.fonts.get(f).desc); let p = |i: usize| st.p[i].px(Some(b.w)).unwrap_or(0.0); let end = self.pick.as_ref().and_then(|p| p.caret).is_some_and(|c| c.1 > 0) && b.h > h * 1.9; let c = R::new(x + b.b[3] + p(3), if end { y + b.h - b.b[2] - p(2) - h } else { y + b.b[0] + p(0) }, 1.3, h); self.stand(c, st.color, pc); }
             if matches!(t, "button" | "summary" | "label" | "input" | "select" | "textarea") { let edit = matches!(&b.kind, Kind::Ctl(Ctl::Text { .. })); self.hit(r, pc, HitKind::Node(b.node), edit); }
         }
     }
@@ -287,7 +298,10 @@ impl<'a> Painter<'a> {
                     let Some(u) = (self.resolve)(u) else { continue };
                     let Some(Some(info)) = self.images.get(&u) else { continue };
                     let ratio = info.svg.as_ref().map(|s| s.ratio()).unwrap_or(info.w / info.h.max(1.0));
-                    let (w, h) = self.bg_dest(&st.bg_size, r, info.w.max(1.0), info.h.max(1.0), ratio);
+                    let (mut iw, mut ih) = (info.w.max(1.0), info.h.max(1.0));
+                    // У рисунка SVG без своего размера есть только пропорции: он вписывается в блок
+                    if info.svg.as_ref().is_some_and(|s| s.w.is_none() && s.h.is_none() && s.vb.is_some()) && ratio > 0.0 { (iw, ih) = if r.w / r.h.max(0.01) > ratio { (r.h * ratio, r.h) } else { (r.w, r.w / ratio) }; }
+                    let (w, h) = self.bg_dest(&st.bg_size, r, iw.max(0.01), ih.max(0.01), ratio);
                     if w < 0.5 || h < 0.5 { continue; }
                     let p = |l: &L, free: f32| match l { L::Pct(p) => free * p / 100.0, l => l.px(Some(free)).unwrap_or(0.0) };
                     let d = R::new(r.x + p(&st.bg_pos.0, r.w - w), r.y + p(&st.bg_pos.1, r.h - h), w, h);
@@ -303,6 +317,16 @@ impl<'a> Painter<'a> {
             }
         }
     }
+    /// Курсор рисуется там же, где его строка, но поверх неё
+    fn stand(&mut self, r: R, c: Color, pc: Pc) { let at = self.list.items.len(); if let Some(p) = &mut self.pick { p.item = Some((at, DItem { y0: r.y, y1: r.y + r.h, clip: pc.clip, layer: pc.layer, tf: 0, alpha: pc.alpha, it: Item::Caret { r, c } })); } }
+    /// Выделение и курсор в куске текста
+    fn chosen(&mut self, n: Id, text: &str, st: &Rc<Style>, r: R, pc: Pc) {
+        let Some(p) = &mut self.pick else { return }; let dom = self.dom; let Data::Text(src) = &dom.node(n).data else { return }; let b = p.at.entry(n).or_insert_with(|| crate::view::Align::new(src)).take(text); let (part, caret) = (p.part.get(&n).copied(), p.caret.filter(|c| c.0 == n)); let f = self.fonts.id(st); let last = b.len() - 1;
+        let fonts = &mut *self.fonts; let sp = fonts.get(f).space; let mut at = |off: u32| { let k = b.partition_point(|&x| x <= off).saturating_sub(1); if k >= last { r.w } else { let s: String = text.chars().take(k).collect(); fonts.width(f, &s, st.ls) } };
+        let part = part.filter(|&(x, y)| y > b[0] && x < b[last].max(b[0] + 1)).map(|(x, y)| (at(x.max(b[0])), at(y))); let stand = caret.filter(|c| c.1 >= b[0]).map(|c| (c.1, at(c.1)));
+        if let Some((p, q)) = part { if q > p { self.push(r.y, r.y + r.h, pc, Item::Rect { r: R::new(r.x + p, r.y, q - p, r.h), c: 0x3b82f680, rad: [0.0; 4] }); } }
+        if let Some((off, x)) = stand { let (mut x, mut y) = (r.x + x, r.y); if off > b[last] { for c in src.encode_utf16().skip(b[last] as usize).take((off - b[last]) as usize) { if c == 10 { y += st.line_height().unwrap_or(r.h); x = r.x; } else { x += sp; } } } self.stand(R::new(x, y, 1.3, r.h), st.color, pc); }
+    }
     fn border(&mut self, st: &Style, r: R, w: [f32; 4], rad: [f32; 4], pc: Pc) {
         if w.iter().all(|w| *w == 0.0) { return; }
         let c = [0, 1, 2, 3].map(|i| st.bc[i].unwrap_or(st.color));
@@ -315,10 +339,10 @@ impl<'a> Painter<'a> {
             Frag::Text { x: fx, y: fy, w, h, text, st, node } => {
                 if !st.visible || st.fs < 1.0 { return; }
                 let r = R::new(x + fx, y + fy, *w, *h); self.near(*node, st, r, pc);
-                let font = self.key(st);
+                let font = self.key(st); if self.pick.as_ref().is_some_and(|p| p.wants(*node)) { self.chosen(*node, text, st, r, pc); }
                 self.push(r.y, r.y + r.h, pc, Item::Text { r, text: text.clone(), font, ls: st.ls, c: st.color, deco: st.deco, dc: st.deco_color.unwrap_or(st.color) });
-                match self.link(*node) { Some(l) => self.hit(r, pc, HitKind::Link(l), false), None => { let c = self.press(*node); self.hit(r, pc, c, false) } }
-                let mut n = *node;
+                if let Some(h) = self.dom.host(*node) { self.hit(r, pc, HitKind::Node(h), true); } else { match self.link(*node) { Some(l) => self.hit(r, pc, HitKind::Link(l), false), None => { let c = self.press(*node); self.hit(r, pc, c, false) } } }
+                let mut n = if self.dom.is_element(*node) { *node } else { self.dom.parent(*node).unwrap_or(*node) };
                 for _ in 0..3 { if let Data::Element { id, .. } = &self.dom.node(n).data { if !id.is_empty() { self.list.anchors.entry(id.to_string()).or_insert(r.y); } } match self.dom.parent(n) { Some(p) => n = p, None => break } }
             }
             Frag::Bg { x: fx, y: fy, w, h, st, first, last, node, .. } => {

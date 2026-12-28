@@ -154,7 +154,8 @@ pub enum Pseudo {
     Never, Defined, Scope, /// :hover, :active, :focus-within (номер цепочки); true — только сам элемент
     State(u8, bool), FocusText, Attr(&'static str, bool),
     Not(Vec<Selector>), Is(Vec<Selector>), Has(Vec<(Comb, Selector)>),
-    Lang(String), /// :host, :host(…), :host-context(…)
+    Lang(String), /// :dir(rtl), :dir(ltr)
+    Dir(bool), /// :host, :host(…), :host-context(…)
     Host(Vec<Selector>, bool),
 }
 #[derive(Clone, Debug)]
@@ -165,7 +166,8 @@ pub struct Compound { pub tag: Option<Box<str>>, pub id: Option<Box<str>>, pub c
 pub enum Comb { Desc, Child, Next, Sibling, /// ::slotted() и ::part(): слева — <slot> или хозяин теневого дерева
     Slot, Part }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PseudoEl { None, Before, After, Marker, Placeholder }
+/// Other — известные другим браузерам части (::backdrop, ::selection…): правило верное, но рисовать нечего
+pub enum PseudoEl { None, Before, After, Marker, Placeholder, Other }
 /// Части хранятся справа налево: parts[0] — сам элемент.
 #[derive(Clone, Debug)]
 pub struct Selector { pub parts: Rc<[(Comb, Compound)]>, pub spec: u32, pub pe: PseudoEl }
@@ -255,8 +257,9 @@ fn parse_selector(s: &str) -> Option<Selector> {
                 any = true;
                 if el && n == "slotted" { let i = parse_selector(arg)?; if i.parts.len() != 1 { return None; } if cur.id.is_none() && cur.classes.is_empty() && cur.attrs.is_empty() && cur.pseudo.is_empty() { cur.tag = Some("slot".into()); } b += (i.spec >> 8) & 255; c += (i.spec & 255) + 1; parts.push((comb, std::mem::replace(&mut cur, i.parts.first()?.1.clone()))); comb = Comb::Slot; continue; }
                 if el && n == "part" { parts.push((comb, std::mem::take(&mut cur))); for w in arg.split_ascii_whitespace() { cur.attrs.push(AttrSel { name: "part".into(), op: b'~', val: w.into(), ci: false }); } c += 1; comb = Comb::Part; continue; }
+                if n.starts_with("-webkit-") && el { pe = if n == "-webkit-input-placeholder" { PseudoEl::Placeholder } else { PseudoEl::Other }; c += 1; continue; }
                 if el || matches!(n.as_str(), "before" | "after" | "first-line" | "first-letter") {
-                    pe = match n.as_str() { "before" => PseudoEl::Before, "after" => PseudoEl::After, "marker" => PseudoEl::Marker, "placeholder" => PseudoEl::Placeholder, _ => return None };
+                    pe = match n.as_str() { "before" => PseudoEl::Before, "after" => PseudoEl::After, "marker" => PseudoEl::Marker, "placeholder" => PseudoEl::Placeholder, "backdrop" | "selection" | "first-line" | "first-letter" | "cue" | "file-selector-button" | "highlight" | "target-text" | "spelling-error" | "grammar-error" | "view-transition" | "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new" | "details-content" | "scroll-marker" | "scroll-marker-group" | "scroll-button" | "column" | "checkmark" | "picker" | "picker-icon" | "search-text" => PseudoEl::Other, _ => return None };
                     c += 1;
                     continue;
                 }
@@ -274,6 +277,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
                     "host" | "host-context" => { let v = if arg.trim().is_empty() { vec![] } else { parse_selector_list(arg)? }; b += (maxspec(&v) >> 8) & 255; Pseudo::Host(v, n == "host-context") }
                     "root" => Pseudo::Root, "defined" => Pseudo::Defined, "scope" => Pseudo::Scope, "empty" => Pseudo::Empty, "link" | "any-link" => Pseudo::Link,
                     "checked" => Pseudo::Checked, "disabled" => Pseudo::Disabled, "enabled" => Pseudo::Enabled, "placeholder-shown" => Pseudo::PlaceholderShown,
+                    "dir" => match arg.trim() { x if x.eq_ignore_ascii_case("rtl") => Pseudo::Dir(true), x if x.eq_ignore_ascii_case("ltr") => Pseudo::Dir(false), _ => Pseudo::Never },
                     "lang" => Pseudo::Lang(arg.trim_matches(|c| c == '"' || c == '\'' || c == ' ').to_ascii_lowercase()),
                     "not" => { let v = parse_selector_list(arg)?; let m = maxspec(&v); a += m >> 16; b += (m >> 8) & 255; c += m & 255; cur.pseudo.push(Pseudo::Not(v)); continue; }
                     "is" | "matches" | "-webkit-any" | "-moz-any" => { let v = forgiving(arg); let m = maxspec(&v); a += m >> 16; b += (m >> 8) & 255; c += m & 255; cur.pseudo.push(Pseudo::Is(v)); continue; }
@@ -289,7 +293,9 @@ fn parse_selector(s: &str) -> Option<Selector> {
                     }
                     "hover" => Pseudo::State(0, false), "active" => Pseudo::State(1, false), "focus-within" => Pseudo::State(2, false), "focus" => Pseudo::State(2, true), "focus-visible" => Pseudo::FocusText,
                     "required" => Pseudo::Attr("required", true), "optional" => Pseudo::Attr("required", false), "open" => Pseudo::Attr("open", true), "popover-open" => Pseudo::Attr("popover-open", true), "modal" => Pseudo::Attr("modal-open", true), "fullscreen" | "-webkit-full-screen" => Pseudo::Attr("full-open", true), "read-only" => Pseudo::Attr("readonly", true),
-                    "visited" | "target" | "invalid" | "valid" | "indeterminate" | "autofill" | "-webkit-autofill" | "user-invalid" | "user-valid" | "in-range" | "target-within" | "local-link" | "blank" | "current" | "past" | "future" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted" | "volume-locked" | "picture-in-picture" | "state" | "default" | "out-of-range" => Pseudo::Never,
+                    "visited" | "target" | "invalid" | "valid" | "indeterminate" | "autofill" | "-webkit-autofill" | "user-invalid" | "user-valid" | "in-range" | "target-within" | "local-link" | "blank" | "current" | "past" | "future" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted" | "volume-locked" | "picture-in-picture" | "state" | "default" | "out-of-range" | "target-current" | "target-before" | "target-after" | "active-view-transition" | "active-view-transition-type" | "has-slotted" | "xr-overlay" => Pseudo::Never,
+                    // Части полосы прокрутки; без неё это ошибка — на неё рассчитывает jQuery со своими :first и :button
+                    "horizontal" | "vertical" | "corner-present" | "increment" | "decrement" | "start" | "end" | "double-button" | "single-button" | "no-button" | "window-inactive" if pe == PseudoEl::Other => Pseudo::Never,
                     _ => return None,
                 };
                 cur.pseudo.push(p);
@@ -379,6 +385,7 @@ impl Compound {
                     if *c == Comb::Next { it.next().map(|&x| s.matches(d, x)).unwrap_or(false) } else { it.any(|&x| s.matches(d, x)) }
                 }
             }),
+            Pseudo::Dir(r) => { let mut x = Some(n); *r == loop { match x { Some(i) => { match d.attr(i, "dir") { Some(v) if v.eq_ignore_ascii_case("rtl") => break true, Some(v) if v.eq_ignore_ascii_case("ltr") => break false, _ => {} } x = d.parent(i); } None => break false } } }
             Pseudo::Lang(l) => { let mut x = Some(n); loop { match x { Some(i) => { if let Some(v) = d.attr(i, "lang") { break v.to_ascii_lowercase().starts_with(l.as_str()); } x = d.parent(i); } None => break false } } }
         })
     }
@@ -395,7 +402,7 @@ impl Compound {
         for p in &self.pseudo {
             match p {
                 Pseudo::Checked => l.extend([mark(3, "checked"), mark(3, "selected")]), Pseudo::Disabled | Pseudo::Enabled => l.push(mark(3, "disabled")), Pseudo::Link => l.push(mark(3, "href")),
-                Pseudo::PlaceholderShown => l.extend([mark(3, "placeholder"), mark(3, "value")]), Pseudo::Attr(a, _) => l.push(mark(3, a)), Pseudo::Lang(_) => l.push(mark(3, "lang")), Pseudo::Defined => l.push(mark(4, "defined")),
+                Pseudo::PlaceholderShown => l.extend([mark(3, "placeholder"), mark(3, "value")]), Pseudo::Attr(a, _) => l.push(mark(3, a)), Pseudo::Lang(_) => l.push(mark(3, "lang")), Pseudo::Dir(_) => l.push(mark(3, "dir")), Pseudo::Defined => l.push(mark(4, "defined")),
                 Pseudo::State(..) | Pseudo::FocusText => l.push(mark(4, "state")),
                 Pseudo::Nth(..) | Pseudo::OnlyChild(_) => { s.loose |= zone == 2; continue; } Pseudo::Empty => { s.loose |= zone == 2; s.empty |= zone == 1; continue; }
                 Pseudo::Not(v) | Pseudo::Is(v) | Pseudo::Host(v, _) => {

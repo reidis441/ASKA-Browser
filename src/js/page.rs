@@ -70,6 +70,10 @@ impl Page {
         use crate::ws::Say; self.enter(|vm| { let k = vm.keep.len(); let a = match s { Say::Open(p) => vec![Num(0.0), Value::s(&p)], Say::Text(t) => vec![Num(1.0), Value::s(&t)], Say::Bin(b) => { let b = u8a(vm, b); vm.keep.push(b.clone()); vec![Num(2.0), b] } Say::Close(c, w, ok) => vec![Num(3.0), Num(c as f64), Value::s(&w), Bool(ok)] };
             let mut v = vec![Num(n as f64)]; v.extend(a); let r = js(vm, "socked", &v); vm.keep.truncate(k); if let Err(e) = r { report(vm, e); } });
     }
+    /// Правка в contenteditable; для копирования возвращает текст
+    pub fn edit(&mut self, op: &str, s: &str, m: u8) -> Option<String> { self.vm.host.active = Some(Instant::now()); let r = self.js("edit", &[Value::s(op), Value::s(s), Num(m as f64)]); match r { Str(s) => Some(s.s().to_string()), _ => None } }
+    /// Событие paste у обычного поля: false — сайт вставит сам
+    pub fn paste(&mut self, n: Id, s: &str) -> bool { let t = self.node(Some(n)); if matches!(t, Null) { return true; } !matches!(self.js("paste", &[t, Value::s(s)]), Bool(false)) }
     pub fn input(&mut self, n: Id, data: Option<&str>, ty: &str) { let t = self.node(Some(n)); if matches!(t, Null) { return; } self.js("input", &[t, data.map(Value::s).unwrap_or(Null), Value::s(ty)]); }
     /// Есть ли наблюдатели видимости и размеров
     pub fn watching(&self) -> bool { self.vm.host.eyes }

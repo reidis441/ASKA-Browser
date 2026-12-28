@@ -15,6 +15,7 @@ pub mod demux;
 pub mod player;
 pub mod sound;
 pub mod net;
+pub mod cache;
 pub mod ws;
 pub mod download;
 pub mod view;
