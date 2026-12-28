@@ -53,6 +53,8 @@ impl App {
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         let p = (x as f32 / self.g.scale, y as f32 / self.g.scale);
         if p == self.mouse { return; }
+        // Долетит ли курсор до верхнего края за десятую долю секунды: тогда панель выезжает ему навстречу
+        let dt = self.moved.elapsed().as_secs_f32().max(0.001); self.moved = std::time::Instant::now(); let vy = (p.1 - self.mouse.1) / dt; self.rush = dt < 0.1 && vy < -300.0 && p.1 + vy * 0.1 < 4.0;
         self.mouse = p;
         let h = self.pick(p.0, p.1);
         if h != self.hover { self.hover = h; self.dirty = true; if let (Hot::Sugg(i), true) = (h, self.menu.is_none()) { self.spick = Some(i); } if let (Hot::Item(_), Some(m)) = (h, &mut self.menu) { m.key = usize::MAX; } }

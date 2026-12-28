@@ -46,9 +46,9 @@ impl App {
     fn hot(&mut self, h: Hot, r: R) { self.hots.push((h, R { y: r.y + self.slide, ..r })); }
     /// Нижний край видимой части верхней панели
     fn low(&self) -> f32 { if self.full { 0.0 } else if self.cfg.hide { TOP * self.bar } else { TOP } }
-    /// Нужна ли сейчас спрятанная панель: курсор у верхнего края, набирают адрес, открыто меню или тащат вкладку
+    /// Нужна ли сейчас спрятанная панель: курсор рядом с верхним краем или быстро летит к нему, набирают адрес, открыто меню или тащат вкладку
     pub fn bar_want(&self) -> bool {
-        let (x, y) = self.mouse; let zone = if self.bar > 0.01 { TOP + 10.0 } else { 4.0 };
+        let (x, y) = self.mouse; let zone = if self.bar > 0.01 { TOP + 10.0 } else if self.held { 4.0 } else if self.rush { 90.0 } else { 28.0 };
         !self.cfg.hide || (x >= -1.0 && y >= -1.0 && y < zone) || self.focus == Some(Field::Addr) || (self.menu.is_some() && self.bar > 0.5) || matches!(self.drag, Drag::Tab(..))
     }
     fn bar_step(&mut self, dt: f32, now: Instant) {

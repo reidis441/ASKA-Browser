@@ -72,7 +72,8 @@ pub struct App {
     pub vault: Vault, /// когда убрать пароль из буфера обмена и номер его содержимого
     pub sure: Option<Instant>, pub asked: Option<Sure>, pub wipe: Option<(Instant, u32)>, /// страница, с которой открыли отчёт об ошибке
     pub from: Option<Url>, pub report: String, pub art: Art, /// верхняя панель: видимая доля, сдвиг при выезде, до какого времени показана, стеклянная ли
-    pub bar: f32, pub slide: f32, pub peek: Instant, pub clear: bool, pub dl: Arc<Manager>, pub up: UpSt, /// найденное обновление
+    pub bar: f32, pub slide: f32, pub peek: Instant, /// когда курсор двигался и летит ли он к верхнему краю
+    pub moved: Instant, pub rush: bool, pub clear: bool, pub dl: Arc<Manager>, pub up: UpSt, /// найденное обновление
     pub rel: Option<Release>, pub next_up: Instant, pub key: String, pub favs: HashMap<String, Option<Arc<Img>>>, pub tick: Instant, pub saved_note: bool, pub hz: f32, pub flush: Instant, pub born: Instant, pub title: String,
 }
 fn u(s: &str) -> Url { Url::parse(s).unwrap_or_default() }
@@ -88,7 +89,7 @@ impl App {
         dl.restore(&cfg.dir, true);
         let now = Instant::now();
         if cfg.sites { net::load_cookies(); aska::js::bind::load_storage(); } aska::js::idb::keep(cfg.sites);
-        let mut a = App { h, g, ui: Ui::new(), w: w as f32 / scale, hh: hh as f32 / scale, st: Store::load(), tabs: vec![], cur: 0, ids: 0, closed: vec![], acts: vec![], dirty: true, iconic: false, zoomed: false, full: false, fpage: false, active: true, last: now, anim: false, hots: vec![], hover: Hot::None, press: Hot::None, mouse: (-9e3, -9e3), phit: None, drag: Drag::None, held: false, inside: false, rep: false, focus: None, ed: Default::default(), blink: now, sugg: vec![], spick: None, typed: String::new(), menu: None, find: false, fhits: vec![], fcur: 0, ffrom: 0.0, toast: None, dlg: None, vault: Vault::load(), sure: None, asked: None, wipe: None, from: None, report: String::new(), art: Art::new(), bar: 1.0, slide: 0.0, peek: now + Duration::from_secs(2), clear: false, dl, up: UpSt::Idle("Проверка ещё не проводилась".into()), rel: None, next_up: now + Duration::from_secs(6), key: random(), favs: HashMap::new(), tick: now, saved_note: false, hz, flush: now, born: now, title: String::new(), cfg };
+        let mut a = App { h, g, ui: Ui::new(), w: w as f32 / scale, hh: hh as f32 / scale, st: Store::load(), tabs: vec![], cur: 0, ids: 0, closed: vec![], acts: vec![], dirty: true, iconic: false, zoomed: false, full: false, fpage: false, active: true, last: now, anim: false, hots: vec![], hover: Hot::None, press: Hot::None, mouse: (-9e3, -9e3), phit: None, drag: Drag::None, held: false, inside: false, rep: false, focus: None, ed: Default::default(), blink: now, sugg: vec![], spick: None, typed: String::new(), menu: None, find: false, fhits: vec![], fcur: 0, ffrom: 0.0, toast: None, dlg: None, vault: Vault::load(), sure: None, asked: None, wipe: None, from: None, report: String::new(), art: Art::new(), bar: 1.0, slide: 0.0, peek: now + Duration::from_secs(2), moved: now, rush: false, clear: false, dl, up: UpSt::Idle("Проверка ещё не проводилась".into()), rel: None, next_up: now + Duration::from_secs(6), key: random(), favs: HashMap::new(), tick: now, saved_note: false, hz, flush: now, born: now, title: String::new(), cfg };
         a.paint_theme();
         if a.cfg.session || restore { for x in session() { let i = a.add(u("aska://start"), true); a.tabs[i].hist = vec![Entry { url: x.clone(), title: String::new(), sy: 0.0, doc: 0, idx: 0 }]; a.tabs[i].url = x; a.tabs[i].asleep = true; } }
         if let Some(l) = Self::external(link) { let i = a.add(u("aska://start"), false); a.go(i, l, None, None, false, Nav::New); }
@@ -423,7 +424,7 @@ impl App {
         }
         self.dirty = true;
     }
-    pub fn applied(&mut self, k: &str) { self.cfg.save(); if k == "dark" { self.paint_theme(); } if k == "hide" { self.fit(); if self.cfg.hide { self.peek = Instant::now() + Duration::from_secs(2); self.say("Панель скрыта. Чтобы её показать, подведите курсор к верхнему краю окна"); } } if k == "sites" { self.save_sites(); } if k == "history" && !self.cfg.history { self.st.clear_history(); } let o = self.opts(); for t in &self.tabs { if let Some(e) = &t.eng { e.send(Cmd::Opts(o.clone())); } } self.refresh("settings"); self.dirty = true; }
+    pub fn applied(&mut self, k: &str) { self.cfg.save(); if k == "dark" { self.paint_theme(); } if k == "hide" { self.fit(); if self.cfg.hide { self.peek = Instant::now() + Duration::from_secs(2); self.say("Панель скрыта. Чтобы её показать, ведите курсор к верхнему краю окна"); } } if k == "sites" { self.save_sites(); } if k == "history" && !self.cfg.history { self.st.clear_history(); } let o = self.opts(); for t in &self.tabs { if let Some(e) = &t.eng { e.send(Cmd::Opts(o.clone())); } } self.refresh("settings"); self.dirty = true; }
     fn paint_theme(&mut self) { set_light(!self.cfg.dark); self.acts.push(WinAct::Theme(self.cfg.dark)); self.dirty = true; }
     pub fn set_dir(&mut self, d: std::path::PathBuf) { self.cfg.dir = d; self.cfg.save(); self.refresh("settings"); }
 

@@ -60,6 +60,13 @@ part('прочее', function () { eq(new DOMParser().parseFromString('<p>x</p>'
 class XBox extends HTMLElement { static get observedAttributes() { return ['v']; } constructor() { super(); log2.push('ctor'); } connectedCallback() { log2.push('in'); } disconnectedCallback() { log2.push('out'); } attributeChangedCallback(n, o, v) { log2.push(n + v); } }
 var log2 = []; part('свои элементы', function () { customElements.define('x-box', XBox); var x = document.createElement('x-box'); x.setAttribute('v', 1); document.body.append(x); x.remove(); document.body.insertAdjacentHTML('beforeend', '<x-box v="2"></x-box>'); eq(log2, ['ctor', 'v1', 'in', 'out', 'ctor', 'v2', 'in'], 'жизнь элемента'); });
 var wait = [];
+(function () { // список атрибутов живой: так React очищает <html> и <body>
+  var d = document.createElement('div'), l = d.attributes; d.setAttribute('a', 1); d.setAttribute('data-b', 'x'); d.className = 'c';
+  eq([l.length, l[0].name, l.item(1).value, l['data-b'].value, l.getNamedItem('class').value, l[9], l.item(9), 'a' in l], [3, 'a', 'x', 'x', 'c', undefined, null, true], 'attributes');
+  eq([Array.from(l, function (a) { return a.name; }), [].slice.call(l).length, Object.keys(l), l === d.attributes, l instanceof NamedNodeMap], [['a', 'data-b', 'class'], 3, ['0', '1', '2'], true, true], 'attributes: обход');
+  var n = 0, last; while (l.length && n++ < 50) last = d.removeAttributeNode(l[0]); eq([n, l.length, d.hasAttributes(), last.name, last.value, last.ownerElement], [3, 0, false, 'class', 'c', null], 'attributes живой');
+  var e = ''; try { l.removeNamedItem('нет'); } catch (x) { e = x.name; } eq(e, 'NotFoundError', 'removeNamedItem');
+})();
 wait.push(new Promise(function (r) { var o = new MutationObserver(function (m) { eq(m.map(function (x) { return x.type; }), ['attributes', 'childList'], 'MutationObserver'); o.disconnect(); r(); }); o.observe($id('w'), { attributes: true, childList: true }); $id('w').id = 'w2'; $id('w2').append('x'); }));
 wait.push(new Promise(function (r) { var t = performance.now(); setTimeout(function (a) { eq(a, 'арг', 'аргумент таймера'); ok(performance.now() - t >= 19, 'таймер не раньше срока'); r(); }, 20, 'арг'); }));
 wait.push(new Promise(function (r) { var n = 0, i = setInterval(function () { if (++n === 3) { clearInterval(i); r(); } }, 5); }));

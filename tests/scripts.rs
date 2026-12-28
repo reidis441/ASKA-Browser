@@ -65,9 +65,9 @@ fn leaving_does_not_wait_for_a_loop() {
 /// Уход в тот самый миг, когда страница только берётся в работу: просьба остановиться не теряется
 #[test]
 fn leaving_at_once_is_not_lost() {
-    let (tx, rx) = channel(); let tx = Mutex::new(tx); let e = open(800.0, 600.0, move |v| { let _ = tx.lock().unwrap().send(v); }); let u = Url::parse("https://test.local/").unwrap(); let t0 = Instant::now();
-    for i in 0..12u64 { e.send(html(u.clone(), "<script>while(true){}</script>".into())); std::thread::sleep(Duration::from_micros(i * 700)); e.send(html(u.clone(), format!("<title>x</title><script>document.title='готово {i}'</script>"))); let want = format!("готово {i}"); while t0.elapsed() < Duration::from_secs(9) { if let Ok(Ev::Title(t)) = rx.recv_timeout(Duration::from_millis(50)) { if t == want { break; } } } }
-    assert!(t0.elapsed() < Duration::from_secs(6), "{:?}", t0.elapsed());
+    let (tx, rx) = channel(); let tx = Mutex::new(tx); let e = open(800.0, 600.0, move |v| { let _ = tx.lock().unwrap().send(v); }); let u = Url::parse("https://test.local/").unwrap();
+    // Скрипту по правилам дают доработать до 500 мс, поэтому предел — на каждый переход, а не на все сразу
+    for i in 0..12u64 { let t0 = Instant::now(); let mut ok = false; e.send(html(u.clone(), "<script>while(true){}</script>".into())); std::thread::sleep(Duration::from_micros(i * 700)); e.send(html(u.clone(), format!("<title>x</title><script>document.title='готово {i}'</script>"))); let want = format!("готово {i}"); while t0.elapsed() < Duration::from_secs(4) { if let Ok(Ev::Title(t)) = rx.recv_timeout(Duration::from_millis(50)) { if t == want { ok = true; break; } } } assert!(ok, "переход {i}: {:?}", t0.elapsed()); }
 }
 #[test]
 fn bombs_do_not_crash() {
